@@ -10,6 +10,7 @@ loads the products of earlier chapters (truth SPK, tracking files) explicitly in
 
 import json
 import shutil
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -103,7 +104,6 @@ def output_folder(chapter):
 # reconstruction (OD044, ``orex_flight``) is the reference. Chapter 9 builds and edits them on the
 # page; chapters 10 and 11 rebuild them with ``real_tracking`` and apply chapter 9's editing with
 # ``load_editing``.
-REAL_DATA_KERNELS = "real_data.tm"  # loaded by chapters 9-11, on top of KERNELS
 REAL_DATA_DIR = Path("../supplementary/supp_data/measurements")
 TRACKING_DIR_REAL = REAL_DATA_DIR / "raw_tnf" / "json"  # converted passes
 MEDIA_DIR = REAL_DATA_DIR / "media_correction"
@@ -114,49 +114,23 @@ JUNE_PASSES = {  # pass label -> tracking file
 }
 real_stations = {dss: scb.GroundStation(dss) for dss in ["DSS-65", "DSS-35"]}
 
-# OSIRIS-REx transponder delay, 1649.9 ns (estimated by the navigation team), in range units:
-# 1649.9e-9 s x the X-band range unit (0.1475) x its reference frequency (8445.77 MHz)
-TRANSPONDER_DELAY_RU = 2055.8
+# OSIRIS-REx transponder delay, 1925.6 ns (estimated in house from the 2017 Earth flyby), in range
+# units: seconds x the X-band range unit (0.1475) x its reference frequency (8445.77 MHz)
+TRANSPONDER_DELAY_RU = 2399.3
 
 
-def two_way_flags(file):
-    """1 for each Doppler record of a converted pass that is not two-way, 0 otherwise (chapter 9).
-
-    A record is two-way when the station recorded two-way mode (``prdx_mode`` 2) with its own
-    uplink (``ul_prdx_stn`` equal to the downlink station).
-    """
-    doppler = json.loads(Path(file).read_text())["2W_doppler"]
-    return np.array([0.0 if mode == 2 and up == down else 1.0
-                     for mode, up, down in zip(doppler["prdx_mode"], doppler["ul_prdx_stn"], doppler["spice_id"])])
-
-
-def without_zheights(leaf):
-    """Zero the station z-height corrections of a ranging model (chapter 9).
-
-    The range observable of the files (``rng_obs``) already has them removed (TRK-2-34 note 39),
-    and ``SequentialRangingReal`` adds them to the light time again; until Scarabaeus stops doing
-    that for ``rng_obs``, the tutorials set them to zero.
-    """
-    aux = dict(leaf.model.computed_measurements_dict)
-    for key in ("ul_zheight_corr", "dl_zheight_corr"):
-        aux[key] = list(np.zeros(len(aux[key])))
-    leaf.model.computed_measurements_dict = aux
-
-
-def real_tracking(passes=tuple(JUNE_PASSES), bias=None, media=True, two_way_only=True, zheights=False, **extra):
+def real_tracking(passes=tuple(JUNE_PASSES), bias=None, media=True, transponder_RU=TRANSPONDER_DELAY_RU, **extra):
     """Doppler and ranging of the given passes, read with ``MeasurementSpec.build`` (chapter 9).
 
-    As chapter 9 does on the page: Doppler records that are not two-way are flagged
-    (``two_way_only``) and the ranging z-heights are zeroed (unless ``zheights=True``).
     ``bias`` sets a fixed measurement bias per dataset name; ``media=False`` leaves out the media
-    corrections; ``extra`` goes to the model constructors (e.g. ``electronic_delays=False``).
+    corrections; ``transponder_RU`` is the transponder delay; ``extra`` goes to the model constructors (e.g. ``electronic_delays=False``).
     Datasets are named "<pass> Doppler" and "<pass> ranging".
     """
     config = scb.MeasurementConfig(
         media_folder=str(MEDIA_DIR) if media else None,
         tropo_seasonal_file_path=str(MEDIA_DIR / "1972_001_2048_001_tro_modified.json"),
-        sc_transponder_delay_RU=TRANSPONDER_DELAY_RU,
-        sigma={"Doppler": scb.ArrayWUnits(1e-3, 1 / sec), "SeqRange": scb.ArrayWUnits(0.5, km / km)},
+        sc_transponder_delay_RU=transponder_RU,
+        sigma={"DopplerReal": scb.ArrayWUnits(1e-3, 1 / sec), "SequentialRangingReal": scb.ArrayWUnits(0.5, km / km)},
         bias=bias or {},
         extra=extra,
     )
@@ -164,24 +138,18 @@ def real_tracking(passes=tuple(JUNE_PASSES), bias=None, media=True, two_way_only
     for label in passes:
         file, station = str(TRACKING_DIR_REAL / JUNE_PASSES[label]), real_stations[label[:6]]
         streams += [
-            scb.MeasurementStream(file, "Doppler", station, name=f"{label} Doppler"),
-            scb.MeasurementStream(file, "SeqRange", station, name=f"{label} ranging"),
+            scb.MeasurementStream(file, "DopplerReal", station, name=f"{label} Doppler"),
+            scb.MeasurementStream(file, "SequentialRangingReal", station, name=f"{label} ranging"),
         ]
-    spec = scb.MeasurementSpec.build(streams, config=config)
-    for leaf in spec.leaves:
-        if "Doppler" in leaf.dataset_name and two_way_only:
-            flags = np.maximum(np.asarray(leaf.observed_meas.meas_outliers, dtype=float).ravel(),
-                               two_way_flags(leaf.file_label))
-            leaf.observed_meas = leaf.observed_meas._replace(meas_outliers=flags.tolist())
-        if "ranging" in leaf.dataset_name and not zheights:
-            without_zheights(leaf)
-    return spec
+    with warnings.catch_warnings():  # chapter 9 shows the records the reader flags and warns about
+        warnings.filterwarnings("ignore", message=".*not two-way.*|.*time-tag delay.*")
+        return scb.MeasurementSpec.build(streams, config=config)
 
 
 def range_unit_m(spec_leaf):
     """One range unit of a ranging dataset as a one-way distance, in meters (chapter 9)."""
-    aux = spec_leaf.observed_meas.aux_dict
-    seconds = 1.0 / (np.unique(aux["RU"])[0] * np.unique(aux["ul_freq"])[-1])
+    aux = spec_leaf.observed_meas.aux
+    seconds = 1.0 / (np.unique(aux.RU)[0] * np.unique(aux.ul_freq)[-1])
     return seconds * float(scb.constants.c.values) * 1e3 / 2
 
 
@@ -208,7 +176,7 @@ def load_editing(spec, path):
     record = json.loads(Path(path).read_text())
     for leaf in spec.leaves:
         saved = record[leaf.dataset_name]
-        leaf.observed_meas = leaf.observed_meas._replace(meas_outliers=saved["outliers"])
+        spec.flag({leaf.dataset_name: np.flatnonzero(saved["outliers"])})
         units = km / km if "ranging" in leaf.dataset_name else 1 / sec
         leaf.model.sigma = scb.ArrayWUnits(saved["sigma"], units)
     return spec
@@ -222,7 +190,7 @@ PREDICTION_DAYS = 3
 PFOGM_BATCH_S, PFOGM_TAU_S = 9 * 3600.0, 86400.0
 APRIORI_INFLATION = (1.0, 1e-6)  # km, km/s per axis, added to the simulated-week covariance
 BIAS_SIGMA_M = {"DSS-65": 2.0, "DSS-35": 2.0}  # one-way meters: what the station calibrations leave
-TRANSPONDER_SIGMA_M = 50.0  # one-way meters: the in-house transponder delay is in doubt (chapter 9)
+TRANSPONDER_SIGMA_M = 5.0  # one-way meters: the systematics of the transponder-delay estimate (chapter 9)
 reference_real = scb.Spacecraft("OREx reference (real data)", -64002, mass, area, cr)
 
 
@@ -238,8 +206,8 @@ def pfogm_forces(spacecraft, n_batches, t0):
     """Chapter 10's force model: the scenario's, plus the PFOGM accelerations (``n_batches=0``: none)."""
     forces = dict(primary_body=spacecraft, third_bodies=planets, cannonball_SRP=True)
     if n_batches:
-        forces.update(piecewise_first_order_gauss_markov=True, pfogm_batch_length=PFOGM_BATCH_S,
-                      pfogm_n_batches=n_batches, pfogm_beta=np.full(3, 1 / PFOGM_TAU_S), t0=t0)
+        forces.update(piecewise_first_order_gauss_markov=True, pfogm_batch_length=scb.ArrayWUnits(PFOGM_BATCH_S, sec),
+                      pfogm_n_batches=n_batches, pfogm_beta=scb.ArrayWUnits(np.full(3, 1 / PFOGM_TAU_S), 1 / sec), t0=t0)
     return scb.ForceModelTranslation(**forces)
 
 

@@ -1,8 +1,7 @@
 """Download the SPICE kernels and tracking data the "Navigating OSIRIS-REx" series needs.
 
-The series loads only the kernels listed in its metakernels: ``orex_approach.tm``
-(all chapters, about 41 MB) and ``real_data.tm`` (chapters 9-11 add about 1.7 GB).
-This script downloads the ones that are missing, from the links registered in
+The series loads only the kernels listed in its metakernel, ``orex_approach.tm`` (about
+41 MB). This script downloads the ones that are missing, from the links registered in
 ``tutorials/supplementary`` (the loader of the earlier notebooks, whose
 ``load_data()`` fetches every tutorial's data, 2.8 GB).
 
@@ -85,12 +84,11 @@ def tracking_passes():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--real-data", action="store_true", help="also download the kernels and DSN passes of chapters 9-11 (about 1.7 GB)")
+    parser.add_argument("--real-data", action="store_true", help="also download the DSN passes of chapters 9-11 (about 31 MB)")
     args = parser.parse_args()
 
-    wanted = kernels("orex_approach.tm") + (kernels("real_data.tm") if args.real_data else [])
     links = {d.value.path: d.value.link for d in Data}
-    for path in wanted:
+    for path in kernels("orex_approach.tm"):
         target = file_gen.DATA_PATH / path
         if target.exists():
             print(f"  present     {path}")
