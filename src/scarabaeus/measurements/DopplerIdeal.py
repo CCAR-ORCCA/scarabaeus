@@ -12,7 +12,6 @@ from scarabaeus import (
     Instrument,
     GroundStation,
     Spacecraft,
-    Noise,
     StateDefinition,
 )
 
@@ -83,16 +82,21 @@ class DopplerIdeal(Measurement):
         :meth:`~scarabaeus.Measurement.set_pass_epochs`) and must be given in
         the units of the computed Doppler. Defaults to ``None``.
     antenna_name : str, optional
-        Name of the antenna on which the measurement model works. Used to
-        read antenna characteristics. Defaults to ``None``.
+        Name of the target's antenna whose turn ratio scales the Doppler;
+        needed to compute measurements. Defaults to ``None``.
     doppler_transmit_frequency : ArrayWUnits, optional
-        Transmit frequency for Doppler. Defaults to ``None``.
+        Transmit frequency for Doppler; needed to compute measurements.
+        Defaults to ``None``.
     ground_station_2 : GroundStation, optional
         Receiving ground station for three-way Doppler. Defaults to
         ``None`` (two-way mode).
 
     Raises
     ------
+    MissingAntennaError
+        If the target has no antenna named ``antenna_name``.
+    MissingTransmitFrequencyError
+        If no ``doppler_transmit_frequency`` was given.
     MissingPassIndexError
         If the bias holds one value per pass and no epoch-to-pass mapping is
         set.
@@ -105,6 +109,30 @@ class DopplerIdeal(Measurement):
     --------
     scarabaeus.Measurement : Abstract base class for all measurement models.
     """
+
+    # ------------------#
+    # region   Errors  #
+    # ------------------#
+    class MissingAntennaError(ValueError):
+        """The target carries no antenna named ``antenna_name``.
+
+        The Doppler scales with the turn ratio of the target's transponder,
+        read from that antenna, so the model needs ``antenna_name`` to name
+        an instrument of the target.
+        """
+
+    class MissingTransmitFrequencyError(ValueError):
+        """The model has no ``doppler_transmit_frequency``.
+
+        The Doppler shift is proportional to the transmitted frequency, so
+        the model cannot compute a measurement or a partial without one.
+        """
+
+    # endregion Errors #
+    # ------------------#
+
+    # Units of the computed Doppler and of the files the model writes
+    _MEAS_UNITS = Hz
 
     # --------------------#
     # region Constructor #
@@ -179,6 +207,66 @@ class DopplerIdeal(Measurement):
     # ----------------#
     # region Methods #
     # ----------------#
+    def _turn_ratio(self, target: Spacecraft) -> float:
+        """
+        Turn ratio of the target's antenna named ``antenna_name``.
+
+        Parameters
+        ----------
+        target : Spacecraft
+            Tracked spacecraft.
+
+        Returns
+        -------
+        float
+            The antenna's ``turn_ratio``.
+
+        Raises
+        ------
+        DopplerIdeal.MissingAntennaError
+            If the target has no instrument named ``antenna_name``.
+        """
+        for inst in getattr(target, "instrument_list", None) or []:
+            if inst.name == self.antenna_name:
+                return inst.turn_ratio
+        names = [inst.name for inst in getattr(target, "instrument_list", None) or []]
+        raise DopplerIdeal.MissingAntennaError(
+            f"'{self.name}': {getattr(target, 'name', target)!r} has no antenna "
+            f"named {self.antenna_name!r} to read the turn ratio from (its "
+            f"instruments: {names}). Pass antenna_name=... on the model."
+        )
+
+    def _doppler_constant(self, target: Spacecraft) -> ArrayWUnits:
+        """
+        Doppler shift per unit range rate of one leg, :math:`-f_0\\,TR/c`.
+
+        Parameters
+        ----------
+        target : Spacecraft
+            Tracked spacecraft, whose antenna gives the turn ratio
+            :math:`TR` (:meth:`_turn_ratio`).
+
+        Returns
+        -------
+        ArrayWUnits
+            The constant, in the units of ``doppler_transmit_frequency`` per
+            unit of speed.
+
+        Raises
+        ------
+        DopplerIdeal.MissingTransmitFrequencyError
+            If the model has no ``doppler_transmit_frequency``.
+        DopplerIdeal.MissingAntennaError
+            If the target has no instrument named ``antenna_name``.
+        """
+        if self.doppler_transmit_frequency is None:
+            raise DopplerIdeal.MissingTransmitFrequencyError(
+                f"'{self.name}' has no transmit frequency, which the Doppler "
+                "shift is proportional to. Pass doppler_transmit_frequency=... "
+                "on the model, e.g. ArrayWUnits(7.2e9, Hz) for X band."
+            )
+        return -self.doppler_transmit_frequency * self._turn_ratio(target) / constants.c
+
     def computed_measurements(
         self,
         target: Spacecraft,
@@ -235,21 +323,14 @@ class DopplerIdeal(Measurement):
         )
 
         ## Unpack doppler aux data
-        antenna_name = self.antenna_name
-        transmit_frequency = self.doppler_transmit_frequency
         receive_station = self.ground_station_2
 
         # One bias for every pass, or one per pass.
         _bias_full = self._extract_bias("rangerate_bias_Hz", Hz)
 
         ## Get Doppler constants
-        # Get turn-around-ratio from target
-        instList = target.instrument_list
-        for inst in instList:
-            if inst.name == antenna_name:
-                TR = inst.turn_ratio
-        # Compute doppler constant
-        DopplerConstant = -transmit_frequency * TR / constants.c
+        # Compute doppler constant, with the target's turn-around ratio
+        DopplerConstant = self._doppler_constant(target)
 
         ## Append measurements in a list at multiple epochs
         meas_list = []
@@ -279,10 +360,8 @@ class DopplerIdeal(Measurement):
 
             # Add noise to ideal doppler
             if noisy:
-                doppler_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma.values,
-                    units=self.sigma.units,
+                doppler_meas += ArrayWUnits(
+                    self._measurement_noise(doppler_meas.units), doppler_meas.units
                 )
             meas_list.append(doppler_meas)  # list of AWU measurements
 
@@ -465,21 +544,14 @@ class DopplerIdeal(Measurement):
             The H-tilde array with all measurements _partials from this model by component.
         """
         ## Unpack doppler aux data
-        antenna_name = self.antenna_name
-        transmit_frequency = self.doppler_transmit_frequency
         receive_station = self.ground_station_2
+
+        # Doppler constant, with the target's turn-around ratio: checked
+        # before any geometry, as in computed_measurements
+        DopplerConstant = self._doppler_constant(target)
 
         # Generate the relative state between instrument and target
         relative_state = self._relative_state(target, epoch, frame)
-
-
-        instList = target.instrument_list
-        for inst in instList:
-            if inst.name == antenna_name:
-                TR = inst.turn_ratio
-
-        # Generate Doppler constant
-        DopplerConstant = -transmit_frequency * TR / constants.c
 
         # Generate the dictionary of allowed StateVector component from the StateArray class
         state_allowed = StateDefinition._generate_allowed_state_dictionary()

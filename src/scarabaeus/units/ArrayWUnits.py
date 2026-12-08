@@ -463,8 +463,10 @@ class ArrayWUnits:
 
         # For all other cases, units are updated and type-casting is performed again
         else:
-            # Update numerical array
-            self.values = np.set(self.values,key,awu_in.values)
+            # Update numerical array. Use self._values (not the self.values
+            # getter, which unwraps a size-1 array to a bare scalar) so a
+            # size-1 target keeps its assignable shape.
+            self.values = np.set(self._values,key,awu_in.values)
 
             # Update units array
             if isinstance(self.units, Units):
@@ -543,7 +545,11 @@ class ArrayWUnits:
     def __mul__(self, other):
         # Check instance
         if isinstance(other, self.__class__):
-            return ArrayWUnits(self._values * other._values, self._units * other._units)
+            units, factors = ArrayWUnits._unit_products(self._units, other._units)
+            values = self._values * other._values
+            if factors is not None:
+                values = values * factors
+            return ArrayWUnits(values, units)
         
         elif isinstance(other, int) or isinstance(other, float):
             # Case ArrayWUnits * int or ArrayWUnits * float
@@ -601,6 +607,25 @@ class ArrayWUnits:
 
     def __rmul__(self, other):
         return self.__mul__(other)
+
+    _combine_elements = numpy.frompyfunc(lambda a, b: a._combine(b, 1), 2, 2)
+
+    @staticmethod
+    def _unit_products(self_units: numpy.ndarray, other_units: numpy.ndarray):
+        """Element-wise product of two unit arrays (0-d when homogeneous).
+
+        Returns the units of the product and the factors the product of the values
+        must be multiplied by: a dimension that cancels leaves its scale behind
+        (kHz*sec is unitless times 1000), see ``Units._combine``. The factors are
+        None when they are all 1, so the values are left untouched.
+        """
+        if self_units.ndim == 0 and other_units.ndim == 0:
+            units, factor = self_units.item()._combine(other_units.item(), 1)
+            return units, (None if factor == 1.0 else factor)
+
+        units, factors = ArrayWUnits._combine_elements(self_units, other_units)
+        factors = numpy.asarray(factors, dtype=float)
+        return units, (None if numpy.all(factors == 1.0) else factors)
 
     def __sub__(self, other):
         return self + (-other)
@@ -716,15 +741,42 @@ class ArrayWUnits:
         
         # perform cross product
         # multiply units
-        units_out  = self.units * other.units
+        units_out, factor = self.units._combine(other.units, 1)
 
         # utilize numpy for cross product itself
         values_out = np.cross(self.values, other.values)
+        if factor != 1.0:
+            values_out = values_out * factor
 
         # construct and return
         cross_product = ArrayWUnits(values_out, units_out)
         
         return cross_product
+
+    def rotate_dcm(self, dcm : Self) -> Self:
+        """ Rotates this vector (or set of vectors) by a direction cosine matrix (DCM).
+
+            The DCM is expected to represent ``v_to = R @ v_from`` (see
+            ``SpiceManager.get_xfrm`` / ``Frame.get_DCM``). The DCM itself is
+            unitless, so the rotated result keeps this object's own units.
+        """
+        ## input validation
+        # DCM must itself be an ArrayWUnits wrapping a square rotation matrix
+        if not isinstance(dcm, self.__class__):
+            rotate_dcm_type_err = ('rotate_dcm operation requires the DCM to be an '
+                                    'ArrayWUnits object')
+            raise TypeError(rotate_dcm_type_err)
+
+        R = np.asarray(dcm.values)
+
+        if R.ndim != 2 or R.shape[0] != R.shape[1]:
+            bad_dcm_err = f'DCM must be a square matrix. Received shape: {R.shape}.'
+            raise ValueError(bad_dcm_err)
+
+        # apply rotation; units are preserved since the DCM is unitless
+        rotated_values = R @ np.asarray(self.values)
+
+        return ArrayWUnits(rotated_values, self.units)
 
     def summation(self) -> Self:
         """ Sum all elements in the ArrayWUnits object, if units allow. """
@@ -1168,16 +1220,16 @@ class ArrayWUnits:
             isSelfSubarray = False
             isOtherSubarray = False
 
-        # Check if self is a 1D array whose size is equal to the size of the last dimension of
-        # other
-        elif (self.values.ndim == 1) and (self.size == other_shape[-1] or self.size == 1):
+        # Check if self is a scalar, or a 1D array whose size is equal to the size of the
+        # last dimension of other
+        elif (self.values.ndim <= 1) and (self.size == other_shape[-1] or self.size == 1):
             shapesMatch = False
             isSelfSubarray = True
             isOtherSubarray = False
 
-        # Check if other is a 1D array whose size is equal to the size of the last dimension of
-        # self
-        elif (other.values.ndim == 1) and (other.size == self_shape[-1] or other.size == 1):
+        # Check if other is a scalar, or a 1D array whose size is equal to the size of the
+        # last dimension of self
+        elif (other.values.ndim <= 1) and (other.size == self_shape[-1] or other.size == 1):
             shapesMatch = False
             isSelfSubarray = False
             isOtherSubarray = True

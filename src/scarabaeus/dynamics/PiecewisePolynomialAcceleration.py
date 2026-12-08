@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 from scarabaeus import (
+    ArrayWUnits,
+    Units,
     Body,
     EpochArray,
     Spacecraft,
@@ -72,15 +74,14 @@ class PiecewisePolynomialAcceleration(DynamicModel):
         Spacecraft the empirical acceleration acts on.
     base_frame : Frame
         Reference frame of the propagator.
-    t0 : EpochArray or float
-        Reference epoch at which batch 0 starts, as an ``EpochArray`` or as raw
-        ephemeris seconds (TDB). It is the origin of the batch grid, not the
-        start of the current propagation: in a multi-leg
+    t0 : EpochArray
+        Reference epoch at which batch 0 starts. It is the origin of the batch
+        grid, not the start of the current propagation: in a multi-leg
         :class:`~scarabaeus.MissionSequence` every leg must be given the same
         ``t0`` so the batches tile the whole arc and a coefficient means the
         same thing in every leg.
-    batch_length : float
-        Duration of each batch, in seconds.
+    batch_length : ArrayWUnits
+        Duration of each batch, of dimension time.
     n_batches : int
         Number of batches.
     order : int
@@ -108,10 +109,12 @@ class PiecewisePolynomialAcceleration(DynamicModel):
     ------
     InvalidOrderError
         If ``order`` is not one of :attr:`ORDERS`.
+    BatchLengthUnitsError
+        If ``batch_length`` is not one ArrayWUnits duration.
     InvalidBatchGridError
-        If ``batch_length <= 0`` or ``n_batches < 1``.
+        If the batch length is not strictly positive or ``n_batches < 1``.
     InvalidEpochError
-        If ``t0`` is neither an ``EpochArray`` nor a real number.
+        If ``t0`` is not an ``EpochArray``.
     CoefficientSizeError
         If ``coefficients`` does not match the order and batch count.
     DynamicalUtils.InvalidFrameError
@@ -175,7 +178,7 @@ class PiecewisePolynomialAcceleration(DynamicModel):
             t0=arc_start,
             piecewise_polynomial=True,
             ppoly_order=1,
-            ppoly_batch_length=86400.0,
+            ppoly_batch_length=scb.ArrayWUnits(1.0, scb.Units.get_units("day")),
             ppoly_n_batches=4,
         )
     """
@@ -189,8 +192,11 @@ class PiecewisePolynomialAcceleration(DynamicModel):
     class InvalidBatchGridError(ValueError):
         """Raised when ``batch_length`` or ``n_batches`` cannot form a grid."""
 
+    class BatchLengthUnitsError(ValueError):
+        """Raised when the batch length is not one ArrayWUnits duration."""
+
     class InvalidEpochError(TypeError):
-        """Raised when ``t0`` is neither an ``EpochArray`` nor a real number."""
+        """Raised when ``t0`` is not an ``EpochArray``."""
 
     class CoefficientSizeError(ValueError):
         """Raised when the ``a_ppoly`` state does not match the order and grid."""
@@ -203,8 +209,8 @@ class PiecewisePolynomialAcceleration(DynamicModel):
         origin: Body,
         spacecraft: Spacecraft,
         base_frame: Frame,
-        t0: EpochArray | float,
-        batch_length: float,
+        t0: EpochArray,
+        batch_length: ArrayWUnits,
         n_batches: int,
         order: int,
         coefficients: np.ndarray | None = None,
@@ -213,7 +219,8 @@ class PiecewisePolynomialAcceleration(DynamicModel):
         relative_body=None,
     ):
         self._order = self._validate_order(order)
-        self._validate_grid(batch_length, n_batches)
+        # Batch length kept internally in seconds, the propagator time axis
+        self._batch_length = self._validate_grid(batch_length, n_batches)
 
         self._origin = origin
         self._origin_name = self._origin.name
@@ -226,7 +233,6 @@ class PiecewisePolynomialAcceleration(DynamicModel):
         self._frame_memo = {}
 
         self._t0 = self._epoch_to_et(t0)
-        self._batch_length = float(batch_length)
         self._n_batches = int(n_batches)
 
         self._default_coefficients = (
@@ -275,46 +281,69 @@ class PiecewisePolynomialAcceleration(DynamicModel):
         return int(order)
 
     @staticmethod
-    def _validate_grid(batch_length, n_batches) -> None:
+    def _validate_grid(batch_length: ArrayWUnits, n_batches) -> float:
         """
         Check that the batch length and count form a grid.
 
         Parameters
         ----------
-        batch_length : float
-            Duration of each batch, in seconds.
+        batch_length : ArrayWUnits
+            Duration of each batch, of dimension time.
         n_batches : int
             Number of batches.
 
+        Returns
+        -------
+        float
+            Batch length in seconds.
+
         Raises
         ------
+        BatchLengthUnitsError
+            If ``batch_length`` is not one ArrayWUnits duration.
         InvalidBatchGridError
-            If ``batch_length <= 0`` or ``n_batches < 1``.
+            If the batch length is not strictly positive or ``n_batches < 1``.
         """
-        if batch_length is None or float(batch_length) <= 0.0:
-            raise PiecewisePolynomialAcceleration.InvalidBatchGridError(
-                f"batch_length must be > 0 seconds, got {batch_length!r}."
+        cls = PiecewisePolynomialAcceleration
+        if not isinstance(batch_length, ArrayWUnits):
+            raise cls.BatchLengthUnitsError(
+                "Give the batch length with units, as an ArrayWUnits of "
+                f"dimension time, not {batch_length!r}."
+            )
+        try:
+            length = ArrayWUnits.values_in(
+                batch_length, Units.get_units("sec")
+            ).reshape(-1)
+        except ValueError as error:
+            raise cls.BatchLengthUnitsError(
+                f"The batch length is of dimension time: {error}"
+            ) from error
+        if length.size != 1:
+            raise cls.BatchLengthUnitsError(
+                f"The batch length is one duration, got {length.size} values."
+            )
+        if not length[0] > 0:
+            raise cls.InvalidBatchGridError(
+                f"The batch length must be strictly positive, got {batch_length!r}."
             )
         if n_batches is None or int(n_batches) != n_batches or n_batches < 1:
-            raise PiecewisePolynomialAcceleration.InvalidBatchGridError(
+            raise cls.InvalidBatchGridError(
                 f"n_batches must be an integer >= 1, got {n_batches!r}."
             )
+        return float(length[0])
 
     @staticmethod
-    def _epoch_to_et(t0: EpochArray | float) -> float:
+    def _epoch_to_et(t0: EpochArray) -> float:
         """
-        Normalise ``t0`` to raw ephemeris seconds (TDB).
+        Read the batch grid origin as raw ephemeris seconds (TDB).
 
-        Both forms are accepted because the callers disagree: a script
-        configures the model with an ``EpochArray``, while
-        :class:`~scarabaeus.Propagator` binds its force models with the raw ET
-        float it hands the integrator. Batch windows are compared against that
-        same raw ET, so an ``EpochArray`` is read through ``.et`` rather than
+        Batch windows are compared against the raw ET the propagator hands the
+        integrator, so the epoch is read through ``.et`` rather than
         ``.times``, which follows the array's display system.
 
         Parameters
         ----------
-        t0 : EpochArray or float
+        t0 : EpochArray
             Reference epoch of batch 0.
 
         Returns
@@ -325,16 +354,13 @@ class PiecewisePolynomialAcceleration(DynamicModel):
         Raises
         ------
         InvalidEpochError
-            If ``t0`` is neither an ``EpochArray`` nor a real number.
+            If ``t0`` is not an ``EpochArray``.
         """
-        if isinstance(t0, EpochArray):
-            return float(np.asarray(t0.et).ravel()[0])
-        if isinstance(t0, (int, float, np.floating, np.integer)):
-            return float(t0)
-        raise PiecewisePolynomialAcceleration.InvalidEpochError(
-            "t0 must be an EpochArray or ephemeris seconds (TDB) as a float; "
-            f"received {type(t0).__name__}."
-        )
+        if not isinstance(t0, EpochArray):
+            raise PiecewisePolynomialAcceleration.InvalidEpochError(
+                f"t0 must be an EpochArray; received {type(t0).__name__}."
+            )
+        return float(np.asarray(t0.et).ravel()[0])
 
     def _validate_coefficients(self, values: np.ndarray) -> np.ndarray:
         """
@@ -406,12 +432,13 @@ class PiecewisePolynomialAcceleration(DynamicModel):
 
     @property
     def t0(self) -> float:
-        """Reference epoch of the first batch, in ephemeris seconds."""
+        """Reference epoch of the first batch, as raw ephemeris seconds (TDB),
+        the time axis the propagator integrates on."""
         return self._t0
 
     @property
     def batch_length(self) -> float:
-        """Duration of one batch, in seconds."""
+        """Duration of one batch, in seconds, on the propagator time axis."""
         return self._batch_length
 
     @property
@@ -676,7 +703,8 @@ class PiecewisePolynomialAcceleration(DynamicModel):
 
         nodes = p.reshape(-1, 3)
         if self._order == 0:
-            return nodes[self._get_active_batch_index(epoch)].copy()
+            # np.array copies like .copy(), and also traces under autograd
+            return np.array(nodes[self._get_active_batch_index(epoch)])
 
         k, tau = self._interpolation_weights(epoch)
         return (1.0 - tau) * nodes[k] + tau * nodes[k + 1]

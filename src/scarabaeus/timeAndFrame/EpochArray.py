@@ -310,6 +310,35 @@ class EpochArray:
                 # otherwise convert to julian date UTC and return
                 return self._times_in_rep("J")  # 'J' for et2utc = JDUTC
 
+    @staticmethod
+    def _tdb_string_to_et(time: str) -> float:
+        """
+        Seconds past J2000 TDB of a calendar string read as TDB.
+
+        The string is handed to ``str2et`` with ``TDB`` appended, so that
+        SPICE does not read it as UTC. SPICE takes no time system after an
+        ISO timestamp (``2018-06-01T00:00:00``, ``2018-152T00:00:00``), so
+        those fall back to ``tparse``: it reads the calendar with no time
+        system and no leap seconds, which for a TDB string is the ET itself.
+
+        Parameters
+        ----------
+        time : str
+            Calendar string, in any format SPICE parses.
+
+        Returns
+        -------
+        float
+            TDB seconds past J2000.
+        """
+        try:
+            return spice.str2et(f"{time} TDB")
+        except spice.utils.exceptions.SpiceyError as str2et_error:
+            et, error = spice.tparse(time, 1840)
+            if error:
+                raise str2et_error
+            return et
+
     def _validate_and_set_to_et(self, times):
         scalar = isinstance(times, (str, float, int))
         items = [times] if scalar else numpy.asarray(times).flatten().tolist()
@@ -320,8 +349,7 @@ class EpochArray:
                 case str():
                     match self._system:
                         case "TDB" | "ET":
-                            # append TDB so spice knows its TDB
-                            et_vals.append(spice.str2et(f"{t} TDB"))
+                            et_vals.append(self._tdb_string_to_et(t))
                         case "UTC":
                             # str2et already assumes UTC
                             et_vals.append(spice.str2et(t))
@@ -660,6 +688,49 @@ class EpochArray:
 
     def __len__(self) -> int:
         return len(self._times)
+
+    def __iter__(self):
+        """
+        Iterate over the first axis, one EpochArray per entry.
+
+        A 0-d EpochArray (a single epoch, e.g. ``epochs[0]``) is not iterable,
+        as for NumPy: without this, iteration would fall back on
+        ``__getitem__``, whose ``IndexError`` ends it at once, and a loop over
+        a single epoch would silently run zero times.
+
+        Raises
+        ------
+        TypeError
+            If the EpochArray is 0-d.
+        """
+        if self._ndim == 0:
+            raise TypeError(
+                "iteration over a 0-d EpochArray: use epochs[i:i + 1], or "
+                "epochs.atleast_1d(), for a single epoch to loop over."
+            )
+        for i in range(self._shape[0]):
+            yield self[i]
+
+    def atleast_1d(self) -> Self:
+        """
+        This EpochArray, with a 0-d (single-epoch) one as one of length 1.
+
+        Returns
+        -------
+        EpochArray
+            ``self`` when it has at least one dimension, otherwise a copy of
+            shape ``(1,)``.
+        """
+        if self._ndim > 0:
+            return self
+        return EpochArray._from_et(
+            numpy.atleast_1d(self._times),
+            self._system,
+            self._representation,
+            self._prec,
+            self._disp_len,
+            self._sc_id,
+        )
 
     def __getitem__(self, key) -> Self:
         """

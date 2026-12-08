@@ -10,6 +10,7 @@ import warnings
 import numpy as np
 
 from scarabaeus.timeAndFrame.SpiceManager import SpiceManager
+from scarabaeus.measurements.TrackingAux import TrackingAux
 
 
 # --------------------#
@@ -37,6 +38,12 @@ class MeasurementSpec:
         Human-readable name of the dataset (used for labeling and plotting).
     file_label : str, optional
         Path or label of the file the observations were read from.
+    target : Body, optional
+        Body the measurements are taken of. Defaults to ``None``, which leaves
+        the choice to the caller: the filter then uses its propagator's
+        primary body and :meth:`compute` uses its ``target`` argument. Set it
+        when the observed body is not that one, as for a camera on the
+        spacecraft imaging another estimated body.
     _items : tuple of MeasurementSpec, optional
         Internal container holding multiple ``MeasurementSpec`` objects.
         If set, this instance acts as a container and yields each contained
@@ -86,6 +93,7 @@ class MeasurementSpec:
     file_label: Optional[str] = None
     dataset: Any = None             # MeasurementDataSet, set by compute()
     provenance: Optional[dict] = None  # what compute() actually resolved against
+    target: Any = None              # observed body, else the caller's default
     _items: Optional[tuple] = None  # container mode
 
     # ----------------------------
@@ -168,7 +176,8 @@ class MeasurementSpec:
         Build a filter-ready spec from a list of measurement streams.
 
         Each stream is normally a ``(file, meas_type, station)`` tuple. The
-        measurement type supplies the model class, the data block to read and
+        measurement type, resolved by
+        :meth:`~scarabaeus.MeasurementRegistry.resolve`, supplies the model class, the data block to read and
         the units; the config supplies what is shared across streams. Anything
         needing more control can be given as a MeasurementStream instead.
 
@@ -198,8 +207,8 @@ class MeasurementSpec:
         Examples
         --------
         >>> spec = MeasurementSpec.build(
-        ...     [(file1, "SeqRange", DSS_25),
-        ...      (file2, "Doppler",  DSS_25)],
+        ...     [(file1, "SequentialRangingReal", DSS_25),
+        ...      (file2, "DopplerReal", DSS_25)],
         ...     config=cfg,
         ... )
         """
@@ -211,23 +220,21 @@ class MeasurementSpec:
         config = config or MeasurementConfig()
         items = [MeasurementStream.coerce(item) for item in streams]
 
-        for item in items:
-            MeasurementRegistry.get(item.meas_type)          # fail early, clearly
-        names = MeasurementRegistry.assign_dataset_names(
-            items, MeasurementRegistry.all()
-        )
+        # Resolved once, before anything is read: an unknown type fails here,
+        # clearly
+        types = [MeasurementRegistry.resolve(item.meas_type) for item in items]
+        names = MeasurementRegistry.assign_dataset_names(items)
+        MeasurementSpec._warn_unmatched_keys(config, names)
 
         specs = []
         extras_used = set()
-        for item, name in zip(items, names, strict=True):
-            type_spec = MeasurementRegistry.get(item.meas_type)
-
+        for item, type_spec, name in zip(items, types, names, strict=True):
             sigma = item.sigma
             if sigma is None:
-                sigma = config.get_sigma(item.meas_type, name)
+                sigma = config.get_sigma(type_spec.name, name)
             bias = item.bias
             if bias is None:
-                bias = config.get_bias(item.meas_type, name)
+                bias = config.get_bias(type_spec.name, name, default=None)
 
             # Filter the optional keyword arguments by what this model actually
             # accepts. Only SequentialRangingReal and DopplerReal take both
@@ -235,7 +242,12 @@ class MeasurementSpec:
             # read: the Ideal models override observed_measurements without
             # that keyword, and CentroidingIdeal has no meas_bias. The same
             # signature filtering is used by MeasurementScheduler.
-            ctor_kwargs = {"sigma": sigma, "meas_bias": bias, **config.extra}
+            # A bias is passed only when one was given. A scalar zero is not
+            # "no bias" for every model: the two-component ones (AngularIdeal)
+            # take one bias per component.
+            ctor_kwargs = {"sigma": sigma, **config.extra}
+            if bias is not None:
+                ctor_kwargs["meas_bias"] = bias
             ctor_kwargs = MeasurementSpec._accepted_kwargs(
                 type_spec.model_class.__init__, ctor_kwargs
             )
@@ -261,10 +273,9 @@ class MeasurementSpec:
             observed = model.observed_measurements(file_name=item.file, **read_kwargs)
 
             # No aux copy here: observed_measurements installs the aux data on
-            # the model as it reads it, so every way of assembling a spec gets
-            # it, not just this one. This line was the only thing connecting
-            # ObsData.aux_dict to the computed_measurements_dict the models
-            # actually read.
+            # the model as it reads it (ObsData.aux_dict and the model's aux
+            # are one object), so every way of assembling a spec gets it, not
+            # just this one.
 
             media = item.media
             if media is None and config.media_folder is not None:
@@ -400,6 +411,7 @@ class MeasurementSpec:
             epochs=d.get("epochs"),
             dataset_name=d["dataset_name"],
             file_label=d.get("file_label"),
+            target=d.get("target"),
         )
 
     @classmethod
@@ -443,6 +455,7 @@ class MeasurementSpec:
         ----------
         target : Body
             The target whose trajectory the measurements are computed against.
+            A stream with its own ``target`` set uses that one instead.
         frame : Frame, optional
             Frame for the computation. Defaults to the model's own default.
         reference_state : StateArray, optional
@@ -464,15 +477,16 @@ class MeasurementSpec:
             if frame is not None:
                 kwargs = {**kwargs, "frame": frame}
 
+            leaf_target = target if leaf.target is None else leaf.target
             leaf.dataset = leaf.model.generate_measurement_dataset(
                 leaf.dataset_name,
-                target=target,
+                target=leaf_target,
                 observed_meas=leaf.observed_meas,
                 epochs=leaf.epochs,
                 **kwargs,
             )
             leaf.provenance = self._capture_provenance(
-                target, self._leaf_epochs(leaf)
+                leaf_target, self._leaf_epochs(leaf)
             )
         return self
 
@@ -567,9 +581,29 @@ class MeasurementSpec:
         Returns
         -------
         list of str
-            One name per stream, in stream order.
+            One name per stream, in stream order. A two-component stream
+            computes two datasets, ``{name}_{label}``; see
+            :meth:`computed_datasets`.
         """
         return [leaf.dataset_name for leaf in self.leaves]
+
+    def computed_datasets(self) -> Dict[str, Any]:
+        """Return the computed datasets by name.
+
+        Returns
+        -------
+        dict
+            ``{set_name: MeasurementDataSet}``. A two-component stream gives
+            two scalar datasets, ``{name}_{label}``, named as the filter and
+            the solution's residuals name them.
+
+        Raises
+        ------
+        RuntimeError
+            If :meth:`compute` has not been called for one or more streams.
+        """
+        self._require_computed()
+        return {ds.set_name: ds for leaf in self.leaves for ds in self._leaf_datasets(leaf)}
 
     @staticmethod
     def _leaf_datasets(leaf) -> list:
@@ -671,7 +705,8 @@ class MeasurementSpec:
         -------
         dict
             ``{dataset_name: numpy.ndarray}`` of the flags of the source
-            observations, including those read from the file.
+            observations, including those read from the file, keyed by stream
+            name. Both components of a two-component stream share these flags.
         """
         return {l.dataset_name: np.asarray(l.observed_meas[3]).ravel()
                 for l in self.leaves}
@@ -896,21 +931,10 @@ class MeasurementSpec:
                     ds_flags[fresh] = 1
                 ds.data["outlier_flag"] = ds_flags
 
-            # Mirror onto the model's aux copy as well. There are three flag
-            # arrays, not two: ObsData.meas_outliers (authoritative, read by the
-            # filter and the editors), the computed dataset's column (above),
-            # and the model's computed_measurements_dict entry. The last is what
-            # Measurement._write_aux_data persists, so leaving it stale meant a
-            # spec that had been edited and was then written back out with
-            # write_observed_measurements silently saved the *pre-edit* flags.
-            aux_keys = getattr(leaf.model, "AUX_KEYS", None)
-            aux_key = None if aux_keys is None else aux_keys.outlier_flag
-            aux = getattr(leaf.model, "computed_measurements_dict", None)
-            if aux_key and isinstance(aux, dict) and aux_key in aux and fresh.size:
-                aux_flags = np.asarray(aux[aux_key]).ravel().copy()
-                if aux_flags.size >= int(fresh.max()) + 1:
-                    aux_flags[fresh] = 1
-                    aux[aux_key] = aux_flags
+            # No separate aux copy to update: the pass's TrackingAux owns the
+            # flag array that ObsData.meas_outliers is, and which
+            # write_observed_measurements persists, so the write above already
+            # reached it (see _write_flags_to_observations).
 
             if sigma is not None:
                 value = sigma.get(leaf.dataset_name) if isinstance(sigma, dict) else sigma
@@ -999,6 +1023,36 @@ class MeasurementSpec:
         return sigmas
 
     @staticmethod
+    def _warn_unmatched_keys(config, dataset_names) -> None:
+        """Warn about sigma and bias keys of a config that apply to nothing.
+
+        A key is a measurement type name or a dataset name. One that is
+        neither, such as a misspelt type, would leave the streams it was
+        written for on no sigma or on a bias of zero without a word.
+
+        Parameters
+        ----------
+        config : MeasurementConfig
+            The config of the build.
+        dataset_names : collection of str
+            Names of the datasets being built.
+        """
+        from scarabaeus.measurements.MeasurementRegistry import MeasurementRegistry
+
+        known = set(MeasurementRegistry.all()) | set(dataset_names)
+        for field in ("sigma", "bias"):
+            unmatched = sorted(str(k) for k in getattr(config, field) if k not in known)
+            if unmatched:
+                warnings.warn(
+                    f"MeasurementConfig.{field} keys {unmatched} name neither a "
+                    "measurement type nor a dataset of this spec, so they had no "
+                    "effect. A type is keyed by its model class name, one of "
+                    f"{sorted(MeasurementRegistry.all())}.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+
+    @staticmethod
     def _accepted_kwargs(func, candidates: dict) -> dict:
         """
         Keep only the keyword arguments *func* actually accepts.
@@ -1037,6 +1091,13 @@ class MeasurementSpec:
         The flags of the leaf's source observations are set to 1 at
         ``indices``, in place where possible.
 
+        The flag array is the one the pass's :class:`~scarabaeus.TrackingAux`
+        owns -- ``ObsData.aux_dict``, or the model's :attr:`aux` when the
+        observations carry none -- so the flags written to a tracking file
+        follow. Observations whose flag array is not yet that one (built by
+        hand, or rebuilt by ``_replace``) are linked to it here, provided it
+        describes the same number of observations.
+
         Parameters
         ----------
         leaf : MeasurementSpec
@@ -1049,8 +1110,15 @@ class MeasurementSpec:
         flags = leaf.observed_meas[3]
         flags = np.asarray(flags)
         flags[np.asarray(indices, dtype=int)] = 1
+        aux = leaf.observed_meas.aux_dict
+        if aux is None:
+            aux = getattr(leaf.model, "aux", None)
+        if isinstance(aux, TrackingAux) and aux.n_obs == flags.size:
+            if aux.outlier_flag is not flags:
+                aux.outlier_flag = flags
+                flags = aux.outlier_flag
         # ObsData is a NamedTuple, so the array is mutated in place where
-        # possible and only rebuilt when it is not already an ndarray.
+        # possible and only rebuilt when it is not already the flag array.
         if leaf.observed_meas[3] is not flags:
             leaf.observed_meas = leaf.observed_meas._replace(meas_outliers=flags)
 
@@ -1068,7 +1136,8 @@ class MeasurementSpec:
         -------
         dict
             A dictionary with keys ``"model"``, ``"dataset_name"``, either
-            ``"observed_meas"`` or ``"epochs"``, and optionally ``"file_label"``.
+            ``"observed_meas"`` or ``"epochs"``, and optionally ``"file_label"``
+            and ``"target"``.
 
         Raises
         ------
@@ -1102,6 +1171,8 @@ class MeasurementSpec:
 
         if self.file_label is not None:
             d["file_label"] = self.file_label
+        if self.target is not None:
+            d["target"] = self.target
         return d
 
     def to_list(self) -> list:

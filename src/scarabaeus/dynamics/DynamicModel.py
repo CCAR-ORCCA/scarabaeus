@@ -89,3 +89,76 @@ class DynamicModel:
         if isinstance(inner, np.autograd_types):
             return inner
         return float(inner)
+    @staticmethod
+    def _position_residual(current_state, spice_id):
+        """
+        Read the rounding residual of a propagated body's position, if any.
+
+        A body the :class:`~scarabaeus.Propagator` integrates relative to
+        another (its ``integration_centers``) is handed to the force models at
+        a position that is the double nearest the exact sum
+        ``center + relative``. What rounding dropped is stored under
+        ``("position_residual", spice_id)``, so ``position + residual`` is the
+        exact position, carried as two doubles.
+
+        Parameters
+        ----------
+        current_state : dict or None
+            The propagated state, keyed by ``(name, spice_id)``.
+        spice_id : int or None
+            SPICE ID of the body.
+
+        Returns
+        -------
+        np.ndarray or None
+            ``(3,)`` residual in km, or None when the body carries none.
+        """
+        if current_state is None:
+            return None
+        value = current_state.get(("position_residual", spice_id))
+        if value is None:
+            return None
+        return value.values if hasattr(value, "values") else value
+
+    @classmethod
+    def _relative_position(cls, position, body, other_position, other_spice_id,
+                           current_state):
+        """
+        Position of a body relative to another, to the precision it was
+        integrated at.
+
+        Forming ``position - other_position`` from the two doubles alone keeps
+        the rounding of the larger of them: an orbiter a thousand km from a
+        body a few AU from the propagation origin gets its relative position
+        to a few cm, a relative error near 1e-10, far above the integrator
+        tolerances. Adding back the residuals recorded by
+        :meth:`_position_residual` restores the lost digits. Without
+        integration centers there are no residuals and this is the plain
+        difference.
+
+        Parameters
+        ----------
+        position : np.ndarray
+            ``(3,)`` position of the body, in km, w.r.t. the propagation origin.
+        body : Body or None
+            The body at ``position``; its residual is looked up by spice_id.
+        other_position : np.ndarray
+            ``(3,)`` position of the other body, in km, same origin and frame.
+        other_spice_id : int or None
+            SPICE ID of the other body.
+        current_state : dict or None
+            The propagated state, keyed by ``(name, spice_id)``.
+
+        Returns
+        -------
+        np.ndarray
+            ``(3,)`` ``position - other_position``, in km.
+        """
+        relative = position - other_position
+        residual = cls._position_residual(current_state, getattr(body, "spice_id", None))
+        if residual is not None:
+            relative = relative + residual
+        other_residual = cls._position_residual(current_state, other_spice_id)
+        if other_residual is not None:
+            relative = relative - other_residual
+        return relative

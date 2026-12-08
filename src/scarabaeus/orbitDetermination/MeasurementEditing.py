@@ -1,14 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
+import asyncio
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.widgets import LassoSelector, Button, TextBox
 from matplotlib.path import Path
 from matplotlib.patches import Patch
-from scipy.stats import chi2
-from sklearn.ensemble import IsolationForest
-from sklearn.linear_model import HuberRegressor
 from datetime import datetime
 
 from scarabaeus import ArrayWUnits, Units
@@ -32,6 +30,13 @@ _RCPARAMS = {
 _C_ACTIVE = "#1f77b4"
 _C_OUTLIER = "#d62728"
 
+# Lasso line: drawn above the scatters (zorder 3) in a colour they never use.
+# Backends without blitting (WebAgg) draw it as an ordinary artist, where the
+# matplotlib default (blue C0, zorder 2) hides it under the points. The
+# selector is only asked to blit where the canvas supports it (see
+# _build_lasso_figure).
+_LASSO_PROPS = {"color": "black", "linewidth": 1.5, "zorder": 5}
+
 
 # -----------------------#
 #    Class Definition   #
@@ -41,7 +46,8 @@ class MeasurementEditing:
 
     Provides these editing modes:
 
-    1. **Lasso Selector** — graphically select points to flag as outliers on a plot.
+    1. **Lasso Selector** — graphically select points on a plot to flag as
+       outliers, or to return to good.
     2. **Chi-Squared** — automatically flag points whose residuals exceed a chi-squared threshold.
     3. **Kurtosis** — automatically trim the heaviest tails until the residual
        kurtosis falls below a target (3, the Gaussian value, by default).
@@ -315,9 +321,15 @@ class MeasurementEditing:
         """
         Open an interactive matplotlib figure for lasso-based outlier selection.
 
-        Left-click drag draws a lasso; enclosed *visible* points are toggled as
-        outliers. Buttons:
+        Left-click drag draws a lasso around *visible* points. They are flagged
+        as outliers, unless every one of them was flagged already, in which
+        case they are returned to good. The points of the last lasso stay
+        ringed. Buttons:
 
+        * **[Unflag]** — return the ringed points to good, both those the lasso
+          flagged and those rejected before. To recover rejected points, show
+          them (Show/Hide Rejected), lasso them and press Unflag. Confirm and
+          Reset drop the rings.
         * **[Confirm]** — commit the current flags to the editor, hide the
           rejected points, and rescale the axes to the remaining points.
           The figure stays open so editing can continue.
@@ -326,7 +338,10 @@ class MeasurementEditing:
           editor opened), rescaling the axes each time. Hidden points cannot
           be lassoed.
         * **[Reset]** — clear all flags for the displayed dataset(s).
-        * **[Done]** — commit and close the figure.
+        * **[Done]** — commit and close the figure. On WebAgg, where a closed
+          figure stays on the browser page, the figure is frozen and marked
+          done instead, and Done on the last open figure stops the WebAgg
+          server so the script carries on without Ctrl+C.
 
         Multiple datasets of the same data type can be edited together (e.g.
         all range measurements regardless of which measurement model produced
@@ -348,8 +363,7 @@ class MeasurementEditing:
             Plot title override.
         """
         names = self._resolve_names(dataset_name)
-        self._build_lasso_figure(names, x_field, y_field, title)
-        plt.show()
+        self._show([self._build_lasso_figure(names, x_field, y_field, title)])
 
     def _resolve_names(self, dataset_name):
         """Resolve a dataset selector (str, list of str, or None = all) to a
@@ -372,9 +386,10 @@ class MeasurementEditing:
         all at once with a single ``plt.show()``.
 
         Each figure is fully interactive on its own (its own lasso plus the
-        Confirm / Show-Hide Rejected / Reset / Done buttons); committing writes
+        Show-Hide Rejected / Unflag / Reset / Confirm / Done buttons); committing writes
         the flags back to that dataset. Control returns once every figure has
-        been closed.
+        been closed: on WebAgg, once Done has been pressed on every figure
+        (or on Ctrl+C, as before).
 
         Use this instead of calling :meth:`lasso_editor` in a per-dataset loop.
         Looping blocks on each dataset's ``plt.show()``, which is clunky on
@@ -401,7 +416,64 @@ class MeasurementEditing:
             self._build_lasso_figure([name], x_field, y_field, title)
             for name in names
         ]
+        self._show(self._open_figs)
+
+    @staticmethod
+    def _show(figs):
+        """
+        Display the editor figures ``figs`` with a single ``plt.show()``.
+
+        Run from a script on WebAgg, ``plt.show()`` blocks in the server loop
+        until Ctrl+C, and closing a figure does not take it off the browser
+        page. The figures are marked so that their Done button
+        (:meth:`_close_figure`) can stop the server once the last open figure
+        is done. Under an event loop that is already running (a notebook),
+        ``plt.show()`` does not block and nothing is marked.
+        """
+        try:
+            asyncio.get_running_loop()
+            blocks = False
+        except RuntimeError:
+            blocks = True
+        serves = blocks and matplotlib.get_backend().lower() == "webagg"
+        for fig in figs:
+            fig._webagg_blocking = serves
         plt.show()
+
+    @staticmethod
+    def _close_figure(fig, widgets=()):
+        """
+        Close an editor figure from its Done button.
+
+        A figure marked by :meth:`_show` stays on the WebAgg page and keeps
+        receiving events after it is closed, so its ``widgets`` are switched
+        off and its title marked done first. Once no figure is left open, the
+        WebAgg server is stopped the way its own Ctrl+C handler does it, and
+        the blocking ``plt.show()`` returns.
+        """
+        on_webagg = getattr(fig, "_webagg_blocking", False)
+        if on_webagg:
+            for widget in widgets:
+                widget.set_active(False)
+            ax = fig.axes[0]
+            ax.set_title(f"{ax.get_title()}  |  done")
+            fig.canvas.draw()  # pushes the frame to the page right away
+        plt.close(fig)
+        if not on_webagg or plt.get_fignums():
+            return
+
+        import tornado.ioloop
+        from matplotlib.backends.backend_webagg import WebAggApplication
+
+        loop = tornado.ioloop.IOLoop.current()
+
+        def _stop():
+            loop.stop()
+            # Lets a later plt.show() in the same script serve again
+            WebAggApplication.started = False
+            print("[MeasurementEditing] All editor figures done; WebAgg server stopped.")
+
+        loop.add_callback(_stop)
 
     def _build_lasso_figure(
         self,
@@ -432,6 +504,7 @@ class MeasurementEditing:
         x = np.concatenate(xs)
         y = np.concatenate(ys)
         sel = np.concatenate(sel_parts)  # working selection (True = rejected)
+        lassoed = np.zeros_like(sel)  # points of the last lasso, for [Unflag]
         owner = np.concatenate(owners)
         xy = np.column_stack([x, y])
 
@@ -455,6 +528,13 @@ class MeasurementEditing:
         scatter_out = ax.scatter(
             [], [], s=14, c=_C_OUTLIER, alpha=0.6, marker="x", zorder=3
         )
+        # Rings round the points of the last lasso, in the lasso's colour,
+        # between the points and the lasso line.
+        (rings,) = ax.plot(
+            [], [], linestyle="none", marker="o", markersize=9,
+            markerfacecolor="none", markeredgecolor=_LASSO_PROPS["color"],
+            markeredgewidth=1.0, zorder=4, label="Last lasso",
+        )
 
         ax.axhline(0, color="gray", linewidth=0.8, linestyle="--")
         ax.set_xlabel(x_field)
@@ -466,6 +546,7 @@ class MeasurementEditing:
                     for i in range(len(names))
                 ),
                 Patch(color=_C_OUTLIER, label="Rejected"),
+                rings,
             ],
             fontsize=9,
         )
@@ -486,6 +567,8 @@ class MeasurementEditing:
                 if m_out.any()
                 else np.empty((0, 2))
             )
+            m_ring = lassoed & _visible_mask()
+            rings.set_data(x[m_ring], y[m_ring])
             ax.set_title(
                 title
                 or f"Lasso Editor — {label}  |  {int(sel.sum())} outliers flagged"
@@ -512,18 +595,30 @@ class MeasurementEditing:
                 sel[inside] = False
             else:
                 sel[inside] = True
+            lassoed[:] = inside
             _refresh()
 
-        lasso = LassoSelector(ax, _lasso_callback, useblit=True)
+        # Blit only where the canvas can. From matplotlib 3.11 the selector
+        # makes its line animated whenever useblit is asked for, even on a
+        # canvas that cannot blit (WebAgg); the full redraws WebAgg falls
+        # back to skip animated artists, so the lasso was never painted.
+        lasso = LassoSelector(
+            ax,
+            _lasso_callback,
+            useblit=fig.canvas.supports_blit,
+            props=_LASSO_PROPS,
+        )
 
         # Buttons
-        ax_toggle = plt.axes([0.10, 0.04, 0.20, 0.06])
-        ax_reset = plt.axes([0.34, 0.04, 0.14, 0.06])
-        ax_confirm = plt.axes([0.52, 0.04, 0.14, 0.06])
-        ax_done = plt.axes([0.70, 0.04, 0.14, 0.06])
+        ax_toggle = plt.axes([0.06, 0.04, 0.20, 0.06])
+        ax_unflag = plt.axes([0.29, 0.04, 0.13, 0.06])
+        ax_reset = plt.axes([0.45, 0.04, 0.13, 0.06])
+        ax_confirm = plt.axes([0.61, 0.04, 0.13, 0.06])
+        ax_done = plt.axes([0.77, 0.04, 0.13, 0.06])
         btn_toggle = Button(
             ax_toggle, "Show/Hide Rejected", color="#fff3e0", hovercolor="#ffe0b2"
         )
+        btn_unflag = Button(ax_unflag, "Unflag", color="#f1f8e9", hovercolor="#dcedc8")
         btn_reset = Button(ax_reset, "Reset", color="#e8eaf6", hovercolor="#c5cae9")
         btn_confirm = Button(
             ax_confirm, "Confirm", color="#c8e6c9", hovercolor="#a5d6a7"
@@ -543,15 +638,24 @@ class MeasurementEditing:
             # Commit, hide rejected points, rescale, and keep editing
             _commit()
             show_rejected[0] = False
+            lassoed[:] = False
             _refresh(rescale=True)
 
         def _on_done(_):
             _commit()
-            plt.close(fig)
+            self._close_figure(fig, fig._lasso_widgets)
 
         def _on_reset(_):
             sel[:] = False
+            lassoed[:] = False
             _refresh(rescale=True)
+
+        def _on_unflag(_):
+            # Only the ringed points: a hidden rejected point stays rejected
+            ringed = lassoed & _visible_mask()
+            sel[ringed] = False
+            lassoed[ringed] = False
+            _refresh()
 
         def _on_toggle(_):
             show_rejected[0] = not show_rejected[0]
@@ -561,9 +665,12 @@ class MeasurementEditing:
         btn_done.on_clicked(_on_done)
         btn_reset.on_clicked(_on_reset)
         btn_toggle.on_clicked(_on_toggle)
+        btn_unflag.on_clicked(_on_unflag)
 
         # Keep widget references alive for the lifetime of the figure
-        fig._lasso_widgets = (lasso, btn_toggle, btn_reset, btn_confirm, btn_done)
+        fig._lasso_widgets = (
+            lasso, btn_toggle, btn_unflag, btn_reset, btn_confirm, btn_done
+        )
 
         _refresh(rescale=True)
         return fig
@@ -796,6 +903,10 @@ class MeasurementEditing:
         the measurement models. :meth:`MeasurementSpec.edit` is what puts it back
         on them, resolving the units it should carry.
         """
+        # Deferred: scikit-learn takes most of a second to import, and only
+        # the editing filters need it
+        from sklearn.linear_model import HuberRegressor
+
         dset = self._get_dataset(name)
         residuals = np.array(dset.data["residuals"]).ravel()
         times = np.array(dset.data["t1"]).ravel()
@@ -1048,6 +1159,9 @@ class MeasurementEditing:
         preview : bool
             If True, show a summary plot before applying flags.
         """
+        # Deferred like scikit-learn: scipy.stats is slow to import
+        from scipy.stats import chi2
+
         names = self._resolve_names(dataset_name) if dataset_name else list(self._outlier_flags.keys())
         threshold = chi2.ppf(chi2.cdf(sigma_scale**2, df=1), df=dof)
 
@@ -1097,6 +1211,9 @@ class MeasurementEditing:
         preview : bool
             If True, show the summary plots before applying flags.
         """
+        # Deferred like scikit-learn: scipy.stats is slow to import
+        from scipy.stats import chi2
+
         names = self._resolve_names(dataset_name)
         threshold = chi2.ppf(chi2.cdf(sigma_scale**2, df=1), df=dof)
 
@@ -1717,7 +1834,8 @@ class MeasurementEditing:
         * **Flag**   — apply :meth:`date_range_filter` with ``action='flag'`` to
           all target datasets for the entered epoch range.
         * **Unflag** — apply :meth:`date_range_filter` with ``action='unflag'``.
-        * **Done**   — close the figure and return.
+        * **Done**   — close the figure and return (on WebAgg: freeze the
+          figure and stop the server, see :meth:`lasso_editor`).
 
         Both text boxes accept numeric epoch strings (seconds, e.g.
         ``"705427200.0"``) or ISO 8601 date strings (e.g.
@@ -1794,10 +1912,14 @@ class MeasurementEditing:
 
         btn_flag.on_clicked(lambda _: _apply("flag"))
         btn_unflag.on_clicked(lambda _: _apply("unflag"))
-        btn_close.on_clicked(lambda _: plt.close(fig))
+        btn_close.on_clicked(
+            lambda _: self._close_figure(
+                fig, (tb_t0, tb_t1, btn_flag, btn_unflag, btn_close)
+            )
+        )
 
         _refresh()
-        plt.show()
+        self._show([fig])
 
     # -----------------------------------
     #     Isolation Forest
@@ -1948,6 +2070,10 @@ class MeasurementEditing:
         new_flags : numpy.ndarray of bool
             Points this filter would newly flag.
         """
+        # Deferred: scikit-learn takes most of a second to import, and only
+        # the editing filters need it
+        from sklearn.ensemble import IsolationForest
+
         dsets = [self._get_dataset(name) for name in names]
         columns = [np.asarray(d.data["residuals"], dtype=float).ravel() for d in dsets]
         points = np.column_stack(columns)

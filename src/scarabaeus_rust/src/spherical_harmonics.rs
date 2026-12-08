@@ -12,7 +12,8 @@ use num_dual::{Dual64, DualNum};
 /// Body-fixed spherical-harmonics kernels (normalized coefficients only).
 ///
 /// This is the computational core of `SphericalHarmonicsGravity`: the
-/// Pines/Eckman B_nm recurrence, the acceleration sum, the position Jacobian,
+/// normalized Cunningham B_nm recurrence (Montenbruck & Gill, Satellite Orbits,
+/// Sec. 3.2), the acceleration sum, the position Jacobian,
 /// and the partials with respect to the C_nm / S_nm coefficients.  Everything
 /// frame- or SPICE-related (rotations, ephemerides, estimated-parameter
 /// handling) stays on the Python side, which passes in the body-fixed
@@ -27,9 +28,9 @@ use num_dual::{Dual64, DualNum};
 /// reference frame (given the body-fixed -> reference-frame DCM) so the Python
 /// side does not pay numpy overhead for those 3x3 products.
 ///
-/// Floating-point expressions intentionally mirror the Python implementation
-/// term-by-term (same association order, `powf` for `**`) so results match
-/// the pure-Python reference to machine precision.
+/// Floating-point expressions were ported term by term from the original
+/// Python implementation (same association order, `powf` for `**`), which
+/// they matched to machine precision; that Python path has since been removed.
 ///
 /// The B_nm recurrence and the acceleration sum are generic over
 /// `num_dual::DualNum<f64>` (`f64` in production, `Dual64` for the `*_ad_*`
@@ -486,22 +487,24 @@ impl SphericalHarmonicsCore {
     ///
     /// The body-fixed -> reference-frame DCM is rebuilt from the pole angles as
     /// `SphericalHarmonicsGravity._get_R_b2rf_effective` builds it when the
-    /// pole is estimated: `m_j2rf @ Rz(-(90+RA)) @ Rx(-(90-DEC)) @ Rz(-W)` with
-    /// `W = w0 + pm_rate * d_days` [deg]. `r_rel_rf` is the position relative
-    /// to the harmonics body in the reference frame [km]. Independent of the
-    /// analytical `_compute_partial_by_pole_*`; the two must agree.
+    /// pole is estimated: `m_j2rf @ Rz(-(90+RA)) @ Rx(-(90-DEC)) @ Rz(-W)`.
+    /// `w_deg` is the model's prime-meridian angle W [deg], from
+    /// `SphericalHarmonicsGravity._iau_angles_deg`, taken as it is: W =
+    /// W0 + PM * d_days is linear in PM, so its PM seed is dW/dPM = d_days.
+    /// `r_rel_rf` is the position relative to the harmonics body in the
+    /// reference frame [km]. Independent of the analytical
+    /// `_compute_partial_by_pole_*`; the two must agree.
     ///
     /// Returns (a_rf, [da/dRA, da/dDEC, da/dPM]); the acceleration value lets
     /// the caller confirm this rotation is the one the model uses.
-    #[pyo3(signature = (r_rel_rf, m_j2rf, ra, dec, w0, pm_rate, d_days, mu, cnm, snm))]
+    #[pyo3(signature = (r_rel_rf, m_j2rf, ra, dec, w_deg, d_days, mu, cnm, snm))]
     fn compute_partial_by_pole_ad_rf<'py>(
         &self,
         r_rel_rf: [f64; 3],
         m_j2rf: PyReadonlyArray2<'py, f64>,
         ra: f64,
         dec: f64,
-        w0: f64,
-        pm_rate: f64,
+        w_deg: f64,
         d_days: f64,
         mu: f64,
         cnm: PyReadonlyArray2<'py, f64>,
@@ -515,11 +518,15 @@ impl SphericalHarmonicsCore {
         let mut acc = [0.0_f64; 3];
         let mut partials = [[0.0_f64; 3]; 3];
         for k in 0..3 {
-            // seed RA, DEC or the prime-meridian rate (derivative = 1)
-            let mut p = [Dual64::from(ra), Dual64::from(dec), Dual64::from(pm_rate)];
-            p[k] = p[k].derivative();
-            let w_deg = Dual64::from(w0) + p[2] * Dual64::from(d_days);
-            let r_b2rf = Self::mat_mul(&m_j2rf, &Self::iau_b2j(p[0], p[1], w_deg));
+            // seed RA, DEC (derivative = 1) or the prime-meridian rate
+            // through W (dW/dPM = d_days)
+            let mut p = [Dual64::from(ra), Dual64::from(dec), Dual64::from(w_deg)];
+            if k < 2 {
+                p[k] = p[k].derivative();
+            } else {
+                p[2] = Dual64::new(w_deg, d_days);
+            }
+            let r_b2rf = Self::mat_mul(&m_j2rf, &Self::iau_b2j(p[0], p[1], p[2]));
             let r_bf = Self::rotate_vec(&Self::transpose(&r_b2rf), r_rel);
             let (br, bi) = self.bnm(r_bf);
             let acc_bf = self.accel(&br, &bi, Dual64::from(mu), &c.view(), &s.view());
@@ -662,7 +669,10 @@ impl SphericalHarmonicsCore {
         out
     }
 
-    /// Normalized exterior B_nm recurrence (Pines/Eckman), body-fixed frame.
+    /// Normalized exterior solid harmonics, body-fixed frame:
+    /// B_nm = V_nm + i W_nm = (R/r)^(n+1) Pbar_nm(sin(lat)) e^(i m lon),
+    /// for n, m up to order + 2, by the Cunningham sectorial and vertical
+    /// recurrences (Montenbruck & Gill eqs. 3.29-3.30, normalized).
     fn bnm<T: DualNum<f64> + Copy>(&self, r_bf: [T; 3]) -> (Array2<T>, Array2<T>) {
         let n_size = self.order + 3;
         let (x, y, z) = (r_bf[0], r_bf[1], r_bf[2]);
@@ -708,7 +718,8 @@ impl SphericalHarmonicsCore {
         (br, bi)
     }
 
-    /// Acceleration sum over the normalized expansion, body-fixed frame.
+    /// Acceleration sum over the normalized expansion, body-fixed frame
+    /// (Montenbruck & Gill eq. 3.33, normalized; uses the degree n+1 B terms).
     fn accel<T: DualNum<f64> + Copy>(
         &self,
         br: &Array2<T>,
@@ -750,6 +761,8 @@ impl SphericalHarmonicsCore {
     }
 
     /// da/dr for the normalized expansion, body-fixed frame, row-major 3x3.
+    /// Cunningham second derivatives from the degree n+2 B terms; d(ay)/dy
+    /// comes from Laplace's equation (the gradient has zero trace).
     fn jacobian(
         &self,
         br: &Array2<f64>,

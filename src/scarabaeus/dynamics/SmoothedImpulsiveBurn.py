@@ -322,7 +322,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
                 if key in current_state:
                     val = current_state[key]
                     val = val.values if hasattr(val, "values") else val
-                    return np.asarray(val, dtype=float).reshape(3)
+                    return np.atleast_1d(val).astype(float).reshape(3)
 
             if index in self._dv_map:
                 return self._dv_map[index]
@@ -355,7 +355,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
                 if key in current_state:
                     val = current_state[key]
                     val = val.values if hasattr(val, "values") else val
-                    return float(np.atleast_1d(val)[0])
+                    return np.atleast_1d(val).astype(float)[0]
 
             if index in self._dt_map:
                 return self._dt_map[index]
@@ -405,13 +405,35 @@ class SmoothedImpulsiveBurn(DynamicModel):
 
         Notes
         -----
-        ``sech^2`` is evaluated as ``1 - tanh^2`` rather than ``1/cosh^2``: for
-        arguments far from the pulse, ``cosh`` overflows to infinity, while
-        ``tanh`` saturates cleanly at +/-1 and yields an exact zero.
+        ``sech^2`` is evaluated by :meth:`_sech2`, which keeps full relative
+        precision in the tails of the pulse.
         """
-        th = np.tanh(self._a * (epoch - t_dv))
-        sech2 = 1.0 - th * th
-        return sech2 / self._normalization(t_dv)
+        return self._sech2(self._a * (epoch - t_dv)) / self._normalization(t_dv)
+
+    @staticmethod
+    def _sech2(x: float) -> float:
+        """
+        :math:`\\operatorname{sech}^2 x`, accurate to full relative precision.
+
+        Parameters
+        ----------
+        x : float
+            Argument.
+
+        Returns
+        -------
+        float
+            :math:`4 e^{-2|x|} / (1 + e^{-2|x|})^2`.
+
+        Notes
+        -----
+        ``1/cosh^2`` overflows far from the pulse, and ``1 - tanh^2`` loses
+        every digit there: once ``tanh^2`` rounds to within a few ulps of one,
+        the difference is a multiple of the machine epsilon. The exponential
+        form is the same function, with an argument that only underflows.
+        """
+        e = np.exp(-2.0 * np.abs(x))
+        return 4.0 * e / (1.0 + e) ** 2
 
     def _normalization(self, t_dv: float) -> float:
         """
@@ -449,8 +471,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
         """
         if self._t0 is None:
             return 0.0
-        th = np.tanh(self._a * (t_dv - self._t0))
-        return 1.0 - th * th
+        return self._sech2(self._a * (t_dv - self._t0))
 
     def compute_acceleration(
         self,
@@ -611,7 +632,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
         )
 
         th = np.tanh(self._a * (epoch - t_dv))
-        sech2 = 1.0 - th * th
+        sech2 = self._sech2(self._a * (epoch - t_dv))
 
         norm = self._normalization(t_dv)
         d_pulse = (2.0 * self._a * sech2 * th) / norm - (

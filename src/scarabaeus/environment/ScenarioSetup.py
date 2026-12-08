@@ -14,6 +14,7 @@ from scarabaeus import (
     SpiceManager,
 )
 
+import copy
 import scarabaeus.utils.NumpyWrapper as np
 import warnings
 from scarabaeus.utils.Utils import Utils
@@ -72,6 +73,19 @@ class ScenarioSetup:
     Enforces mission constraints such as maximum numbers of legs and impulsive burns.
     """
 
+    # ------------------#
+    # region Exceptions #
+    # ------------------#
+    class DuplicateUVecNameError(ValueError):
+        """Raised when two finite burn legs carry a ``u_vec`` state with the
+        same name, size, owner and frame. Those components share one slot of
+        the scenario state, so the second burn would fly the first one's
+        direction; each burn leg needs its own name (``u_vec``, ``u_vec1``,
+        ``u_vec2``, ...)."""
+
+    # endregion Exceptions #
+    # ------------------#
+
     # --------------------#
     # region Constructor #
     # --------------------#
@@ -91,10 +105,11 @@ class ScenarioSetup:
         self._origin = self.mission_sequence.origins[0]
         self._atol = 2.220446049250313e-11
         self._rtol = 2.220446049250313e-11
-        self._state_size_old = self.mission_sequence.states_n[0]
-        self._state_vector_old = self.mission_sequence.models[0]
-        self._delta_v = None
+        self._reset_chain()
         self._primary_body = self.mission_sequence.primary_body
+
+        # Each burn leg needs its own u_vec state (u_vec, u_vec1, ...).
+        self._check_burn_u_vec_states()
 
         # Create the full scenario state definition and index mapping based on the mission sequence
         self._scenario_full_state_def = self._build_scenario_state_def()
@@ -109,18 +124,8 @@ class ScenarioSetup:
         )
         self._x_ic = self._x_ref0.copy()
 
-        # Create dictionaries to store the segment data
-        self._segment_positions = {segment: None for segment in mission_sequence.names}
-        self._segment_velocities = {segment: None for segment in mission_sequence.names}
-        self._segment_parameters = {segment: None for segment in mission_sequence.names}
-        self._segment_STMs = {segment: None for segment in mission_sequence.names}
-        self._segment_epochsTDB = {segment: None for segment in mission_sequence.names}
-
-        # Store data
-        self._total_components = {}
-        self._total_parameters = []
-        self._STM = []
-        self._full_propagated_state_array = None
+        # Per-segment and concatenated outputs of propagate()
+        self._reset_outputs()
 
     # ----------------------#
     # region    Properties #
@@ -217,6 +222,11 @@ class ScenarioSetup:
         """
         if self._full_propagated_state_array is not None:
             return self._full_propagated_state_array
+        if self._propagated_state_array is None:
+            raise RuntimeError(
+                "No propagated state found. Call scenario.propagate() before "
+                "accessing propagated_state_array."
+            )
         warnings.warn(
             "propagated_state_array only contains the last propagated leg. "
             "To write a full multi-leg SPK use Trajectory(leg_array=scenario) instead.",
@@ -247,11 +257,42 @@ class ScenarioSetup:
         return self._segment_parameters
 
     @property
+    def segment_states(self) -> dict:
+        """
+        Maps leg names to the propagated state of that leg: the
+        ``(name, size, estimation, dynamics, owner, value)`` tuples of its
+        :class:`~scarabaeus.StateArray`, with a dynamic value holding one row
+        per epoch. ``None`` for events that are not propagated legs, and
+        before propagation. :meth:`Trajectory.parameter_history` reads the
+        leg parameters from here.
+        """
+        return getattr(self, "_segment_states", {})
+
+    @property
     def segment_STMs(self) -> dict:
         """
         Maps segment names to STM arrays.
         """
         return self._segment_STMs
+
+    @property
+    def segment_integrated_STMs(self) -> dict:
+        """
+        Maps segment names to STM arrays in each leg's integrated coordinates.
+
+        Each entry is the leg propagator's
+        :attr:`~scarabaeus.Propagator.integrated_STM`: the same matrix as the
+        :attr:`segment_STMs` entry when the leg has no ``integration_centers``,
+        and otherwise :math:`W = T \\Phi T^{-1}`, with each centered body
+        referred to its center. ``None`` where the STM was not propagated.
+
+        With ``map_STM_to_t0``, a later leg starts from the previous leg's
+        final matrix here, mapped across the node in these coordinates (see
+        :meth:`_update_integrated_stm`), not from the :attr:`segment_STMs`
+        matrix centered again: its coupling blocks keep the digits of one
+        uninterrupted centered integration.
+        """
+        return self._segment_integrated_STMs
 
     @property
     def segment_epochsTDB(self) -> dict:
@@ -795,25 +836,33 @@ class ScenarioSetup:
             if raw_vals.ndim == 0:
                 # scalar parameter -> repeat over segment
                 vals = np.full((n_keep, 1), float(raw_vals))
+                end = np.full((1, 1), float(raw_vals))
             elif raw_vals.ndim == 1:
                 if raw_vals.size == int(size):
                     # component vector template (e.g. static 3-vector or scalar packed as len=size)
                     vals = np.tile(raw_vals.reshape(1, -1), (n_keep, 1))
+                    end = raw_vals.reshape(1, -1)
                 else:
                     # already a 1D time history for scalar quantity
                     vals = raw_vals[:-1] if drop_last else raw_vals
                     vals = np.asarray(vals).reshape(-1, 1)
+                    end = raw_vals[-1:].reshape(1, 1)
             else:
                 # assume first dimension is time
                 vals = raw_vals[:-1] if drop_last else raw_vals
+                end = raw_vals[-1:]
 
             new_awf = ArrayWFrame(ArrayWUnits(vals, q.units), awf.frame)
             new_epochs = EpochArray(ArrayWUnits(e_vals, e_units).values, sys=e_frame)
+            # Segment endpoint, kept even when dropped: a component the next
+            # segment does not declare ends on it.
+            seg_end = (np.atleast_1d(epochs.times.values)[-1], end)
 
             if key not in self._total_components:
                 self._total_components[key] = {
                     "awf": new_awf,
                     "epochs": new_epochs,
+                    "end": seg_end,
                     "meta": {
                         "name": name,
                         "size": int(size),
@@ -840,6 +889,7 @@ class ScenarioSetup:
                     ArrayWUnits(stacked_time, prev_ep.times.units).values,
                     sys=prev_ep.system,
                 )
+                self._total_components[key]["end"] = seg_end
 
     def _build_full_propagated_state_array(self) -> StateArray:
         """
@@ -848,7 +898,9 @@ class ScenarioSetup:
         Uses the accumulated per-component time histories to construct a single
         StateArray whose epoch spans from the start of the first propagated leg to
         the end of the last.  Static parameters are represented by their first
-        time-step value; dynamic parameters retain the full time history.
+        time-step value; dynamic parameters retain the full time history.  A
+        dynamic parameter absent from some legs holds its value over them: the
+        value it enters with before its first leg, the last one it had after.
 
         Returns the last-leg StateArray as a fallback if _total_components is empty.
         """
@@ -887,11 +939,31 @@ class ScenarioSetup:
                 )
             else:
                 use_awf = full_awf
+                vals = np.asarray(full_awf.quantity.values)
+                t_full = np.atleast_1d(full_epochs.times.values)
+                if vals.shape[0] != t_full.size:
+                    t_have = np.atleast_1d(item["epochs"].times.values)
+                    t_end, end = item["end"]
+                    if t_end > t_have[-1]:
+                        t_have = np.append(t_have, t_end)
+                        vals = np.vstack((vals, end))
+                    idx = np.searchsorted(t_have, t_full, side="right") - 1
+                    use_awf = ArrayWFrame(
+                        ArrayWUnits(
+                            vals[np.clip(idx, 0, t_have.size - 1)],
+                            full_awf.quantity.units,
+                        ),
+                        full_awf.frame,
+                    )
 
             components.append((name, size, est_type, dyn_type, body, use_awf))
 
         if not components:
             return self._propagated_state_array
+
+        # One origin for the whole array: legs after an origin switch were
+        # propagated about their own
+        components = self._components_about_origin(components, full_epochs)
 
         sd = StateDefinition.from_components(self._ordered_components(components))
         return StateArray(
@@ -900,7 +972,78 @@ class ScenarioSetup:
             state=sd,
         )
 
-    def propagate(self, verbose: bool = True) -> None:
+    def _components_about_origin(self, components: list, epochs: EpochArray) -> list:
+        """
+        Re-express stacked positions and velocities about the scenario origin.
+
+        Each leg is propagated about its own origin, so after an origin switch
+        (Sun to Earth, say) the stacked samples are about the new one, while
+        the full-mission :class:`StateArray` has the single origin
+        :attr:`origin`. Each body's position and velocity are moved to that
+        origin sample by sample (:meth:`SpiceManager.transform_states`); the
+        frame is unchanged.
+
+        Parameters
+        ----------
+        components : list
+            ``(name, size, estimation, dynamics, owner, value)`` tuples, a
+            dynamic value holding one row per epoch.
+        epochs : EpochArray
+            The epochs of those rows.
+
+        Returns
+        -------
+        list
+            The same tuples, with positions and velocities about
+            :attr:`origin`. Returned as given when every leg shares it.
+        """
+        # Origin of each sample: that of the leg it comes from. A node shared
+        # by two legs belongs to the later one, whose sample the totals keep.
+        times = np.atleast_1d(np.asarray(epochs.times.values, dtype=float))
+        sample_origins = np.full(times.size, self._origin, dtype=object)
+        for i, ev_type in enumerate(self.mission_sequence.types):
+            if ev_type not in ("Leg", "Finite Burn"):
+                continue
+            leg_times = self._segment_epochsTDB.get(self.mission_sequence.names[i])
+            if leg_times is None:
+                continue
+            leg_times = np.atleast_1d(np.asarray(leg_times, dtype=float))
+            in_leg = (times >= leg_times.min()) & (times <= leg_times.max())
+            sample_origins[in_leg] = self.mission_sequence.props[i].prop_origin
+        if all(o.name == self._origin.name for o in sample_origins):
+            return components
+
+        # Each body's position and velocity rows, moved together
+        rows = {}
+        for k, (name, _, _, dyn_type, body, _) in enumerate(components):
+            if name in ("position", "velocity") and dyn_type != "static":
+                rows.setdefault(self._sid(body), {}).setdefault(name, k)
+        moved = list(components)
+        for body_rows in rows.values():
+            if "position" not in body_rows:
+                continue
+            parts = [components[body_rows["position"]]]
+            if "velocity" in body_rows:
+                parts.append(components[body_rows["velocity"]])
+            frame = parts[0][5].frame
+            columns = [
+                np.asarray(part[5].quantity.convert_to(unit).values, dtype=float)
+                for part, unit in zip(parts, (km, km / sec))
+            ]
+            states = SpiceManager.transform_states(
+                epochs, np.hstack(columns), list(sample_origins), frame,
+                self._origin, frame,
+            )
+            for j, (part, unit) in enumerate(zip(parts, (km, km / sec))):
+                name, size, est_type, dyn_type, body, awf = part
+                value = ArrayWUnits(states[:, 3 * j:3 * j + 3], unit)
+                moved[body_rows[name]] = (
+                    name, size, est_type, dyn_type, body,
+                    ArrayWFrame(value.convert_to(awf.quantity.units), awf.frame),
+                )
+        return moved
+
+    def propagate(self, verbose: bool = True, start_from: int = 0) -> None:
         """
         Executes the propagation of the mission sequence through all defined legs and impulsive burns.
 
@@ -909,11 +1052,21 @@ class ScenarioSetup:
 
         Key behaviors:
 
+        - A full run (``start_from=0``) starts from the scenario initial
+          condition, the one set at construction or by the last
+          reinitialization, and replaces the outputs of the previous run;
+          calling it twice gives the same result.
+
         - For each Leg/Finite Burn:
 
           * build the leg-to-global mapping
           * extract leg IC from global vector
           * apply any pending impulsive burn to BOTH (global and leg IC) consistently
+          * hand the previous leg's final state over in the integrated
+            coordinates (see :meth:`_update_integrated_state`), and with
+            ``map_STM_to_t0`` its final STM (:meth:`_update_integrated_stm`),
+            so that a relative orbit keeps the digits the global vector,
+            referred to the origin, rounds away
           * propagate
           * update global vector from terminal propagated state
 
@@ -926,9 +1079,28 @@ class ScenarioSetup:
         Parameters
         ----------
         verbose : bool, optional
-            When ``True`` (default), print segment progress and initial-condition
-            summaries to stdout during propagation.  Set to ``False`` to silence
-            all output.
+            When ``True`` (default), print segment progress, initial-condition
+            summaries and the global state after each segment to stdout during
+            propagation.  Set to ``False`` to silence all output.
+        start_from : int, optional
+            Index into the mission sequence to start propagating from. Segments
+            before it are not re-propagated and keep their cached results.
+            Default is 0, which propagates the whole sequence.
+
+        Notes
+        -----
+        - ``start_from == 0`` rewinds the global state to the initial
+          condition, clears any pending impulsive dv, the outputs of the
+          previous run and the leg-to-leg chain (:meth:`_reset_chain`), and
+          resets each body's mass history. ``start_from > 0`` does none of this
+          and continues from the state already in place, with the final STM of
+          the last propagated segment before ``start_from``
+          (:meth:`_restore_chain`).
+        - ``start_from > 0`` is therefore meant to follow
+          :meth:`modify_maneuver`, which restores the global state to the
+          terminal of the last segment before the index it returns and clears
+          every cache from that index onward. Pass that index as
+          ``start_from``.
         """
 
         # ----------------------------
@@ -954,13 +1126,27 @@ class ScenarioSetup:
             return vel_keys[0]
 
         # ----------------------------
-        # Pending DV bookkeeping
+        # Leg-to-leg bookkeeping
         # ----------------------------
-        # We apply dv to global at the NEXT leg, once we know the leg's velocity key mapping.
-        if not hasattr(self, "_pending_dv_vals"):
-            self._pending_dv_vals = None
-            self._pending_dv_units = None
-            self._pending_dv_frame_name = None
+        # A burn's dv is applied to global at the NEXT leg, once we know the
+        # leg's velocity key mapping.
+        if start_from == 0:
+            # A repeated run (every filter iteration) must not inherit the
+            # last run's final STM or a trailing burn.
+            self._reset_chain()
+
+            # Every full run starts from the scenario initial condition. The
+            # loop below overwrites the global vector with each leg's terminal
+            # state, so a second propagate() without a reinitialization in
+            # between continued from the last run's end state, and stacked its
+            # totals onto that run's.
+            self._global_state_value = self._x_ic.copy()
+            self._reset_outputs()
+        else:
+            # The segments before start_from keep their outputs, and the first
+            # one propagated again continues from the last of them, not from
+            # the last segment of the previous run.
+            self._restore_chain(start_from)
 
         # ---------------------------------
         # Initialize "previous" leg context (for burn snapshots)
@@ -969,6 +1155,7 @@ class ScenarioSetup:
         last_v = None
         last_par = None
         last_stms = None
+        last_integrated_stms = None
         last_epochs = None
         last_leg_offsets = (
             None  # store offsets from last propagated leg (useful for dv routing)
@@ -978,17 +1165,21 @@ class ScenarioSetup:
         # spacecraft, so a repeated propagation of this sequence (every filter
         # iteration) must first rewind the spacecraft to its initial mass.
         # Otherwise the first leg inherits the previous run's final mass.
-        reset_bodies = set()
-        for sequence in range(self.len_sequence):
-            if self.mission_sequence.types[sequence] not in ("Leg", "Finite Burn"):
-                continue
-            body = self.mission_sequence.props[sequence].primary_body
-            if id(body) not in reset_bodies:
-                reset_bodies.add(id(body))
-                body.reset_mass_history()
+        # A partial propagation (start_from > 0) must not rewind: the segments
+        # before start_from are not re-propagated, and modify_maneuver has
+        # already truncated the mass history to exactly the profiles they fitted.
+        if start_from == 0:
+            reset_bodies = set()
+            for sequence in range(self.len_sequence):
+                if self.mission_sequence.types[sequence] not in ("Leg", "Finite Burn"):
+                    continue
+                body = self.mission_sequence.props[sequence].primary_body
+                if id(body) not in reset_bodies:
+                    reset_bodies.add(id(body))
+                    body.reset_mass_history()
 
         # Loop through mission sequence
-        for sequence in range(self.len_sequence):
+        for sequence in range(start_from, self.len_sequence):
 
             seg_type = self.mission_sequence.types[sequence]
             seg_name = self.mission_sequence.names[sequence]
@@ -1029,6 +1220,9 @@ class ScenarioSetup:
                 # If there is a pending impulsive burn, apply it to the GLOBAL state now
                 # (so scenario-global state is correct at the burn node)
                 # -------------------------
+                # ((leg start, leg end) of the velocity it went to, dv), for
+                # the integrated initial state of this leg
+                node_dv = None
                 if self._pending_dv_vals is not None:
                     vel_key = _first_velocity_key(leg_offsets)
                     if vel_key is None:
@@ -1044,6 +1238,7 @@ class ScenarioSetup:
                     self._global_state_value[gs:ge] = (
                         self._global_state_value[gs:ge] + self._pending_dv_vals
                     )
+                    node_dv = (leg_offsets[vel_key], self._pending_dv_vals)
 
                     # clear pending dv
                     self._pending_dv_vals = None
@@ -1117,25 +1312,19 @@ class ScenarioSetup:
                             )
                     leg_state_list = converted
 
+                # -------------------------
+                # STM sized/mapped to this leg definition. Mapped before the
+                # leg IC is built: _state_vector_old must still hold the
+                # previous leg's layout, the one _STM_old is expressed in.
+                # -------------------------
+                new_STM = self._update_stm(leg_state)
+
                 # Create fresh StateArray for this leg
-                self._state_vector_old = StateArray(
+                leg_ic = StateArray(
                     epoch=epochs[0],
                     origin=self.mission_sequence.props[sequence].prop_origin,
                     state=StateDefinition.from_components(leg_state_list),
                 )
-
-                # -------------------------
-                # STM sized/mapped to this leg definition
-                # -------------------------
-                new_STM = self._update_stm(leg_state)
-
-                # -------------------------
-                # Apply delta_v model to the LEG IC as well (if you still use this hook)
-                # (Global has already been updated above; this keeps the leg IC consistent
-                #  with whatever reinitialize_with_dv does internally.)
-                # -------------------------
-                if self.delta_v is not None:
-                    self._delta_v = None
 
                 # -------------------------
                 # Initialize and propagate
@@ -1151,7 +1340,7 @@ class ScenarioSetup:
                         dyn_type,
                         body,
                         awf,
-                    ) in self._state_vector_old.state:
+                    ) in leg_ic.state:
                         sid = getattr(body, "spice_id", None)
                         frame = getattr(getattr(awf, "frame", None), "name", None)
                         vals = np.asarray(awf.quantity.values).reshape(-1)
@@ -1166,15 +1355,46 @@ class ScenarioSetup:
                 tspan_leg = (epochs[0], epochs[-1]) if deferred else epochs
 
                 self.propagator.reinitialize(
-                    state_vector=self._state_vector_old,
+                    state_vector=leg_ic,
                     tspan=tspan_leg,
                     STM0=new_STM,
                     atol=atol,
                     rtol=rtol,
                     dormant_parameters=self._dormant_parameters[sequence],
                 )
+                if (
+                    self.map_STM_to_t0
+                    and self._integrated_STM_old is not None
+                    and self.propagator.propagate_STM
+                ):
+                    # The same initial STM, mapped in the integrated
+                    # coordinates: STM0 alone lacks the coupling digits
+                    self.propagator.integrated_STM0 = self._update_integrated_stm(
+                        leg_state
+                    )
+                # The initial state too: leg_ic, referred to the origin, lacks
+                # the digits of a relative orbit. None leaves the leg to center
+                # leg_ic itself, as across an origin change, where the state
+                # takes a SPICE offset instead.
+                self.propagator.integrated_state0 = (
+                    None
+                    if origins_differ
+                    else self._update_integrated_state(leg_state, seg_name, node_dv)
+                )
 
-                self.propagator.propagate()
+                # The burn now sits in this leg's initial STM; the global state
+                # took its dv above.
+                self._delta_v = None
+
+                # verbose=False silences the leg's progress output too, for
+                # this run only: the leg keeps its own display_progress setting
+                shows_progress = self.propagator.display_progress
+                try:
+                    self.propagator.propagate(
+                        display_progress=shows_progress and bool(verbose)
+                    )
+                finally:
+                    self.propagator.display_progress = shows_progress
                 sa = self.propagator.propagated_state_array
                 self._propagated_state_array = sa
 
@@ -1208,7 +1428,8 @@ class ScenarioSetup:
                 # Update legacy tracking variable
                 # -------------------------
                 self._state_size_old = sum(int(t[1]) for t in leg_state)
-                self._et_old = epochs[-1]
+                # DEAD CODE (unused, verified via vulture + repo-wide search): no callers found
+                # self._et_old = epochs[-1]
 
                 # Update state_vector_old to terminal state (needed by _update_stm and _merge_state_list_with_old)
                 terminal_state_list = self._extract_leg_state_from_global(
@@ -1236,6 +1457,11 @@ class ScenarioSetup:
                 par = other_components if len(other_components) > 0 else None
 
                 stms = self.propagator.STM if self.propagator.propagate_STM else None
+                integrated_stms = (
+                    self.propagator.integrated_STM
+                    if self.propagator.propagate_STM
+                    else None
+                )
 
                 # Update STM_old from last propagated STM (needed by _update_stm at next node)
                 if self.propagator.propagate_STM and stms is not None:
@@ -1246,8 +1472,31 @@ class ScenarioSetup:
                         ArrayWUnits(stm_last, stms.quantity.units),
                         stms.frame,
                     )
+                    self._integrated_STM_old = np.asarray(
+                        integrated_stms.quantity.values
+                    )[-1, :].reshape(self._state_size_old, self._state_size_old)
                 else:
                     self._STM_old = None
+                    self._integrated_STM_old = None
+
+                # The final state in the integrated coordinates, for the next
+                # leg's initial one (see _update_integrated_state)
+                self._integration_transform_old = (
+                    self.propagator.integration_transform(),
+                    self.propagator.integration_transform(inverse=True),
+                )
+                self._integrated_state_old = (
+                    (
+                        np.asarray(
+                            self.propagator.integrated_state.quantity.values,
+                            dtype=float,
+                        )[-1, :].copy(),
+                        self._leg_to_global_maps[seg_name],
+                        self.propagator.base_frame.name,
+                    )
+                    if self._integrates_in_state_frame(leg_state)
+                    else None
+                )
 
                 # -------------------------
                 # Store per-segment outputs
@@ -1255,7 +1504,9 @@ class ScenarioSetup:
                 self.segment_positions[seg_name] = r
                 self.segment_velocities[seg_name] = v
                 self.segment_parameters[seg_name] = par
+                self._segment_states[seg_name] = sa.state
                 self.segment_STMs[seg_name] = stms
+                self._segment_integrated_STMs[seg_name] = integrated_stms
                 self.segment_epochsTDB[seg_name] = epochs.times.values
 
                 # -------------------------
@@ -1276,6 +1527,7 @@ class ScenarioSetup:
                     stms,
                     epochs,
                 )
+                last_integrated_stms = integrated_stms
                 last_leg_offsets = leg_offsets
 
             # ============================================================
@@ -1377,15 +1629,19 @@ class ScenarioSetup:
                     last_par if last_par is not None else None
                 )
 
-                # STM snapshot at burn time
-                if last_stms is not None and hasattr(last_stms, "quantity"):
-                    st_last = np.asarray(last_stms.quantity.values)[-1, ...]
-                    self._segment_STMs[seg_name] = ArrayWFrame(
-                        ArrayWUnits(st_last, last_stms.quantity.units),
-                        last_stms.frame,
-                    )
-                else:
-                    self._segment_STMs[seg_name] = None
+                # STM snapshots at burn time, origin-referred and integrated
+                for store, last in (
+                    (self._segment_STMs, last_stms),
+                    (self._segment_integrated_STMs, last_integrated_stms),
+                ):
+                    if last is not None and hasattr(last, "quantity"):
+                        st_last = np.asarray(last.quantity.values)[-1, ...]
+                        store[seg_name] = ArrayWFrame(
+                            ArrayWUnits(st_last, last.quantity.units),
+                            last.frame,
+                        )
+                    else:
+                        store[seg_name] = None
 
                 # Epoch at burn time: keep consistent type (array)
                 self._segment_epochsTDB[seg_name] = np.atleast_1d(
@@ -1490,107 +1746,361 @@ class ScenarioSetup:
           corresponding velocity blocks if `self.delta_v` is set.
         """
 
-        def _sid(body):
-            return getattr(body, "spice_id", None)
-
-        def _build_block_offsets(state_list):
-            """
-            Returns
-            -------
-            mapping : dict
-                (name, sid, occurrence_index) -> (start, end, size)
-            mapping_simple : dict
-                (name, sid) -> list of (start,end,size)
-            """
-            mapping = {}
-            mapping_simple = {}
-            cursor = 0
-            counts = {}
-            for name, size, _, _, body, _ in state_list:
-                sid = _sid(body)
-                k_simple = (name, sid)
-                counts[k_simple] = counts.get(k_simple, 0) + 1
-                occ = counts[k_simple] - 1
-                start = cursor
-                end = cursor + int(size)
-                mapping[(name, sid, occ)] = (start, end, int(size))
-                mapping_simple.setdefault((name, sid), []).append(
-                    (start, end, int(size))
-                )
-                cursor = end
-            return mapping, mapping_simple, cursor
-
-        # New STM size
         new_state_size = sum(int(t[1]) for t in new_list)
-        new_STM = np.eye(new_state_size)
 
-        # If we don't have an old STM (first leg), just return identity (+ dv_man tweak below)
-        if getattr(self, "_STM_old", None) is None or not self.map_STM_to_t0:
-            # Still apply dv_man MTM structure if requested
-            if self.delta_v is not None:
-                _, new_simple, _ = _build_block_offsets(new_list)
-                # Find velocity block (prefer same owner as dv_man if ambiguous)
-                vel_candidates = [k for k in new_simple.keys() if k[0] == "velocity"]
-                for dv_key in ("dv_man", "dv_man1", "dv_man2"):
-                    dv_candidates = [k for k in new_simple.keys() if k[0] == dv_key]
-                    if not dv_candidates or not vel_candidates:
-                        continue
-                    # Pair by same sid when possible
-                    for dvk in dv_candidates:
-                        sid = dvk[1]
-                        velk = (
-                            ("velocity", sid)
-                            if ("velocity", sid) in new_simple
-                            else vel_candidates[0]
-                        )
-                        v0, v1, vdim = new_simple[velk][0]
-                        d0, d1, ddim = new_simple[dvk][0]
-                        k = vdim if vdim < ddim else ddim
-                        new_STM[v0:v1, d0:d1] = np.eye(k)
-            return new_STM
+        if self._STM_old is None or not self.map_STM_to_t0:
+            # First leg, or no mapping: identity (+ dv_man tweak below)
+            new_STM = np.eye(new_state_size)
+        else:
+            # Build old layout maps using the *existing* state_vector_old.state (previous definition)
+            old_list = list(self._state_vector_old.state)
 
-        # Build old layout maps using the *existing* state_vector_old.state (previous definition)
-        old_list = list(self._state_vector_old.state)
+            # Old STM numeric matrix (support ArrayWFrame/ArrayWUnits or ndarray)
+            try:
+                STM_old_mat = np.asarray(self._STM_old.quantity.values, dtype=float)
+            except Exception:
+                STM_old_mat = np.asarray(self._STM_old, dtype=float)
 
-        # ``new_simple`` drives the dv_man MTM injection below.
-        _, new_simple, _ = _build_block_offsets(new_list)
+            # Safety: ensure square
+            if STM_old_mat.ndim != 2 or STM_old_mat.shape[0] != STM_old_mat.shape[1]:
+                raise ValueError(
+                    f"STM_old must be square, got shape {STM_old_mat.shape}."
+                )
 
-        # Old STM numeric matrix (support ArrayWFrame/ArrayWUnits or ndarray)
-        try:
-            STM_old_mat = np.asarray(self._STM_old.quantity.values, dtype=float)
-        except Exception:
-            STM_old_mat = np.asarray(self._STM_old, dtype=float)
-
-        # Safety: ensure square
-        if STM_old_mat.ndim != 2 or STM_old_mat.shape[0] != STM_old_mat.shape[1]:
-            raise ValueError(f"STM_old must be square, got shape {STM_old_mat.shape}.")
-
-        # Reorder/select the old STM into the new layout: Phi' = Q Phi Q^T, with
-        # an identity block for any newly augmented states. The Q operator matches
-        # blocks on (name, spice_id, occurrence) — same convention as before.
-        Q, _q_n, q_new_blocks = Utils.build_reorder_operator(old_list, new_list)
-        new_STM = Utils.reorder_stm(Q, STM_old_mat, q_new_blocks)
+            # Reorder/select the old STM into the new layout: Phi' = Q Phi Q^T, with
+            # an identity block for any newly augmented states. The Q operator matches
+            # blocks on (name, spice_id, occurrence) — same convention as before.
+            Q, _q_n, q_new_blocks = Utils.build_reorder_operator(old_list, new_list)
+            new_STM = Utils.reorder_stm(Q, STM_old_mat, q_new_blocks)
 
         # dv_man -> MTM injection
-        if self.delta_v is not None:
-            vel_candidates = [k for k in new_simple.keys() if k[0] == "velocity"]
-            for dv_key in ("dv_man", "dv_man1", "dv_man2"):
-                dv_candidates = [k for k in new_simple.keys() if k[0] == dv_key]
-                if not dv_candidates or not vel_candidates:
-                    continue
-
-                for dvk in dv_candidates:
-                    sid = dvk[1]
-                    velk = (
-                        ("velocity", sid)
-                        if ("velocity", sid) in new_simple
-                        else vel_candidates[0]
-                    )
-                    v0, v1, vdim = new_simple[velk][0]
-                    d0, d1, ddim = new_simple[dvk][0]
-                    new_STM[v0:v1, d0:d1] = np.eye(min(vdim, ddim))
+        for v, dv in self._dv_injections(new_list):
+            new_STM[v, dv] = np.eye(min(v.stop - v.start, dv.stop - dv.start))
 
         return new_STM
+
+    def _update_integrated_stm(self, new_list: list) -> np.ndarray:
+        """
+        The initial STM of the leg laid out as ``new_list`` in its integrated
+        coordinates, mapped from the previous leg's final one.
+
+        :meth:`_update_stm` gives :math:`\\Phi_0 = Q \\Phi_1 Q^T + E`, from the
+        previous leg's final origin-referred :math:`\\Phi_1`, with ``E`` the
+        identity on states new to this leg. With the two legs integrating
+        :math:`W = T \\Phi T^{-1}` (see
+        :meth:`~scarabaeus.Propagator.integration_transform`), the same
+        matrix in this leg's coordinates follows from the previous leg's
+        final :math:`W_1` directly:
+
+        .. math::
+
+            W_0 = T_2 \\Phi_0 T_2^{-1}
+                = M W_1 N + T_2 E T_2^{-1}, \\quad
+            M = T_2 Q T_1^{-1}, \\quad N = T_1 Q^T T_2^{-1}.
+
+        ``M`` and ``N`` are formed first, from the 0 and :math:`\\pm 1`
+        entries of ``Q`` and the ``T``, so they are exact; when both legs
+        center the same bodies they are ``Q`` and :math:`Q^T`, and the blocks
+        of :math:`W_1` are carried over unchanged. Going through
+        :math:`\\Phi_1` instead loses the coupling of a body to its center,
+        which :math:`\\Phi_1` holds only as the difference of two nearly
+        equal sensitivities. Each burn block of :meth:`_dv_injections`,
+        :math:`\\Phi_0[v, \\Delta v] = I`, is then set through
+        :math:`W_0 \\mathrel{+}= T_2[:, v]\\, D\\, T_2^{-1}[\\Delta v, :]` with
+        :math:`D = I - \\Phi_0[v, \\Delta v]`.
+
+        Parameters
+        ----------
+        new_list : list
+            The new leg's state layout, as for :meth:`_update_stm`.
+
+        Returns
+        -------
+        np.ndarray
+            ``(n, n)`` matrix for :attr:`~scarabaeus.Propagator.integrated_STM0`
+            of the leg propagator, already reinitialized for this leg.
+        """
+        old_list = list(self._state_vector_old.state)
+        T1, T1_inv = self._integration_transform_old
+        T2 = self.propagator.integration_transform()
+        T2_inv = self.propagator.integration_transform(inverse=True)
+
+        Q, _, new_blocks = Utils.build_reorder_operator(old_list, new_list)
+        n_old = Q.shape[1]
+        E = Utils.reorder_stm(Q, np.zeros((n_old, n_old)), new_blocks)
+        M = T2 @ Q @ T1_inv
+        N = T1 @ Q.T @ T2_inv
+        W0 = M @ self._integrated_STM_old @ N + T2 @ E @ T2_inv
+
+        # dv_man -> MTM injection, in this leg's coordinates
+        for v, dv in self._dv_injections(new_list):
+            k = min(v.stop - v.start, dv.stop - dv.start)
+            D = np.eye(k) - T2_inv[v, :] @ W0 @ T2[:, dv]
+            W0 += T2[:, v] @ D @ T2_inv[dv, :]
+
+        return W0
+
+    def _update_integrated_state(
+        self, new_list: list, seg_name: str, node_dv: tuple | None
+    ) -> np.ndarray | None:
+        """
+        The initial state of leg ``seg_name`` in its integrated coordinates,
+        mapped from the previous leg's final one.
+
+        The leg's initial state :math:`y_0` is read from the scenario-global
+        vector: the previous leg's final :math:`y_1` where that leg wrote it,
+        plus a burn's :math:`\\Delta v` on its velocity, and values set
+        before that leg elsewhere. So :math:`y_0 = S y_1 + f`, with ``S``
+        selecting the entries handed over and ``f`` holding the others and
+        the burn. With the two legs integrating :math:`z = T y` (see
+        :meth:`~scarabaeus.Propagator.integration_transform`), the same
+        state in this leg's coordinates follows from the previous leg's final
+        :math:`z_1` directly:
+
+        .. math::
+
+            z_0 = T_2 y_0 = M z_1 + T_2 f, \\quad M = T_2 S T_1^{-1}.
+
+        ``M`` is formed first, from the 0 and :math:`\\pm 1` entries of
+        ``S`` and the ``T``, so it is exact; when both legs center the same
+        bodies it is ``S``, and the entries of :math:`z_1` are carried over
+        unchanged. Going through :math:`y_1` instead rounds a relative orbit
+        to the precision of its center's distance from the origin (see
+        :attr:`~scarabaeus.Propagator.integrated_state`).
+
+        Parameters
+        ----------
+        new_list : list
+            The new leg's state layout, as for :meth:`_update_stm`.
+        seg_name : str
+            The new leg's segment name, its key in ``_leg_to_global_maps``.
+        node_dv : tuple or None
+            ``((start, end), dv)``: the burn applied at this node and the
+            leg's velocity entries it went to; None without a burn.
+
+        Returns
+        -------
+        np.ndarray or None
+            Full-layout vector for
+            :attr:`~scarabaeus.Propagator.integrated_state0` of the leg
+            propagator, already reinitialized for this leg. None on the first
+            leg, and when either leg integrates position or velocity in a
+            frame other than the one the leg gives them in (see
+            :meth:`_integrates_in_state_frame`): the scenario-global vector
+            and the integrated coordinates then differ by a rotation, not
+            entry by entry.
+        """
+        if self._integrated_state_old is None:
+            return None
+        z1, maps_old, frame_old = self._integrated_state_old
+        if (
+            frame_old != self.propagator.base_frame.name
+            or not self._integrates_in_state_frame(new_list)
+        ):
+            return None
+        T1_inv = self._integration_transform_old[1]
+        T2 = self.propagator.integration_transform()
+
+        # The leg's own initial state supplies the entries not handed over
+        f = np.asarray(
+            self.propagator.full_state_vector.values0.values, dtype=float
+        ).reshape(-1).copy()
+        S = np.zeros((f.size, z1.size))
+        handed_over = {(gs, ge): ls for ls, _, gs, ge in maps_old}
+        carried = np.zeros(f.size, dtype=bool)
+        for ls, le, gs, ge in self._leg_to_global_maps[seg_name]:
+            if (gs, ge) in handed_over:
+                ls_old = handed_over[(gs, ge)]
+                S[ls:le, ls_old : ls_old + le - ls] = np.eye(le - ls)
+                carried[ls:le] = True
+        f[carried] = 0.0
+
+        # A burn on a velocity handed over is added here; on any other, the
+        # leg's initial state already holds it, from the global vector
+        if node_dv is not None:
+            (ls, le), dv = node_dv
+            if carried[ls:le].all():
+                f[ls:le] = dv
+
+        return (T2 @ S @ T1_inv) @ z1 + T2 @ f
+
+    def _integrates_in_state_frame(self, leg_state: list) -> bool:
+        """
+        Whether the leg propagator integrates position and velocity in the
+        frame ``leg_state`` gives them in.
+
+        The scenario-global vector holds a leg's states in the leg's frames,
+        the integrated coordinates are in the propagator's base frame; a
+        leg's final integrated state carries over to the next leg's entry by
+        entry only when the two are one frame.
+
+        Parameters
+        ----------
+        leg_state : list
+            The leg's state layout, as for :meth:`_update_stm`.
+
+        Returns
+        -------
+        bool
+        """
+        base = self.propagator.base_frame.name
+        return all(
+            getattr(getattr(awf, "frame", None), "name", None) == base
+            for name, *_, awf in leg_state
+            if name in ("position", "velocity")
+        )
+
+    def _dv_injections(self, new_list: list) -> list:
+        """
+        Where the pending impulsive burn enters the initial STM of the leg laid
+        out as ``new_list``.
+
+        Each dv parameter (``dv_man``, ``dv_man1``, ``dv_man2``) pairs with the
+        velocity of its own body, else with the first velocity of the layout;
+        the leg's initial :math:`\\partial v / \\partial \\Delta v` there is
+        the identity.
+
+        Parameters
+        ----------
+        new_list : list
+            The new leg's state layout, as for :meth:`_update_stm`.
+
+        Returns
+        -------
+        list of (slice, slice)
+            ``(velocity rows, dv columns)`` per pair, in order; empty without a
+            pending burn.
+        """
+        if self.delta_v is None:
+            return []
+
+        # (name, spice_id) -> (start, size) of its first occurrence
+        blocks = {}
+        cursor = 0
+        for name, size, _, _, body, _ in new_list:
+            blocks.setdefault((name, getattr(body, "spice_id", None)), (cursor, int(size)))
+            cursor += int(size)
+
+        velocities = [key for key in blocks if key[0] == "velocity"]
+        pairs = []
+        if not velocities:
+            return pairs
+        for dv_name in ("dv_man", "dv_man1", "dv_man2"):
+            for key in [key for key in blocks if key[0] == dv_name]:
+                velocity = (
+                    ("velocity", key[1])
+                    if ("velocity", key[1]) in blocks
+                    else velocities[0]
+                )
+                v0, v_size = blocks[velocity]
+                d0, d_size = blocks[key]
+                pairs.append((slice(v0, v0 + v_size), slice(d0, d0 + d_size)))
+        return pairs
+
+    def _reset_chain(self) -> None:
+        """
+        Forget what one leg hands the next: the previous leg's layout, final
+        STMs and final integrated state, and a burn not yet applied.
+
+        :meth:`propagate` starts from here, so that a repeated run (every
+        filter iteration) maps its first leg from the identity, not from the
+        last run's final STM, and does not apply a trailing burn of that run.
+        """
+        self._state_size_old = self.mission_sequence.states_n[0]
+        self._state_vector_old = self.mission_sequence.models[0]
+        self._STM_old = None
+        self._integrated_STM_old = None
+        self._integrated_state_old = None
+        self._integration_transform_old = None
+        self._delta_v = None
+        self._pending_dv_vals = None
+        self._pending_dv_units = None
+        self._pending_dv_frame_name = None
+
+    def _restore_chain(self, start_from: int) -> None:
+        """
+        Set what one leg hands the next to what the last propagated segment
+        before ``start_from`` handed over, for ``propagate(start_from)``.
+
+        Without it the first leg propagated again would continue from the
+        previous run's last leg: its layout, its final STM and its final
+        integrated state, not those of the segment it follows.
+
+        Parameters
+        ----------
+        start_from : int
+            Sequence index :meth:`propagate` restarts from.
+
+        Notes
+        -----
+        - The layout and the final STM are read from that segment's model and
+          cached outputs. With no propagated segment before ``start_from``, or
+          none cached, the chain is reset (:meth:`_reset_chain`).
+        - The final state in the integrated coordinates is not cached, so the
+          leg starts from the global vector, which :meth:`modify_maneuver`
+          restores to that segment's terminal, and its initial STM in the
+          integrated coordinates follows from the origin-referred one.
+        - A burn not yet applied is dropped, as :meth:`_reset_chain` does.
+        """
+        self._reset_chain()
+        previous_idx = next(
+            (
+                idx
+                for idx in range(start_from - 1, -1, -1)
+                if self.mission_sequence.types[idx] in ("Leg", "Finite Burn")
+            ),
+            None,
+        )
+        if previous_idx is None:
+            return
+        previous_name = self.mission_sequence.names[previous_idx]
+        if previous_name not in self._leg_to_global_maps:
+            return
+
+        previous_state = self.mission_sequence.models[previous_idx].state
+        self._state_size_old = sum(int(t[1]) for t in previous_state)
+        self._state_vector_old = StateArray(
+            epoch=self.mission_sequence.epochs_vec[previous_idx][-1],
+            origin=self.mission_sequence.props[previous_idx].prop_origin,
+            state=StateDefinition.from_components(
+                self._extract_leg_state_from_global(previous_state, previous_name)
+            ),
+        )
+
+        stms = self._segment_STMs.get(previous_name)
+        if stms is not None:
+            self._STM_old = ArrayWFrame(
+                ArrayWUnits(
+                    np.asarray(stms.quantity.values)[-1, :].reshape(
+                        self._state_size_old, self._state_size_old
+                    ),
+                    stms.quantity.units,
+                ),
+                stms.frame,
+            )
+
+    def _reset_outputs(self) -> None:
+        """
+        Empty what :meth:`propagate` fills: the per-segment outputs, the
+        concatenated totals and the STM history.
+
+        The totals are stacked leg by leg onto what they already hold, so a
+        run must start from empty ones or it doubles the previous run's.
+        """
+        names = self.mission_sequence.names
+        self._segment_positions = {segment: None for segment in names}
+        self._segment_velocities = {segment: None for segment in names}
+        self._segment_parameters = {segment: None for segment in names}
+        # Full propagated state per leg: names, owners, dynamics and values
+        self._segment_states = {segment: None for segment in names}
+        self._segment_STMs = {segment: None for segment in names}
+        self._segment_integrated_STMs = {segment: None for segment in names}
+        self._segment_epochsTDB = {segment: None for segment in names}
+        self._total_components = {}
+        self._total_parameters = []
+        self._STM = []
+        self._full_propagated_state_array = None
+        self._propagated_state_array = None
 
     def _reinitialize_scenario_state_def(
         self,
@@ -1634,7 +2144,8 @@ class ScenarioSetup:
           remain zero-initialized or are filled from models if refill_from_models is True.
         - ImpulsiveBurn models are matched to DV parameters by their burn occurrence order.
         - The method assumes DV parameters follow the naming convention "dv_man", "dv_man1", etc.
-        - Cached fields (_state_vector_old, _state_size_old, _STM_old, _delta_v) are reset.
+        - The leg-to-leg caches (_state_vector_old, _STM_old, _delta_v, ...) are left alone:
+          :meth:`propagate` resets them first (:meth:`_reset_chain`).
         """
 
         def _flatten_vec(x) -> np.ndarray:
@@ -1993,13 +2504,51 @@ class ScenarioSetup:
         self,
         deviation_global: list,
         *,
-        commit: bool = True,  # <- accumulate when True
-        relative_to_ref: bool = True,  # True: dx applied to _x_ref0, False: dx applied to _x_ic
+        commit: bool = True,
+        relative_to_ref: bool = True,
     ) -> None:
+        """
+        Apply a global state deviation and invalidate every cached result.
 
+        Parameters
+        ----------
+        deviation_global : list
+            Deviation to apply, one entry per component of the global state
+            vector. Any array-like is accepted and flattened before use.
+        commit : bool, optional
+            If True (default), the new initial condition also becomes the
+            reference that later deviations are measured from, so successive
+            calls accumulate. If False, the reference is left alone and the next
+            call with ``relative_to_ref=True`` measures from the same place again.
+        relative_to_ref : bool, optional
+            If True (default), the deviation is applied to the stored reference
+            state ``_x_ref0``. If False, it is applied to the current initial
+            condition ``_x_ic``.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        ValueError
+            If the deviation's length does not match the global state vector.
+
+        Notes
+        -----
+        - Two states are tracked: ``_x_ref0`` is what deviations are measured
+          from, and ``_x_ic`` is the initial condition currently in force. A
+          caller sweeping deviations about one point keeps them apart
+          (``commit=False``); a caller walking a trajectory forward lets each
+          deviation build on the last (``commit=True``).
+        - Both are initialized lazily from the global state vector on first use.
+        - The new state is pushed into every segment model, then every cached
+          result is cleared, because all of them describe a trajectory that
+          started from the previous initial condition.
+        """
         dx = np.asarray(deviation_global, dtype=float).reshape(-1)
 
-        # lazily initialize if needed (backward compatible)
+        # Lazily initialize the reference state on first use (backward compatible).
         if not hasattr(self, "_x_ref0") or self._x_ref0 is None:
             if (
                 not hasattr(self, "_global_state_value")
@@ -2017,15 +2566,15 @@ class ScenarioSetup:
         base = self._x_ref0 if relative_to_ref else self._x_ic
         new_ic = base + dx
 
-        # set current IC + global state
+        # Set the current initial condition and global state.
         self._x_ic = new_ic.copy()
         self._global_state_value = self._x_ic.copy()
 
-        # IMPORTANT: if you want accumulation across calls, update the reference
+        # Committing moves the reference too, so successive calls accumulate.
         if commit:
             self._x_ref0 = self._x_ic.copy()
 
-        # push into models
+        # Push the new state into the segment models.
         self._reinitialize_scenario_state_def(
             new_state_def=self._scenario_full_state_def,
             refill_from_models=False,
@@ -2033,18 +2582,624 @@ class ScenarioSetup:
             update_states_n=True,
         )
 
-        # clear caches (same as your current code)
-        self._segment_positions = {s: None for s in self.mission_sequence.names}
-        self._segment_velocities = {s: None for s in self.mission_sequence.names}
-        self._segment_parameters = {s: None for s in self.mission_sequence.names}
-        self._segment_STMs = {s: None for s in self.mission_sequence.names}
-        self._segment_epochsTDB = {s: None for s in self.mission_sequence.names}
+        # clear the outputs of the previous propagation
+        self._reset_outputs()
+        self._reset_chain()
+
+    def _restore_global_to_previous_terminal(self, min_idx: int) -> None:
+        """
+        Restore the global state to the terminal of the segment before an index.
+
+        Parameters
+        ----------
+        min_idx : int
+            Sequence index the caller is about to re-propagate from. The segment
+            restored from is the last Leg or Finite Burn strictly before it.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        - :meth:`modify_maneuver` calls this to put the global state into the
+          condition ``propagate(start_from=min_idx)`` expects as its initial
+          condition. Without it the propagation would start from whatever the
+          previous full run left behind: the terminal of the *last* segment,
+          not of the one preceding the change.
+        - Only position and velocity are restored, because those are the only
+          components cached per segment. Everything else in the global vector
+          is left untouched.
+        - No-ops when no propagated segment precedes ``min_idx`` (the change is
+          at the very start of the sequence) or when that segment has no cached
+          state (the sequence has not been propagated yet).
+        """
+        # Last propagated segment before min_idx; nodes carry no state.
+        previous_segment_idx = next(
+            (
+                idx
+                for idx in range(min_idx - 1, -1, -1)
+                if self.mission_sequence.types[idx] in ("Leg", "Finite Burn")
+            ),
+            None,
+        )
+        if previous_segment_idx is None:
+            return
+
+        previous_segment_name = self.mission_sequence.names[previous_segment_idx]
+        position_awf = self._segment_positions.get(previous_segment_name)
+        velocity_awf = self._segment_velocities.get(previous_segment_name)
+        if position_awf is None or velocity_awf is None:
+            return
+
+        # Component layout of the preceding segment's own state vector.
+        previous_leg_state = self.mission_sequence.models[previous_segment_idx].state
+        leg_offsets = self._build_global_offsets(previous_leg_state)
+
+        for key in leg_offsets:
+            name = key[0]
+
+            # Only position and velocity are cached per segment, and a component
+            # absent from the global map has nowhere to be written.
+            if name not in ("position", "velocity"):
+                continue
+            if key not in self._scenario_index_map:
+                continue
+
+            global_start, global_end = self._scenario_index_map[key]
+            awf = position_awf if name == "position" else velocity_awf
+            values = np.asarray(awf.quantity.values, dtype=float)
+
+            # A propagated segment stores every sampled epoch; the terminal is
+            # the last row.
+            if values.ndim >= 2:
+                values = values[-1, :]
+            values = np.atleast_1d(values).reshape(-1)
+
+            self._global_state_value[global_start:global_end] = values
+
+    def _check_burn_u_vec_states(self) -> None:
+        """
+        Check the burn legs' ``u_vec`` states before the scenario is built.
+
+        A burn is pointed along its leg's ``u_vec`` state, and components with
+        the same name, size, owner and frame share one slot of the scenario
+        state. Two burn legs with the same ``u_vec`` name would therefore fly
+        the first one's direction, so that raises; each burn needs its own name
+        (``u_vec``, ``u_vec1``, ``u_vec2``, ...), as ``k_thrust`` does.
+
+        A leg that also carries ``dRA`` / ``dDEC`` is pointed along the
+        maneuver's ra/dec plus those biases, and its ``u_vec`` state does not
+        move the burn (see :meth:`~scarabaeus.FiniteBurn._pointing_u_vec`).
+        The guidance may still use that ``u_vec`` (its partials are the
+        sensitivity to the maneuver's direction), so it is allowed here; the
+        OD filters refuse it (``FilterOD.UnusedBurnDirectionError``).
+
+        Raises
+        ------
+        ScenarioSetup.DuplicateUVecNameError
+            If two Finite Burn segments carry a ``u_vec`` state with the same
+            name, size, owner and frame.
+        """
+        seen = {}
+        for seq_idx, model in enumerate(self.mission_sequence.models):
+            if self.mission_sequence.types[seq_idx] != "Finite Burn" or not hasattr(model, "state"):
+                continue
+            segment = self.mission_sequence.names[seq_idx]
+            for name, size, _est, _dyn, body, awf in model.state:
+                if not self._is_u_vec_name(name):
+                    continue
+                base = (
+                    name,
+                    int(size),
+                    getattr(body, "spice_id", None),
+                    getattr(getattr(awf, "frame", None), "name", None),
+                )
+                if base in seen:
+                    raise self.DuplicateUVecNameError(
+                        f"Finite burn segments '{seen[base]}' and '{segment}' both carry a "
+                        f"'{name}' state. Each burn is pointed along its own u_vec state, so "
+                        "give each burn leg its own name (u_vec, u_vec1, u_vec2, ...)."
+                    )
+                seen[base] = segment
+
+    @staticmethod
+    def _is_u_vec_name(name) -> bool:
+        """True for a burn direction state name: ``u_vec`` or ``u_vec<N>``."""
+        name = str(name)
+        return name == "u_vec" or (name.startswith("u_vec") and name[5:].isdigit())
+
+    def _set_burn_u_vec(self, seq_idx: int, maneuver) -> None:
+        """
+        Set a burn leg's ``u_vec`` initial value to a maneuver's direction.
+
+        The burn is pointed along its leg's ``u_vec`` state (see
+        :meth:`~scarabaeus.FiniteBurn._pointing_ra_dec`), so when
+        :meth:`modify_maneuver` swaps in a new maneuver, the direction it starts
+        from is written into the global state, the initial condition and the
+        reference state. Without it the leg would keep pointing along the old
+        maneuver's direction.
+
+        Parameters
+        ----------
+        seq_idx : int
+            Sequence index of the Finite Burn segment.
+        maneuver : Maneuver
+            The maneuver now flown on that segment.
+        """
+        model = self.mission_sequence.models[seq_idx]
+        if not hasattr(model, "state"):
+            return
+        keys = [k for k in self._build_global_offsets(model.state) if self._is_u_vec_name(k[0])]
+        if not keys:
+            return
+        start = float(np.asarray(maneuver.start_time.times.values).reshape(-1)[0])
+        direction = np.asarray(maneuver.get_u_vec(start).values, dtype=float).reshape(-1)
+        for key in keys:
+            if key not in self._scenario_index_map:
+                continue
+            gs, ge = self._scenario_index_map[key]
+            for name in ("_global_state_value", "_x_ic", "_x_ref0"):
+                vec = getattr(self, name, None)
+                if vec is not None:
+                    vec[gs:ge] = direction[: ge - gs]
+
+    @staticmethod
+    def _finite_burn_maneuver(prop: Propagator):
+        """
+        Return the maneuver a finite-burn propagator integrates.
+
+        Parameters
+        ----------
+        prop : Propagator
+            Propagator of a Finite Burn segment.
+
+        Returns
+        -------
+        Maneuver or None
+            The maneuver held by the ``FiniteBurn`` entry of the propagator's
+            force-model container, or ``prop._maneuver`` if no such entry
+            exists. ``None`` if the propagator carries neither.
+
+        Notes
+        -----
+        - The force-model entry is read first because it is what the
+          propagation actually uses. ``prop._maneuver`` is only set by
+          ``Propagator.reinitialize(maneuver=...)`` and by
+          :meth:`modify_maneuver`, not by the constructor.
+        """
+        for fm in getattr(prop, "_force_models", []):
+            if hasattr(fm, "force_models") and "FiniteBurn" in fm.force_models:
+                return fm.force_models["FiniteBurn"].maneuver
+        return getattr(prop, "_maneuver", None)
+
+    def modify_maneuver(self, idx_list: list, new_man_list: list, body: Body) -> int:
+        """
+        Swap maneuvers into the sequence and rebuild the epoch chain after them.
+
+        Parameters
+        ----------
+        idx_list : list of int
+            Sequence indices of the segments being replaced. These point into
+            the mission sequence, which interleaves burns, coasts and nodes, not
+            into a maneuver list.
+        new_man_list : list of Maneuver
+            Replacement maneuvers, index-aligned with ``idx_list``.
+        body : Body
+            The propagated spacecraft, whose mass profiles are truncated from
+            the first modified segment onward.
+
+        Returns
+        -------
+        int
+            The sequence index to re-propagate from: the earliest modified
+            segment, or the coast before it when that burn's start moved.
+
+        Raises
+        ------
+        ValueError
+            If a segment's point count cannot be determined, which means the
+            sequence was assembled without a usable ``dts`` or ``num_steps``
+            entry for it.
+
+        Notes
+        -----
+        The sequence is modified in place and left ready for
+        ``propagate(start_from=<the returned index>)``. That is the earliest
+        modified segment, unless the earliest modified burn's start moved: then
+        the coast before it must end at the new start, so it is re-propagated
+        too and the returned index is that coast's. Everything from the
+        returned index onward is invalidated (cached states, mass profiles,
+        flat parameter array and the epoch chain itself); everything before it
+        is untouched, which is what makes a partial re-propagation possible.
+        The steps, numbered as in the code:
+
+        1. Restore the global state to the terminal of the last propagated
+           segment before the change (:meth:`_restore_global_to_previous_terminal`).
+        2. Point each replaced burn's force models and propagator at its new
+           maneuver, and set its stored period to the new duration. Both the
+           force-model container and its ``FiniteBurn`` entry are updated,
+           because the Jacobian matches maneuvers by identity.
+        3. Truncate the body's mass profiles from the change onward and re-sync
+           its current mass profile. The profile index counts propagated
+           segments, not sequence entries, since nodes carry no mass history.
+        4. Clear the per-segment caches and the total-components accumulator.
+        5. Trim the flat parameter array to the epochs that survive.
+        6. Truncate the epoch chain; step 9 rebuilds it.
+        7. Record the durations of downstream burns that are not replaced.
+           They keep their length but not their epochs, because an upstream
+           change moves them in time.
+        8. Snapshot the first and terminal epoch of every downstream segment.
+        9. Rebuild the epoch chain and each propagator's span from the change
+           onward. Nodes sit on the previous terminal epoch, replaced burns take
+           their new maneuver's epochs, and unmodified burns keep their recorded
+           duration from wherever the chain now puts them. A coast that feeds
+           directly into a replaced burn (skipping the ``Start Node`` sentinel
+           between them) is anchored to that burn's start; one with a replaced
+           burn further ahead keeps its stored period; one with nothing
+           replaced ahead keeps its snapshotted terminal epoch. The mission's
+           first segment, having nothing before it, keeps its own start.
+        """
+        # Earliest modified segment; everything from here on is invalidated.
+        min_idx = int(np.min(idx_list))
+        man_seq_indices = idx_list
+        seq_to_man = {seq: idx for idx, seq in enumerate(man_seq_indices)}
+
+        # A burn whose start moved also moves the end of the coast before it,
+        # so that coast is re-propagated too: start from it. (Coasts between
+        # two modified burns are already at or after min_idx.)
+        previous_real_idx = next(
+            (
+                idx
+                for idx in range(min_idx - 1, -1, -1)
+                if self.mission_sequence.types[idx] != "Node"
+            ),
+            None,
+        )
+        if (
+            previous_real_idx is not None
+            and self.mission_sequence.types[previous_real_idx] == "Leg"
+            and min_idx in seq_to_man
+        ):
+            new_start = float(
+                np.asarray(
+                    new_man_list[seq_to_man[min_idx]].start_time.times.values
+                ).reshape(-1)[0]
+            )
+            coast_end = float(
+                np.asarray(
+                    self.mission_sequence.props[previous_real_idx].tspan[-1].times.values
+                ).reshape(-1)[-1]
+            )
+            if abs(new_start - coast_end) > 1e-6:
+                min_idx = previous_real_idx
+
+        # Step 1: restore the initial condition propagate(start_from=min_idx) expects.
+        self._restore_global_to_previous_terminal(min_idx)
+
+        # Step 2: swap the new maneuver onto each modified burn segment.
+        for seq_idx in idx_list:
+            if self.mission_sequence.types[seq_idx] != "Finite Burn":
+                continue
+
+            new_man = new_man_list[seq_to_man[seq_idx]]
+            prop = self.mission_sequence.props[seq_idx]
+
+            # The force model list mixes containers and bare force models.
+            for fm in prop._force_models:
+                if hasattr(fm, "force_models") and "FiniteBurn" in fm.force_models:
+                    fm.force_models["FiniteBurn"].maneuver = new_man
+                    fm.maneuver = new_man
+            prop._maneuver = new_man
+
+            # The burn is pointed along its leg's u_vec state, so that state's
+            # initial value must follow the new maneuver's direction.
+            self._set_burn_u_vec(seq_idx, new_man)
+
+            duration = float(
+                np.asarray(new_man.end_time.times.values).reshape(-1)[0]
+            ) - float(np.asarray(new_man.start_time.times.values).reshape(-1)[0])
+            self.mission_sequence.periods[seq_idx] = ArrayWUnits(duration, sec)
+
+        # Step 3: truncate the mass profiles from the change onward.
+        mass_profile_idx = sum(
+            1
+            for idx in range(min_idx)
+            if self.mission_sequence.types[idx] in ("Leg", "Finite Burn")
+        )
+        # The current mass follows: the last surviving profile, or the original
+        # mass if the truncation emptied the history.
+        body.truncate_mass_history(mass_profile_idx)
+
+        # Step 4: clear the per-segment caches from min_idx onward.
+        names_to_delete = self.mission_sequence.names[min_idx:]
+        for name in names_to_delete:
+            self._segment_positions.pop(name, None)
+            self._segment_velocities.pop(name, None)
+            self._segment_parameters.pop(name, None)
+            self._segment_states.pop(name, None)
+            self._segment_STMs.pop(name, None)
+            self._segment_integrated_STMs.pop(name, None)
+            self._segment_epochsTDB.pop(name, None)
+
+        # Otherwise the next propagation adds to the previous run's totals.
         self._total_components = {}
-        self._total_parameters = []
-        self._STM = []
-        self._delta_v = None
-        self._full_propagated_state_array = None
-        if hasattr(self, "_pending_dv_vals"):
-            self._pending_dv_vals = None
-            self._pending_dv_units = None
-            self._pending_dv_frame_name = None
+
+        # Step 5: trim the flat parameter array to the epochs that survive.
+        epoch_vectors = self.mission_sequence.epochs_vec[:min_idx]
+        start = sum(arr.size for arr in epoch_vectors)
+        self._total_parameters = self._total_parameters[:start]
+
+        # Step 6: truncate the epoch chain; step 9 rebuilds it.
+        self.mission_sequence.epochs_vec = self.mission_sequence.epochs_vec[:min_idx]
+        n_seq = len(self.mission_sequence.props)
+
+        # Step 7: record the durations of downstream burns that are not replaced.
+        fixed_burn_durations = {}
+        for seq in range(min_idx, n_seq):
+            if (
+                self.mission_sequence.types[seq] == "Finite Burn"
+                and seq not in man_seq_indices
+            ):
+                maneuver = self._finite_burn_maneuver(self.mission_sequence.props[seq])
+                fixed_burn_durations[seq] = float(
+                    np.asarray(maneuver.end_time.times.values).reshape(-1)[0]
+                ) - float(np.asarray(maneuver.start_time.times.values).reshape(-1)[0])
+
+        # Step 8: snapshot the first and terminal epoch of every downstream segment.
+        start_epochs = {}
+        terminal_epochs = {}
+        for seq in range(min_idx, n_seq):
+            prop = self.mission_sequence.props[seq]
+            start_epochs[seq] = float(
+                np.asarray(prop.tspan[0].times.values).reshape(-1)[0]
+            )
+            terminal_epochs[seq] = float(
+                np.asarray(prop.tspan[-1].times.values).reshape(-1)[-1]
+            )
+
+        # Step 9: rebuild the epoch chain from min_idx onward.
+        for seq in range(min_idx, n_seq):
+            seg_type = self.mission_sequence.types[seq]
+            dt = self.mission_sequence.dts[seq]
+
+            # A node is a zero-length sentinel on the previous terminal epoch.
+            if seg_type == "Node":
+                previous_times = np.asarray(
+                    self.mission_sequence.epochs_vec[seq - 1].times.values
+                ).reshape(-1)
+                boundary = previous_times[-1]
+                epoch_vec = EpochArray(np.array([boundary]), sys="TDB")
+                self.mission_sequence.epochs_vec.insert(seq, epoch_vec)
+                continue
+
+            # A replaced burn takes both epochs from its new maneuver.
+            if seq in man_seq_indices:
+                man_idx = seq_to_man[seq]
+                start_epoch = float(
+                    np.asarray(new_man_list[man_idx].start_time.times.values).reshape(
+                        -1
+                    )[0]
+                )
+                tf = float(
+                    np.asarray(new_man_list[man_idx].end_time.times.values).reshape(-1)[
+                        0
+                    ]
+                )
+
+            # An unmodified burn keeps its duration but chains from wherever the
+            # rebuilt sequence now puts it; its maneuver must carry the new epochs
+            # too, or the force model thrusts over the old span.
+            elif seq in fixed_burn_durations:
+                start_epoch = float(
+                    np.asarray(
+                        self.mission_sequence.epochs_vec[seq - 1].times.values
+                    ).reshape(-1)[-1]
+                )
+                tf = start_epoch + fixed_burn_durations[seq]
+
+                updated_man = copy.deepcopy(
+                    self._finite_burn_maneuver(self.mission_sequence.props[seq])
+                )
+                updated_man.start_time = EpochArray(start_epoch, "TDB")
+                updated_man.end_time = EpochArray(tf, "TDB")
+
+                prop = self.mission_sequence.props[seq]
+                prop._maneuver = updated_man
+                for fm in prop._force_models:
+                    if hasattr(fm, "force_models") and "FiniteBurn" in fm.force_models:
+                        fm.force_models["FiniteBurn"].maneuver = updated_man
+                        fm.maneuver = updated_man
+
+            # A coast chains from the previous segment; where it ends depends on
+            # what follows it (see step 9 in the docstring). The mission's first
+            # segment has no previous one and keeps its own start.
+            else:
+                start_epoch = (
+                    float(
+                        np.asarray(
+                            self.mission_sequence.epochs_vec[seq - 1].times.values
+                        ).reshape(-1)[-1]
+                    )
+                    if seq > 0
+                    else start_epochs[seq]
+                )
+
+                next_maneuvers = [s for s in man_seq_indices if s > seq]
+                next_man_seq = next_maneuvers[0] if next_maneuvers else None
+
+                # Next segment that is not a sentinel node.
+                next_real_seq = None
+                for s in range(seq + 1, n_seq):
+                    if self.mission_sequence.types[s] != "Node":
+                        next_real_seq = s
+                        break
+
+                if next_man_seq is not None and next_man_seq == next_real_seq:
+                    tf = float(
+                        np.asarray(
+                            new_man_list[
+                                seq_to_man[next_man_seq]
+                            ].start_time.times.values
+                        ).reshape(-1)[0]
+                    )
+                elif next_man_seq is not None:
+                    tf = start_epoch + float(self.mission_sequence.periods[seq].values)
+                else:
+                    tf = terminal_epochs[seq]
+
+            # Point count from the stated step size, else the segment's own count.
+            if dt is not None:
+                n_points = round((tf - start_epoch) / float(dt.values)) + 1
+            elif seq < len(self.mission_sequence.num_steps):
+                n_points = self.mission_sequence.num_steps[seq]
+            else:
+                n_points = None
+
+            # Substituting a default here would silently change the segment's
+            # resolution, so a missing point count is an error.
+            if n_points is None or not hasattr(n_points, "__index__"):
+                raise ValueError(
+                    f"Segment {seq} ('{self.mission_sequence.names[seq]}') has "
+                    f"no usable point count: dts[{seq}] is None and "
+                    f"num_steps[{seq}] is {n_points!r}. The sequence was "
+                    f"assembled without a step size or a step count for this "
+                    f"segment."
+                )
+
+            times = np.linspace(start_epoch, tf, n_points)
+            epoch_vec = EpochArray(times, sys="TDB")
+            self.mission_sequence.epochs_vec.insert(seq, epoch_vec)
+
+            # The propagator integrates over its own span, so it must follow.
+            prop = self.mission_sequence.props[seq]
+            prop._tspan = epoch_vec
+            prop._tspan_original_frame = epoch_vec
+
+        return min_idx
+
+    @staticmethod
+    def mission_sequence_data(mission):
+        """
+        Print every propagated segment's epochs, boundary states and maneuver.
+
+        Parameters
+        ----------
+        mission : ScenarioSetup
+            A propagated mission. Segments with no cached state are skipped.
+
+        Returns
+        -------
+        None
+
+        Notes
+        -----
+        - Called on an instance as ``mission.mission_sequence_data(mission)``:
+          it is a static method, so the mission is passed explicitly.
+        - ``Start Node`` sentinels are skipped, since they are zero-length
+          boundaries carrying no state of their own.
+        - A segment absent from the caches is skipped rather than reported. That
+          happens when the mission has not been propagated, or when
+          :meth:`modify_maneuver` cleared the caches and nothing has
+          re-propagated yet.
+        - The maneuver epochs are read from either an ``EpochArray`` or an
+          ``ArrayWUnits``, because both reach this point depending on how the
+          maneuver was constructed.
+        """
+        names = list(mission.mission_sequence.names)
+
+        print("\n" + "=" * 140)
+        print(
+            f"{'Segment':<30} {'N':>8}    "
+            f"{'Start TDB':<28} {'End TDB':<28}    "
+            f"{'Start ET':>14} {'End ET':>14} {'Dur (s)':>14}"
+        )
+        print("=" * 140)
+
+        for idx, seg in enumerate(names):
+            if "Start Node" in seg:
+                continue
+
+            epochs_cached = mission.segment_epochsTDB.get(seg)
+            positions_cached = mission.segment_positions.get(seg)
+            velocities_cached = mission.segment_velocities.get(seg)
+            if (
+                epochs_cached is None
+                or positions_cached is None
+                or velocities_cached is None
+            ):
+                continue
+
+            epochs = np.asarray(epochs_cached).reshape(-1)
+            positions = np.asarray(positions_cached.quantity.values)
+            velocities = np.asarray(velocities_cached.quantity.values)
+
+            n_samples = len(epochs)
+            start_et = float(epochs[0])
+            end_et = float(epochs[-1])
+            duration = end_et - start_et
+            # Calendar dates in TDB, the time system the epochs are in.
+            start_tdb = EpochArray(start_et, sys="TDB", rep="ISOC", prec=6, disp_len=30).times
+            end_tdb = EpochArray(end_et, sys="TDB", rep="ISOC", prec=6, disp_len=30).times
+
+            print(
+                f"{seg:<30} {n_samples:>8d}    "
+                f"{start_tdb:<28} {end_tdb:<28}    "
+                f"{start_et:>14.3f} {end_et:>14.3f} {duration:>14.3f}"
+            )
+
+            # Boundary states.
+            r0, v0 = positions[0], velocities[0]
+            rf, vf = positions[-1], velocities[-1]
+
+            print()
+            print("    Initial State")
+            print("    -------------")
+            print(f"        r0 : [{r0[0]:>14.6f}, {r0[1]:>14.6f}, {r0[2]:>14.6f}]")
+            print(f"        v0 : [{v0[0]:>14.6f}, {v0[1]:>14.6f}, {v0[2]:>14.6f}]")
+            print()
+            print("    Final State")
+            print("    -----------")
+            print(f"        rf : [{rf[0]:>14.6f}, {rf[1]:>14.6f}, {rf[2]:>14.6f}]")
+            print(f"        vf : [{vf[0]:>14.6f}, {vf[1]:>14.6f}, {vf[2]:>14.6f}]")
+
+            # The burn, if any: a force-model container holding a FiniteBurn, or
+            # a maneuver held directly by a propagator built without one.
+            prop = mission.mission_sequence.props[idx]
+            maneuver = None
+            if hasattr(prop, "_force_models"):
+                for fm in prop._force_models:
+                    if hasattr(fm, "force_models") and "FiniteBurn" in fm.force_models:
+                        maneuver = fm.force_models["FiniteBurn"].maneuver
+                        break
+            elif hasattr(prop, "_maneuver"):
+                maneuver = prop._maneuver
+
+            if maneuver is not None:
+                start_time = maneuver.start_time
+                end_time = maneuver.end_time
+                start_value = (
+                    start_time.times.values
+                    if hasattr(start_time, "times")
+                    else start_time.values
+                )
+                end_value = (
+                    end_time.times.values
+                    if hasattr(end_time, "times")
+                    else end_time.values
+                )
+
+                print()
+                print("    Maneuver")
+                print("    --------")
+                print(f"        Start ET : {start_value}")
+                print(f"        End ET   : {end_value}")
+                print()
+                print("        Control Vector")
+                print("        --------------")
+                print(f"        ux       : {maneuver.ux}")
+                print(f"        uy       : {maneuver.uy}")
+                print(f"        uz       : {maneuver.uz}")
+                print()
+
+            print("-" * 140)

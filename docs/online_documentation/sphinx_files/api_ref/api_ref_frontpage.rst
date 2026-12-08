@@ -110,7 +110,7 @@ propagation and orbit determination.
 Guidance
 --------
 The Guidance module provides functionality for guidance tasks such as
-B-Plane targeting and maneuver planning.
+B-Plane targeting, maneuver planning, and finite-burn targeting with IPOPT.
 
 .. sidebar toctree
 .. toctree::
@@ -259,8 +259,8 @@ Utilities
 The Utilities module provides utility tools leveraged across the entirety
 of Scarabaeus, including constants definitions, noise generation, orbital element conversion,
 polynomial representations, plotting utilities, serialization helpers, spherical harmonics of
-polyhedral shape models, a statistical distance between OD solutions, and the wrapper for
-user-supplied functions.
+polyhedral shape models, a statistical distance between OD solutions, the report of a
+finite-burn targeting solution, and the wrapper for user-supplied functions.
 
 .. sidebar toctree
 .. toctree::

@@ -12,7 +12,6 @@ from scarabaeus import (
     Spacecraft,
     Instrument,
     GroundStation,
-    Noise,
     StateDefinition,
 )
 
@@ -72,6 +71,9 @@ class DiffOneWayRangeIdeal(Measurement):
     --------
     scarabaeus.Measurement : Abstract base class for all measurement models.
     """
+
+    # Units of the computed DOR and of the files the model writes
+    _MEAS_UNITS = sec
 
     # -------------#
     # Constructor #
@@ -240,8 +242,8 @@ class DiffOneWayRangeIdeal(Measurement):
 
             # Add noise to ideal DOR
             if noisy:
-                DOR_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0, sigma=self.sigma.values, units=self.sigma.units
+                DOR_meas += ArrayWUnits(
+                    self._measurement_noise(DOR_meas.units), DOR_meas.units
                 )
             meas_list.append(DOR_meas)  # list of AWU measurements
 

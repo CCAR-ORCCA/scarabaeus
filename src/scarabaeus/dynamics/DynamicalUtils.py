@@ -153,17 +153,17 @@ class DynamicalUtils:
         """The spacecraft velocity is not in the propagated state.
 
         The ``nadirPointingSun`` attitude uses the heliocentric velocity to
-        fix the spacecraft Y axis, and the RTN triad uses the orbital angular
-        momentum, so the state must hold ``("velocity", spice_id)`` or a plain
-        ``"velocity"`` entry.
+        fix the spacecraft Y axis, and the RTN and CVN triads use the orbital
+        angular momentum, so the state must hold ``("velocity", spice_id)`` or
+        a plain ``"velocity"`` entry.
         """
 
     class DegenerateGeometryError(ValueError):
-        """The RTN triad is undefined for the given state.
+        """The RTN or CVN triad is undefined for the given state.
 
-        The along-track and cross-track directions follow the orbital angular
+        The cross-track (orbit normal) direction follows the orbital angular
         momentum :math:`\\mathbf{r}\\times\\mathbf{v}`, which vanishes for a
-        zero radius or a purely radial trajectory.
+        zero radius, a zero speed or a purely radial trajectory.
         """
 
     class InvalidFrameError(ValueError):
@@ -393,7 +393,7 @@ class DynamicalUtils:
             vel = current_state["velocity"]
         else:
             raise cls.MissingVelocityError(
-                "The nadirPointingSun attitude or the RTN frame needs the "
+                "The nadirPointingSun attitude or the RTN or CVN frame needs the "
                 f"spacecraft velocity, but the state has no ('velocity', {sid}) "
                 "or 'velocity' entry."
             )
@@ -635,6 +635,97 @@ class DynamicalUtils:
         D_v = np.stack([np.zeros((3, 3)), dT_dv, dN_dv])
         return dcm, D_r, D_v
 
+    @classmethod
+    def cvn(cls, position, velocity, derivatives: bool = False) -> tuple:
+        """
+        Co-normal / velocity / normal (CVN) to inertial rotation of an orbit
+        and, optionally, its derivatives.
+
+        The triad is the velocity-aligned one thrust directions are commonly
+        given in: Y along the velocity, Z along the orbit normal and X
+        completing the right-handed set. With the angular momentum
+        :math:`\\mathbf{h} = \\mathbf{r}\\times\\mathbf{v}`,
+
+        .. math::
+
+            \\hat{\\mathbf{V}} = \\frac{\\mathbf{v}}{\\lVert\\mathbf{v}\\rVert},\\quad
+            \\hat{\\mathbf{N}} = \\frac{\\mathbf{h}}{\\lVert\\mathbf{h}\\rVert},\\quad
+            \\hat{\\mathbf{C}} = \\hat{\\mathbf{V}}\\times\\hat{\\mathbf{N}},\\quad
+            C = \\left[\\hat{\\mathbf{C}}\\;\\hat{\\mathbf{V}}\\;\\hat{\\mathbf{N}}\\right]
+
+        The derivatives are returned per axis, as for :meth:`rtn`:
+
+        .. math::
+
+            \\frac{\\partial\\hat{\\mathbf{V}}}{\\partial\\mathbf{v}}
+                = \\frac{I - \\hat{\\mathbf{V}}\\hat{\\mathbf{V}}^T}
+                        {\\lVert\\mathbf{v}\\rVert},\\quad
+            \\frac{\\partial\\hat{\\mathbf{N}}}{\\partial\\mathbf{r}}
+                = -P_h[\\mathbf{v}]_\\times,\\quad
+            \\frac{\\partial\\hat{\\mathbf{N}}}{\\partial\\mathbf{v}}
+                = P_h[\\mathbf{r}]_\\times,\\quad
+            P_h = \\frac{I - \\hat{\\mathbf{N}}\\hat{\\mathbf{N}}^T}{\\lVert\\mathbf{h}\\rVert}
+
+        and :math:`d\\hat{\\mathbf{C}} = -[\\hat{\\mathbf{N}}]_\\times d\\hat{\\mathbf{V}}
+        + [\\hat{\\mathbf{V}}]_\\times d\\hat{\\mathbf{N}}`. The velocity axis does
+        not depend on the position, so ``D_r[1]`` is zero.
+
+        Parameters
+        ----------
+        position : numpy.ndarray or ArrayBox
+            ``(3,)`` position about the body the orbit is described about, km.
+        velocity : numpy.ndarray or ArrayBox
+            ``(3,)`` velocity about the same body, km/s.
+        derivatives : bool, optional
+            Also return the derivatives. Defaults to ``False``.
+
+        Returns
+        -------
+        tuple
+            ``(C, D_r, D_v)``: ``C`` is the ``(3, 3)`` CVN to inertial DCM,
+            traced when the inputs are; ``D_r`` and ``D_v`` are plain
+            ``(3, 3, 3)`` arrays, or ``None`` when ``derivatives`` is false.
+
+        Raises
+        ------
+        DegenerateGeometryError
+            If the speed or the angular momentum vanishes.
+        """
+        v_norm = np.sqrt(np.dot(velocity, velocity))
+        h = cls.cross(position, velocity)
+        h_norm = np.sqrt(np.dot(h, h))
+        if v_norm == 0.0 or h_norm == 0.0:
+            raise cls.DegenerateGeometryError(
+                "the CVN triad is undefined for a state with zero speed or "
+                "zero angular momentum (a purely radial trajectory has no "
+                "orbit normal)."
+            )
+        v_hat = velocity / v_norm
+        n_hat = h / h_norm
+        c_hat = cls.cross(v_hat, n_hat)
+        # Stacked, not assigned into, so a traced state stays traced.
+        dcm = np.stack([c_hat, v_hat, n_hat], axis=1)
+
+        if not derivatives:
+            return dcm, None, None
+
+        # Derivatives are for the analytic partials: plain values only.
+        r, v = cls._raw(position), cls._raw(velocity)
+        V, N = cls._raw(v_hat), cls._raw(n_hat)
+        eye = np.eye(3)
+        P_h = (eye - np.outer(N, N)) / cls._raw(h_norm)
+        V_skew, N_skew = cls.skew(V), cls.skew(N)
+
+        dN_dr = -P_h @ cls.skew(v)
+        dC_dr = V_skew @ dN_dr
+        D_r = np.stack([dC_dr, np.zeros((3, 3)), dN_dr])
+
+        dV_dv = (eye - np.outer(V, V)) / cls._raw(v_norm)
+        dN_dv = P_h @ cls.skew(r)
+        dC_dv = -N_skew @ dV_dv + V_skew @ dN_dv
+        D_v = np.stack([dC_dv, dV_dv, dN_dv])
+        return dcm, D_r, D_v
+
     @staticmethod
     def body_vector_jacobian(vectors_b: np.ndarray, D: np.ndarray) -> np.ndarray:
         """
@@ -647,8 +738,8 @@ class DynamicalUtils:
             ``(3,)`` vector, or ``(..., 3)`` stack of vectors, in the
             spacecraft frame.
         D : numpy.ndarray
-            ``(3, 3, 3)`` axis derivatives from :meth:`nadirPointingSun` or
-            :meth:`rtn`.
+            ``(3, 3, 3)`` axis derivatives from :meth:`nadirPointingSun`,
+            :meth:`rtn` or :meth:`cvn`.
 
         Returns
         -------
@@ -656,6 +747,32 @@ class DynamicalUtils:
             ``(3, 3)`` Jacobian, or ``(..., 3, 3)`` for a stack.
         """
         return np.einsum("...j,jab->...ab", vectors_b, D)
+
+    @staticmethod
+    def inertial_vector_jacobian(vectors: np.ndarray, D: np.ndarray) -> np.ndarray:
+        """
+        Jacobian of inertial vectors resolved on the spacecraft axes,
+        :math:`\\partial(C^T\\mathbf{w})/\\partial\\mathbf{q}`.
+
+        Component :math:`j` of :math:`C^T\\mathbf{w}` is
+        :math:`\\mathbf{c}_j\\cdot\\mathbf{w}`, so row :math:`j` of the
+        Jacobian is :math:`\\mathbf{w}^T D[j]`, for a fixed :math:`\\mathbf{w}`.
+
+        Parameters
+        ----------
+        vectors : numpy.ndarray
+            ``(3,)`` vector, or ``(..., 3)`` stack of vectors, in the inertial
+            frame.
+        D : numpy.ndarray
+            ``(3, 3, 3)`` axis derivatives from :meth:`nadirPointingSun`,
+            :meth:`rtn` or :meth:`cvn`.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(3, 3)`` Jacobian, or ``(..., 3, 3)`` for a stack.
+        """
+        return np.einsum("...a,jab->...jb", vectors, D)
 
     # endregion Attitude Methods #
     # -------------------------#

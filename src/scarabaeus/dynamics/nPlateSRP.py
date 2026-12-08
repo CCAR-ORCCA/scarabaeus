@@ -91,6 +91,9 @@ class nPlateSRP(DynamicModel):
         ``attitudeMode``; a model with no body-frame plate needs none. The two
         groups can be mixed under any attitude (a nadir-pointed bus with
         solar arrays on their own CK, say): each is summed in its own frame.
+        The frame each configured normal is written in, for every plate type
+        and ``attitudeMode``, is listed in the Notes of
+        :class:`~scarabaeus.nPlateModel`.
 
         Parameters
         ----------
@@ -100,6 +103,10 @@ class nPlateSRP(DynamicModel):
 
         spacecraft : Spacecraft
             The spacecraft containing physical and plate model properties.
+
+        eta_srp : float, optional
+            Scale factor applied when the state holds no ``eta_srp`` entry for
+            the spacecraft. A state entry takes precedence. Default ``1.0``.
 
         Raises
         ------
@@ -161,6 +168,7 @@ class nPlateSRP(DynamicModel):
         base_frame: Frame,
         t0: float = None,
         tf: float = None,
+        eta_srp: float = 1.0,
     ):
         # Origin and reference frame
         self._origin = origin
@@ -189,6 +197,10 @@ class nPlateSRP(DynamicModel):
         # _get_eta_srp). The map is kept only so callers that poke a value in
         # directly — the partial-derivative diagnostics do — still work.
         self._eta_srp_map: dict[int, float] = {}
+
+        # Scale factor applied when the state holds no eta_srp entry, i.e.
+        # when it is neither estimated nor considered.
+        self._eta_srp = eta_srp
 
         # Initialization check on the correct units for nPlate areas
         for ii in range(len(self.plate_model.names)):
@@ -412,7 +424,8 @@ class nPlateSRP(DynamicModel):
     @property
     def eta_srp(self) -> float:
         """
-        The SRP scale factor. Unitless.
+        The SRP scale factor used when the state holds no ``eta_srp`` entry.
+        Unitless.
         """
         return self._eta_srp
 
@@ -437,7 +450,8 @@ class nPlateSRP(DynamicModel):
         Priority:
         1. The propagated state, ``current_state[("eta_srp", spice_id)]``
         2. Any value pushed into ``self._eta_srp_map`` by a caller
-        3. Fallback: 1.0
+        3. Fallback: the model's own :attr:`eta_srp` (1.0 unless configured),
+           the value of a scale factor that is not part of the state
 
         The state comes first so that an estimated eta_srp takes effect, which
         also matches how every other model resolves its parameters.
@@ -453,7 +467,7 @@ class nPlateSRP(DynamicModel):
             if spice_id in self._eta_srp_map:
                 return self._eta_srp_map[spice_id]
 
-        return 1.0
+        return self._eta_srp
 
     def inertial_to_body_DCM(self, epoch: EpochArray, tol: int = 50) -> float:
         """
@@ -627,28 +641,23 @@ class nPlateSRP(DynamicModel):
 
     def _mass_value(self, epoch: float) -> float:
         """
-        Spacecraft mass at ``epoch`` (raw kg float), memoized per epoch.
+        Spacecraft mass at ``epoch`` in kg.
 
-        :meth:`compute_acceleration` and :meth:`_compute_partial_by_position` both
-        need the spacecraft mass at the same epoch within one RHS step (the partial
-        reuses the same value for every plate), so the polynomial mass evaluation and
-        its ``ArrayWUnits`` wrap are performed once and reused.
+        :meth:`~scarabaeus.Body.mass` remembers the value at the last epoch
+        for the current mass profile, so the acceleration and its partials ask
+        for it at no extra cost within one step of the integrator.
 
         Parameters
         ----------
         epoch : float
-            Epoch at which to evaluate the spacecraft mass, in ephemeris time
-            (seconds past J2000).
+            TDB epoch (seconds past J2000).
 
         Returns
         -------
         float
-            Spacecraft mass at ``epoch`` in kilograms.
+            Spacecraft mass in kg.
         """
-        if self.__dict__.get("_mass_epoch") != epoch:
-            self._mass_cache = self._spacecraft.mass(epoch).values
-            self._mass_epoch = epoch
-        return self._mass_cache
+        return self._spacecraft.mass(epoch).values
 
     def _attitude(
         self, sun2body: np.ndarray, current_state: dict, epoch: float, body: Spacecraft,

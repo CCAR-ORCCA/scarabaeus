@@ -52,6 +52,18 @@ class FilterSettings:
         a list of strings = a specific subset.
     editing_kwargs : dict, optional
         Extra keyword arguments forwarded to the editing method.
+    editing_start_iteration : int, optional
+        First :meth:`FilterOD.fit` iteration whose residuals are edited;
+        iteration 1 is the one about the a priori trajectory. Defaults to
+        ``1``. With a poor a priori, a statistical method (``'chi2'``,
+        ``'kurtosis'``) flags most residuals on that pass: start at 2, and
+        set ``editing_accumulate=False``, to edit about a converged reference.
+    editing_accumulate : bool, optional
+        If ``True``, a point flagged in one iteration stays flagged in every
+        later one. If ``False``, each iteration's residuals are edited from
+        scratch, so a point flagged about an earlier, worse reference comes
+        back once the reference fits it. Flags stored on the observations
+        (``ObsData.meas_outliers``) apply either way. Defaults to ``True``.
 
     See Also
     --------
@@ -155,6 +167,32 @@ class FilterSettings:
         self._editing_datasets = value
 
     @property
+    def editing_start_iteration(self) -> int:
+        """First iteration whose residuals are edited; iteration 1 is the
+        one about the a priori trajectory."""
+        return self._editing_start_iteration
+
+    @editing_start_iteration.setter
+    def editing_start_iteration(self, value):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+            raise ValueError(
+                f"editing_start_iteration must be an integer of at least 1, got {value!r}."
+            )
+        self._editing_start_iteration = int(value)
+
+    @property
+    def editing_accumulate(self) -> bool:
+        """Whether a point flagged in one iteration stays flagged in every
+        later one, rather than each iteration being edited from scratch."""
+        return self._editing_accumulate
+
+    @editing_accumulate.setter
+    def editing_accumulate(self, value):
+        if not isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"editing_accumulate must be True or False, got {value!r}.")
+        self._editing_accumulate = bool(value)
+
+    @property
     def editing_kwargs(self) -> Optional[Dict]:
         """Extra keyword arguments forwarded to the editing method.
         E.g. ``{"sigma_scale": 4.0}`` for ``'chi2'``, or
@@ -182,6 +220,8 @@ class FilterSettings:
         editing_method: Optional[str] = None,
         editing_datasets: Optional[str | list] = None,
         editing_kwargs: Optional[Dict] = None,
+        editing_start_iteration: int = 1,
+        editing_accumulate: bool = True,
     ):
         self.initial_covariance = initial_covariance
         self.initial_deviation = initial_deviation
@@ -192,3 +232,5 @@ class FilterSettings:
         self.editing_method = editing_method
         self.editing_datasets = editing_datasets
         self.editing_kwargs = editing_kwargs
+        self.editing_start_iteration = editing_start_iteration
+        self.editing_accumulate = editing_accumulate

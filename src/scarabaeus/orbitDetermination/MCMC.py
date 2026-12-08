@@ -213,6 +213,9 @@ class MCMC(FilterOD):
         "_smoothed_state_deviation",
         "smoothed_covariance",
         "_smoothed_covariance",
+        "smoothed_covariance_consider",
+        "_smoothed_covariance_consider",
+        "_smoother_steps",
         "postfit_residuals_smooth",
         "postfit_epochs_smooth",
         "kalman_gains",
@@ -245,9 +248,6 @@ class MCMC(FilterOD):
 
     class ConsiderPartitionError(ValueError):
         """A state is estimated on one leg and considered on the next."""
-
-    class AprioriSigmaSizeError(ValueError):
-        """A block added at a node has fewer a-priori sigmas than scalars."""
 
     class NoEstimatedStatesError(ValueError):
         """Every state is considered, so there is nothing to sample."""
@@ -543,7 +543,8 @@ class MCMC(FilterOD):
         ConsiderPartitionError
             If a state changes between estimated and considered at a node.
         AprioriSigmaSizeError
-            If a block added at a node has too few a-priori sigmas.
+            If a block added at a node has more than one but fewer a-priori
+            sigmas than scalars.
 
         Warns
         -----
@@ -745,7 +746,7 @@ class MCMC(FilterOD):
         ConsiderPartitionError
             If a state carried across a node changes partition.
         AprioriSigmaSizeError
-            If a new block has fewer sigmas than scalars.
+            If a new block has more than one but fewer sigmas than scalars.
         """
         P0 = np.asarray(self.initial_covariance.matrix_without_units(), dtype=float)
         n0 = P0.shape[0]
@@ -794,15 +795,7 @@ class MCMC(FilterOD):
             x_bar_k = self._apriori_deviation(k).ravel()
             leg_labels = self._leg_labels(k)
             for name, start, size in new_blocks:
-                sigma = np.asarray(
-                    self._apriori_sigma_values(name, size, block_units.get(start)),
-                    dtype=float,
-                ).ravel()
-                if sigma.size != size:
-                    raise MCMC.AprioriSigmaSizeError(
-                        f"State '{name}' added at leg {k} has {size} entries but "
-                        f"{sigma.size} a-priori sigma(s)."
-                    )
+                sigma = self._apriori_sigma_values(name, size, block_units.get(start))
                 T_k[start : start + size, n_z : n_z + size] = np.eye(size)
                 sigmas.append(sigma)
                 z_bar.append(x_bar_k[start : start + size])

@@ -7,6 +7,10 @@ Scarabaeus persists most artifacts as JSON (trajectory sidecars, propagator
 settings, STMs, filter datasets, OD solutions). These helpers give every save
 path one numpy-aware encoder and a single ``dump_json`` / ``load_json`` entry
 point so the on-disk convention stays consistent.
+
+Indented JSON keeps a list of numbers on one line (see
+:class:`SCBJSONEncoder`), so a measurement file reads one array per key and an
+STM one matrix row per line, instead of one number per line.
 """
 
 from __future__ import annotations
@@ -24,7 +28,197 @@ class UnknownSerializationFormatError(ValueError):
 
 
 class SCBJSONEncoder(json.JSONEncoder):
-    """JSON encoder that understands the numpy types Scarabaeus produces."""
+    """JSON encoder that understands the numpy types Scarabaeus produces.
+
+    With an ``indent`` the layout is readable rather than one value per line:
+    objects get one key per line, a list of scalars stays on one line, and a
+    list holding lists or objects puts one item per line, so a matrix reads one
+    row per line. Without an ``indent`` the output is the standard compact
+    one. The values, the key handling and the ``skipkeys``, ``sort_keys``,
+    ``allow_nan``, ``ensure_ascii`` and ``default`` options are those of
+    :class:`json.JSONEncoder`, so the layout never changes what is decoded.
+
+    Examples
+    --------
+    >>> print(json.dumps({"epoch": [1.0, 2.0], "stm": [[1, 0], [0, 1]]},
+    ...                  cls=SCBJSONEncoder, indent=2))
+    {
+      "epoch": [1.0, 2.0],
+      "stm": [
+        [1, 0],
+        [0, 1]
+      ]
+    }
+    """
+
+    # Values the standard encoder writes as they are, and those it writes as
+    # an object or an array; anything else goes through default() first
+    _SCALARS = (str, int, float, type(None))
+    _CONTAINERS = (dict, list, tuple)
+
+    def iterencode(self, o: Any, _one_shot: bool = False):
+        """
+        Encode ``o``, chunk by chunk, in the layout of the class docstring.
+
+        The chunks are produced as ``o`` is walked, and ``default`` converts a
+        value only when it is reached, so a large payload of arrays (an STM
+        history) is never held as Python lists all at once.
+
+        Parameters
+        ----------
+        o : Any
+            Object to encode.
+        _one_shot : bool, optional
+            Passed on to :meth:`json.JSONEncoder.iterencode` for the compact
+            output. Defaults to ``False``.
+
+        Returns
+        -------
+        Iterator[str]
+            The JSON text in chunks.
+        """
+        if self.indent is None:
+            return super().iterencode(o, _one_shot)
+        unit = " " * self.indent if isinstance(self.indent, int) else self.indent
+        flat = json.JSONEncoder(
+            skipkeys=self.skipkeys,
+            ensure_ascii=self.ensure_ascii,
+            check_circular=self.check_circular,
+            allow_nan=self.allow_nan,
+            separators=(", ", self.key_separator),
+            default=self.default,
+        )
+        return self._layout(o, flat, unit, 0, {} if self.check_circular else None)
+
+    def _is_container(self, o: Any) -> bool:
+        """
+        Whether ``o`` is written as an object or an array.
+
+        Parameters
+        ----------
+        o : Any
+            Value, before ``default`` converts it.
+
+        Returns
+        -------
+        bool
+            ``True`` for a dict, list or tuple, or for a value that ``default``
+            does not turn into a string, a number, a bool or ``None``.
+        """
+        if isinstance(o, self._CONTAINERS):
+            return True
+        return not isinstance(o, self._SCALARS) and not isinstance(
+            self.default(o), self._SCALARS
+        )
+
+    def _layout(self, o: Any, flat: json.JSONEncoder, unit: str, level: int, markers):
+        """
+        JSON text of a value at an indentation level, in chunks.
+
+        Parameters
+        ----------
+        o : Any
+            Value.
+        flat : json.JSONEncoder
+            Encoder of the one-line parts, with this encoder's options.
+        unit : str
+            One level of indentation.
+        level : int
+            Indentation level of ``o``.
+        markers : dict or None
+            Ids of the values being written around ``o``, to refuse a circular
+            reference as the standard encoder does; ``None`` when
+            ``check_circular`` is off.
+
+        Yields
+        ------
+        str
+            The JSON text of ``o``.
+
+        Raises
+        ------
+        ValueError
+            If ``o`` holds itself, or a NaN or an infinity while ``allow_nan``
+            is off.
+        TypeError
+            If a key is not a string, a number, a bool or ``None`` while
+            ``skipkeys`` is off, or ``default`` cannot convert a value.
+        """
+        if isinstance(o, dict):
+            items = sorted(o.items()) if self.sort_keys else o.items()
+        elif isinstance(o, (list, tuple)) and any(self._is_container(item) for item in o):
+            items = o
+        elif isinstance(o, self._SCALARS + self._CONTAINERS):
+            # A scalar, or an array of scalars: one line
+            yield flat.encode(o)
+            return
+        else:
+            items = None
+        if markers is not None:
+            if id(o) in markers:
+                raise ValueError("Circular reference detected")
+            markers[id(o)] = o
+        if items is None:
+            # Laid out as what default() makes of it
+            yield from self._layout(self.default(o), flat, unit, level, markers)
+        else:
+            yield from self._items(o, items, flat, unit, level, markers)
+        if markers is not None:
+            del markers[id(o)]
+
+    def _items(self, o, items, flat: json.JSONEncoder, unit: str, level: int, markers):
+        """
+        JSON text of an object or an array, one item per line, in chunks.
+
+        Parameters
+        ----------
+        o : dict, list or tuple
+            The object or the array.
+        items : Iterable
+            Its ``(key, value)`` pairs, in the order to write them, or its
+            items.
+        flat, unit, level, markers
+            As in :meth:`_layout`.
+
+        Yields
+        ------
+        str
+            The JSON text of ``o``.
+
+        Raises
+        ------
+        TypeError
+            If a key is not a string, a number, a bool or ``None`` while
+            ``skipkeys`` is off.
+        """
+        is_object = isinstance(o, dict)
+        inner = "\n" + unit * (level + 1)
+        separator = "{" + inner if is_object else "[" + inner
+        written = False
+        for item in items:
+            if is_object:
+                key, item = item
+                if not isinstance(key, str):
+                    if not isinstance(key, self._SCALARS):
+                        if self.skipkeys:
+                            continue
+                        raise TypeError(
+                            "keys must be str, int, float, bool or None, "
+                            f"not {key.__class__.__name__}"
+                        )
+                    # The standard key text: 1.5 -> "1.5", True -> "true"
+                    key = flat.encode(key)
+                yield separator + flat.encode(key) + self.key_separator
+            else:
+                yield separator
+            yield from self._layout(item, flat, unit, level + 1, markers)
+            separator = "," + inner
+            written = True
+        if not written:
+            # Every key skipped
+            yield "{}"
+            return
+        yield "\n" + unit * level + ("}" if is_object else "]")
 
     def default(self, o: Any):
         """
@@ -93,7 +287,8 @@ def dump_json(obj: Any, path: Union[str, Path], indent: int = 2) -> Path:
     path : str or pathlib.Path
         Destination file path.
     indent : int, optional
-        Indentation passed to :func:`json.dump`. Defaults to ``2``.
+        Indentation of the readable layout of :class:`SCBJSONEncoder`;
+        ``None`` writes one compact line. Defaults to ``2``.
 
     Returns
     -------
@@ -342,9 +537,9 @@ def safe_initial_mass(owner):
     Return the spacecraft's initial mass as an ``ArrayWUnits``.
 
     Robust to the mass having been converted to a time-varying polynomial during
-    a prior propagation: prefers the stored ``_mass_profile``, then evaluates the
-    mass at the start of the *first* profile span, then falls back to a plain
-    ``mass()`` query.
+    a prior propagation: prefers a constant current ``mass_profile``, then
+    evaluates the mass at the start of the *first* span of ``mass_history``,
+    then falls back to a plain ``mass()`` query.
 
     The first span is the one that matters: profiles accumulate one per
     propagated leg, so the most recent span starts wherever the last leg did,
@@ -362,16 +557,17 @@ def safe_initial_mass(owner):
     """
     from scarabaeus import ArrayWUnits
 
-    mp = getattr(owner, "_mass_profile", None)
+    mp = getattr(owner, "mass_profile", None)
     if isinstance(mp, ArrayWUnits):
         return mp
-    tspans = getattr(owner, "_mass_profiles_tspan", None)
-    if tspans:
-        try:
-            t0 = float(np.asarray(tspans[0][0]).ravel()[0])
-            return owner.mass(t0)
-        except Exception:
-            pass
+    history = getattr(owner, "mass_history", None)
+    if history:
+        (t0, _), _ = history[0]
+        if np.isfinite(t0):
+            try:
+                return owner.mass(t0)
+            except Exception:
+                pass
     try:
         return owner.mass()
     except Exception:
@@ -431,8 +627,9 @@ def owner_to_dict(owner) -> dict:
     Serialize a state-component owner to a plain dict.
 
     Captures the type, name and SPICE id of any owner; for a ``Spacecraft`` it
-    also records the initial mass, area, reflectivity coefficient, n-plate model
-    and attitude configuration so the object can be rebuilt by
+    also records the initial mass, the default mass polynomial degree, area,
+    reflectivity coefficient, n-plate model and attitude configuration so the
+    object can be rebuilt by
     :func:`owner_from_dict`.
 
     Parameters
@@ -454,6 +651,7 @@ def owner_to_dict(owner) -> dict:
     }
     if isinstance(owner, Spacecraft):
         info["tot_mass"] = awu_to_dict(safe_initial_mass(owner))
+        info["mass_poly_deg"] = getattr(owner, "mass_poly_deg", None)
         info["area"] = awu_to_dict(getattr(owner, "area", None))
         info["ref_coeff"] = scalar_to_dict(getattr(owner, "ref_coeff", None))
         # The n-plate model and the attitude settings are what nPlateSRP reads
@@ -516,12 +714,19 @@ def owner_from_dict(d):
             nadirPointingAxis=(
                 np.array(nadir_axis) if nadir_axis is not None else None
             ),
+            mass_poly_deg=d.get("mass_poly_deg"),
         )
     if t == "GroundStation":
         return GroundStation(d["name"], d.get("spice_id"))
     if t == "CelestialBody":
         from scarabaeus.body.CelestialBody import CelestialBody
 
-        return CelestialBody.from_constants(d["name"])
+        # A system barycenter is not in the constants library under its own
+        # name ("Mars Barycenter"): rebuild its planet, then take the barycenter.
+        name = d["name"]
+        suffix = " barycenter"
+        if name.lower().endswith(suffix):
+            return CelestialBody.from_constants(name[: -len(suffix)].strip()).barycenter()
+        return CelestialBody.from_constants(name)
     # Generic Body fallback
     return Body(d["name"], d.get("spice_id"))
