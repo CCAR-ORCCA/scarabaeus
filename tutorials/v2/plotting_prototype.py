@@ -1,20 +1,21 @@
-"""Prototype plots for the tutorials, to be upstreamed into ``scb.Plotting``.
+"""Plots of the tutorials, on top of ``scb.Plotting``.
 
-These functions are planned to move into ``scarabaeus.utils.Plotting``; the notebooks will then
-call them from there.
+The library draws (``Plotting.draw_residuals``, ``Plotting.draw_errors``) and says what each dataset
+measures (``SolutionOD.dataset_types``); this module adds the layout, the statistics and the look.
+Functions the library does not have yet are planned to move there.
 
 Functions
 ---------
+use_style()
+    The look of the series for every figure that follows, hand-made or from ``scb.Plotting``.
 plot_residuals(source, ...)
     Residuals grouped by measurement type (one row each), stations as colors, with a histogram
     of each row on the right, the reference distribution, and the statistics that say whether the
     fit is consistent (mean, RMS, χ²/n against its expected spread).
-residuals_from_solution(solution, measurements, kind="postfit")
-    The input of ``plot_residuals`` from an in-memory ``SolutionOD`` and its ``MeasurementSpec``
-    (in-memory residuals carry no epochs; the saved JSON does).
 state_errors(solution, truth, epochs, ...)
     Estimate minus truth and the covariance at any epochs: along the line of sight from Earth and
-    across it, in the plane of sky (default), or in the RTN axes of the orbit about a body.
+    across it, in the plane of sky (default), or in the RTN axes of the orbit about a body. The
+    errors are those of ``Plotting.state_errors``, with the full covariance instead of its sigmas.
 plot_residual_summary(source, ...)
     One row per tracking pass: the mean (bias) and spread of its normalized residuals for each
     measurement type, against what white noise allows. Scales to campaigns with dozens of passes.
@@ -63,15 +64,19 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from cycler import cycler
 from matplotlib.lines import Line2D
+
+import scarabaeus as scb
 
 # Okabe-Ito: distinguishable with the common forms of color blindness, and in grayscale print.
 PALETTE = ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#000000"]
 
-# Applied with plt.rc_context, so it never changes global settings. Every key that
-# Plotting.set_custom_styling sets globally is pinned here, so the result does not depend on
-# whether a library plot ran first.
+# The look of the series: applied to one figure by _styled, to all that follow by use_style. Every
+# key that Plotting.set_custom_styling sets globally is pinned here, so the result does not depend
+# on whether a library plot ran first.
 STYLE = {
+    "axes.prop_cycle": cycler(color=PALETTE),
     "figure.autolayout": False,
     "font.family": "sans-serif",
     "font.weight": "normal",
@@ -94,6 +99,15 @@ STYLE = {
     "legend.frameon": False,
     "legend.fontsize": 8,
 }
+
+
+def use_style():
+    """Give every figure that follows the look of the series, those of ``scb.Plotting`` included."""
+    plt.rcParams.update(STYLE)
+    # The colors the library's figures name instead of taking them from the color cycle
+    scb.Plotting.color_palettes["scb_palette"] = [PALETTE[0], PALETTE[2], "#c8c8c8", "#222222"]
+    scb.Plotting.color_palettes["cu_palette"] = ["#c8c8c8", PALETTE[0]]  # sigma bands, errors
+
 
 @contextlib.contextmanager
 def _styled():
@@ -232,31 +246,39 @@ def classify(dataset_name):
     return kind, observer
 
 
-def residuals_from_solution(solution, measurements, kind="postfit"):
-    """``{dataset: (epochs_tdb_sec, residual, sigma)}`` from a ``SolutionOD`` and its measurements."""
-    source = solution.postfits if kind == "postfit" else solution.prefits
-    out = {}
-    for spec in measurements:
-        name = spec["dataset_name"]
-        if name not in source:
-            continue
-        rows = np.asarray(source[name], dtype=float).reshape(len(source[name]), -1)
-        t = np.asarray(spec["observed_meas"].meas_time_et.times.values, dtype=float).ravel()
-        if rows.shape[1] >= 3:
-            t = rows[:, 2]
-        elif len(t) != len(rows):  # edited points are not in the residuals; the epochs must match
-            raise ValueError(f"{name}: {len(rows)} residuals but {len(t)} observation epochs")
-        out[name] = (t, rows[:, 0], rows[:, 1])
-    return out
-
-
 def _load(source, kind, iteration):
-    """Normalize the supported inputs to ``{dataset: (t, r, sigma)}`` plus a description."""
+    """The supported inputs as ``{dataset: (t, residual, sigma, edited)}``, a description, and labels.
+
+    The labels are ``{dataset: (measurement type, station)}``, the type from the solution or the spec
+    when they carry it and from the dataset name otherwise.
+    """
+    types, label = {}, ""
     if isinstance(source, (str, Path)):
         with open(source) as f:
             source = json.load(f)
-    if isinstance(source, dict) and "metadata" in source:  # a saved SolutionOD
+    if hasattr(source, "computed_datasets"):  # a MeasurementSpec, after compute()
+        leaves = {leaf.dataset_name: leaf for leaf in source.leaves}
+        data = {}
+        for name, d in source.computed_datasets().items():
+            t, r, sigma, edited = (np.asarray(getattr(d.data[k], "values", d.data[k]), dtype=float).ravel()
+                                   for k in ("t2", "residuals", "sigma", "outlier_flag"))
+            if name in leaves:  # the weights and flags as they are now, not as they were at compute()
+                sigma = np.full(t.size, float(np.ravel(leaves[name].model.sigma.values)[0]))
+                edited = np.asarray(leaves[name].observed_meas.meas_outliers, dtype=float).ravel()
+            data[name] = (t, r, sigma, edited != 0)
+            types[name] = d.measurement_type
+    elif hasattr(source, "postfits"):  # a SolutionOD
+        block, epochs = ((source.postfits, source.postfit_epochs) if kind == "postfit"
+                         else (source.prefits, source.prefit_epochs))
+        types = source.dataset_types or {}
+        data = {}
+        for name, rows in block.items():
+            rows = np.asarray(rows, dtype=float).reshape(len(rows), -1)
+            data[name] = (np.asarray(epochs[name], dtype=float).ravel(), rows[:, 0], rows[:, 1])
+        label = "final iteration"
+    elif isinstance(source, dict) and "metadata" in source:  # a saved SolutionOD
         block = source[iteration][f"{kind}s"]
+        types = source[iteration].get("dataset_types") or {}
         data = {}
         for name, rows in block.items():
             rows = np.asarray(rows, dtype=float)
@@ -264,8 +286,10 @@ def _load(source, kind, iteration):
                 raise ValueError("saved residuals need the epoch column (Scarabaeus 2.0 solutions)")
             data[name] = (rows[:, 2], rows[:, 0], rows[:, 1])
         label = "final iteration" if iteration == "final" else iteration.replace("iter_", "iteration ")
-        return data, label
-    return {name: tuple(np.asarray(v, dtype=float) for v in arrays) for name, arrays in source.items()}, ""
+    else:
+        data = {name: tuple(np.asarray(v, dtype=float) for v in arrays) for name, arrays in source.items()}
+    data = {n: v if len(v) == 4 else (*v, np.zeros(len(v[0]), dtype=bool)) for n, v in data.items()}
+    return data, label, {n: (classify(types.get(n) or n)[0], classify(n)[1]) for n in data}
 
 
 def _time_axis(t_all, time_unit):
@@ -275,8 +299,6 @@ def _time_axis(t_all, time_unit):
         time_unit = "day" if span > 48 else "hr" if span > 2 else "min"
     scale = {"day": 86400.0, "hr": 3600.0, "min": 60.0}[time_unit]
     try:  # UTC label when the leap-seconds kernel is loaded
-        import scarabaeus as scb
-
         origin = scb.SpiceManager.et2utc(t0)[:16].replace("T", " ") + " UTC"
     except Exception:
         origin = "the first observation"
@@ -351,8 +373,9 @@ def plot_residuals(
     Parameters
     ----------
     source : str, Path, dict
-        A saved solution (path or loaded JSON), or ``{dataset: (epochs_tdb_sec, residual, sigma)}``,
-        e.g. from :func:`residuals_from_solution`.
+        A ``SolutionOD``, a saved one (path or loaded JSON), a ``MeasurementSpec`` after
+        ``compute()`` (its residuals against that trajectory, edited points as crosses), or
+        ``{dataset: (epochs_tdb_sec, residual, sigma)}``.
     kind : {"postfit", "prefit"}
         Which residuals to read from a saved solution.
     iteration : str
@@ -383,18 +406,21 @@ def plot_residuals(
     -------
     matplotlib.figure.Figure
     """
-    data, iteration_label = _load(source, kind, iteration)
+    if hasattr(source, "computed_datasets"):
+        kind = "prefit"
+    everything, iteration_label, known = _load(source, kind, iteration)
+    data = {n: tuple(v[~arrays[3]] for v in arrays[:3]) for n, arrays in everything.items()}
     if normalized is None:
         normalized = kind == "postfit"
     names = [n for n in (datasets or data) if n in data and len(data[n][0])]
-    labels = {n: (groups or {}).get(n) or classify(n) for n in names}
+    labels = {n: (groups or {}).get(n) or known[n] for n in names}
     rows = list(dict.fromkeys(labels[n][0] for n in names))
     observers = list(dict.fromkeys(labels[n][1] for n in names))
     color = {obs: PALETTE[i % len(PALETTE)] for i, obs in enumerate(observers)}
     t0, t_scale, t_label = _time_axis(np.concatenate([data[n][0] for n in names]), time_unit)
     unit_of = {**DISPLAY_UNITS, **(units or {})}
     shade = "#4d4d4d"
-    any_outliers = False
+    any_outliers = any_edited = False
 
     with _styled():
         height = 0.9 + row_height * len(rows)
@@ -432,10 +458,19 @@ def plot_residuals(
             for n in members:
                 x, y = values[n]
                 c = color[labels[n][1]]
-                inside = (y >= y_range[0]) & (y <= y_range[1])
                 who = labels[n][1]
-                _tag(ax.plot(x[inside], y[inside], "o", ms=2.6, mew=0, color=c, alpha=0.8 if not trend else 0.45,
-                             zorder=3)[0], who)
+                inside = (y >= y_range[0]) & (y <= y_range[1])
+                t_all, r_all, sigma_all, edited = everything[n]
+                shown_y = r_all / sigma_all if normalized else r_all * factor
+                on_axes = (shown_y >= y_range[0]) & (shown_y <= y_range[1])
+                drawn = scb.Plotting.draw_residuals(
+                    ax, (t_all[on_axes] - t0) / t_scale, shown_y[on_axes], outlier=edited[on_axes], point_color=c,
+                    outlier_color="#9a9a9a", marker="o", markersize=2.6, mew=0, alpha=0.8 if not trend else 0.45,
+                    zorder=3)
+                _tag(drawn["points"], who)
+                if drawn["outliers"] is not None:
+                    any_edited = True
+                    _tag(drawn["outliers"], who, "edited")
                 if noise_like:
                     outlier = inside & (np.abs(data[n][1] / data[n][2]) > 3)
                     any_outliers |= bool(outlier.any())
@@ -525,6 +560,8 @@ def plot_residuals(
         handles = [Line2D([], [], ls="", marker="o", ms=5, color=color[o], label=o) for o in observers]
         if any_outliers:
             handles.append(Line2D([], [], ls="", marker="o", ms=6, mfc="none", mec="#D55E00", label="beyond 3σ"))
+        if any_edited:
+            handles.append(Line2D([], [], ls="", marker="x", ms=4, color="#9a9a9a", label="edited"))
         if trend:
             handles.append(Line2D([], [], color="#555555", lw=1.6, label="running median"))
         auto_title = None
@@ -601,21 +638,14 @@ def state_errors(solution, truth, epochs, frame="LOS", center="SUN", origin="SUN
     dict with ``t`` (TDB seconds), ``error`` (n, 6), ``covariance`` (n, 6, 6), ``axes`` (labels)
     and ``measurement_epochs`` (the solution's timestamps, to mark the tracking periods).
     """
-    import scarabaeus as scb
-
     pairs = solution.propagate_state_covariance(epochs, **mapping)
     x = np.array([np.asarray(state.values0.values, dtype=float).ravel()[:6] for state, _ in pairs])
     P = np.array([np.asarray(C, dtype=float)[:6, :6] for _, C in pairs])
     t = np.asarray(epochs.times.values, dtype=float).ravel()
-    # one query per epoch: get_state takes one epoch per call (EpochArray support is planned)
-    x_true = np.array([truth.get_state(epochs[k], reference_frame="J2000", origin=origin).quantity.values
-                       for k in range(t.size)], dtype=float)
-    error = x - x_true
-    axes = ("x", "y", "z")
+    error = x - np.asarray(scb.SpiceManager.get_states(truth, epochs, "J2000", origin).values, dtype=float)
     center, axes, frame_text = _frame_axes(frame, center)
     if center is not None:
-        relative = np.array([truth.get_state(epochs[k], reference_frame="J2000", origin=center).quantity.values
-                             for k in range(t.size)], dtype=float)
+        relative = np.asarray(scb.SpiceManager.get_states(truth, epochs, "J2000", center).values, dtype=float)
         for k in range(t.size):
             A = scb.DynamicalUtils.rtn(relative[k, :3], relative[k, 3:])[0].T  # rows: R, T, N
             R6 = np.kron(np.eye(2), A)  # components along the axes (no transport terms)
@@ -682,6 +712,8 @@ def plot_consistency(errors, quantity="both", physical=True, style="line", time_
     style_name = style
     draw = {"line": dict(lw=1.4),
             "scatter": dict(lw=0, marker="o", ms=2.6, mew=0, ls="")}[style]
+    markers = {"line": dict(linestyle="-", marker="", linewidth=1.4),
+               "scatter": dict(markersize=2.6, mew=0)}[style]
     quantities = ["position", "velocity"] if quantity == "both" else [quantity]
     t = errors["t"]
     data = {}
@@ -725,11 +757,10 @@ def plot_consistency(errors, quantity="both", physical=True, style="line", time_
                     ax = fig.add_subplot(outer[row].subgridspec(1, 3, wspace=0.3)[0, j], sharex=shared)
                     shared = shared or ax
                     mark_data(ax)
-                    ax.fill_between(x, -3 * sigma[:, j] * factor, 3 * sigma[:, j] * factor, color=shade, alpha=0.10,
-                                    lw=0)
-                    ax.plot(x, e[:, j] * factor, color=axis_colors[j], **draw)
+                    scb.Plotting.draw_errors([ax], x, e[:, [j]] * factor, sigma[:, [j]] * factor, n_sigma=3,
+                                             error_color=axis_colors[j], sigma_color="#c8c8c8", **markers)
                     ax.axhline(0, color=shade, lw=0.6)
-                    ax.set_title(f"{q} {name}  (±3σ shaded)", loc="left", fontsize=9.5, color="#222222")
+                    ax.set_title(f"{q} {name}  (1, 2, 3σ shaded)", loc="left", fontsize=9.5, color="#222222")
                     ax.set_ylabel(f"[{unit}]")
                     plt.setp(ax.get_xticklabels(), visible=False)
                 row += 1
@@ -867,10 +898,11 @@ def plot_residual_summary(source, kind="postfit", iteration="final", datasets=No
     -------
     matplotlib.figure.Figure
     """
-    data, iteration_label = _load(source, kind, iteration)
+    data, iteration_label, known = _load(source, kind, iteration)
+    data = {n: tuple(v[~arrays[3]] for v in arrays[:3]) for n, arrays in data.items()}
     names = [n for n in (datasets or data) if n in data and len(data[n][0])]
     data = {n: data[n] for n in names}
-    labels = {n: (groups or {}).get(n) or classify(n) for n in names}
+    labels = {n: (groups or {}).get(n) or known[n] for n in names}
     types = list(dict.fromkeys(labels[n][0] for n in names))
     observers = list(dict.fromkeys(labels[n][1] for n in names))
     color = {obs: PALETTE[i % len(PALETTE)] for i, obs in enumerate(observers)}
@@ -879,8 +911,6 @@ def plot_residual_summary(source, kind="postfit", iteration="final", datasets=No
     shade = "#4d4d4d"
 
     try:
-        import scarabaeus as scb
-
         def day(et):
             return scb.SpiceManager.et2utc(et)[5:10]  # MM-DD
     except Exception:
@@ -1003,8 +1033,6 @@ def _solution_at_epoch(record, frame="LOS", center="SUN", origin="SUN", truth=No
     has_pv = "position" in index and "velocity" in index
     axes = ("x", "y", "z")
     if has_pv:
-        import scarabaeus as scb
-
         epochs = scb.EpochArray([epoch], sys="TDB")
         pv = np.r_[index["position"]["index_start"]:index["position"]["index_end"],
                    index["velocity"]["index_start"]:index["velocity"]["index_end"]]
@@ -1372,8 +1400,6 @@ def plot_covariance_shape(at_epoch, index=0, title=None, width=11.0):
             ax.set_title(name, loc="left", fontsize=10, color="#222222")
 
         try:
-            import scarabaeus as scb
-
             when = scb.SpiceManager.et2utc(float(t))[:16].replace("T", " ") + " UTC"
         except Exception:
             when = f"{t:.0f} s TDB"
@@ -1655,8 +1681,6 @@ def plot_tracking_timeline(stations, target, epochs, observations=None, elevatio
     -------
     matplotlib.figure.Figure
     """
-    import scarabaeus as scb
-
     if not isinstance(stations, dict):
         stations = {gs.name: gs for gs in stations}
     if observations is not None and not isinstance(observations, dict):
@@ -1685,12 +1709,9 @@ def plot_tracking_timeline(stations, target, epochs, observations=None, elevatio
         ax = fig.add_subplot(grid[-1, 0])
 
         if geometry:
-            # one query per epoch: get_state takes one epoch per call (EpochArray support is planned)
-            sc = np.array([target.get_state(epochs[k], reference_frame="J2000", origin="EARTH").quantity.values[:3]
-                           for k in range(t.size)], dtype=float)
-            sun = np.array([scb.CelestialBody.from_constants("SUN").get_state(epochs[k], reference_frame="J2000",
-                                                                             origin="EARTH").quantity.values[:3]
-                            for k in range(t.size)], dtype=float)
+            sun_body = scb.CelestialBody.from_constants("SUN")
+            sc, sun = (np.asarray(scb.SpiceManager.get_states(body, epochs, "J2000", "EARTH").values, dtype=float)[:, :3]
+                       for body in (target, sun_body))
             cosine = np.einsum("ij,ij->i", sc, sun) / (np.linalg.norm(sc, axis=1) * np.linalg.norm(sun, axis=1))
             sep = np.degrees(np.arccos(np.clip(cosine, -1, 1)))
             distance_au = np.linalg.norm(sc, axis=1) / 1.495978707e8
@@ -1769,8 +1790,6 @@ def epochs_from_tracking_files(paths, blocks=(("2W_doppler", "Doppler"), ("2W_sr
     Reading the epochs of a tracking file through the library needs a measurement model
     (``observed_measurements``), which needs its auxiliary data; this reads the file directly.
     """
-    import scarabaeus as scb
-
     out = {}
     for path in paths:
         with open(path) as f:
@@ -2242,8 +2261,6 @@ _KM6 = None  # [km, km, km, km/s, km/s, km/s], built on first use (needs scaraba
 def _state_units():
     global _KM6
     if _KM6 is None:
-        import scarabaeus as scb
-
         km, sec = scb.Units.get_units(["km", "sec"])
         _KM6 = [km, km, km, km / sec, km / sec, km / sec]
     return _KM6
@@ -2255,8 +2272,6 @@ def _bplane_of(bplane, state):
     ``compute_hyperbolic_parameters`` accepts (N, 6) arrays, but ``ArrayWUnits.convert_to``
     truncates an (N, 6) array to (6, 6) once N >= 6, so batches are evaluated row by row.
     """
-    import scarabaeus as scb
-
     return np.asarray(bplane.compute_hyperbolic_parameters(scb.ArrayWUnits(np.asarray(state, float), _state_units()))
                       .values, dtype=float)
 
@@ -2286,8 +2301,6 @@ def bplane_mapping(bplane, state, covariance, samples=0, seed=0):
         ``b`` (3,) [B·T km, B·R km, LTOF s], ``P`` (3, 3) its covariance, ``samples`` (n, 3) or None,
         ``vinf`` [km/s], ``mu`` [km³/s²].
     """
-    import scarabaeus as scb
-
     x0 = np.asarray(getattr(state, "values", state), dtype=float)
     P = np.asarray(getattr(covariance, "values", covariance), dtype=float)
     b0 = _bplane_of(bplane, x0)
@@ -2359,8 +2372,6 @@ def plot_bplane(mappings, target=None, body_radius=None, sigma=3, title=None, wi
     first = mappings[labels[0]]
     if body_radius is None:
         try:
-            import scarabaeus as scb
-
             body_radius = float(getattr(scb.constants, first["body"]).mean_radius.values)
         except Exception:
             body_radius = None

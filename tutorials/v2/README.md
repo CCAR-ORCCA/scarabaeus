@@ -52,7 +52,7 @@ The prerequisite notebooks are executed in memory and are not modified. If the i
 Library features the notebooks work around until they are added to Scarabaeus:
 
 - **Progress output.** The filters and measurement models print progress that cannot be switched off yet, so the cells that run them start with `%%capture`.
-- **Plotting functions.** `plotting_prototype.py` holds the plots of this series; they are planned to move into `scb.Plotting`.
+- **Plotting functions.** `plotting_prototype.py` holds the plots of this series, drawn with `scb.Plotting` where it has the piece; `use_style()` gives every figure, the library's included, the same look. What the library lacks is planned to move into it.
 - **Results of earlier fits.** Reading `state_est` of a solution after a later fit of the same spacecraft returns the later fit's values, so the chapters read each solution right after its fit.
 - **Real-data workflow.** No file format for an edited, weighted measurement set (chapter 9 saves flags and weights to JSON for chapter 10); no one-call prediction of a new pass (chapter 11 propagates the estimate to its own SPK and computes h P hᵀ from the model partials).
 
