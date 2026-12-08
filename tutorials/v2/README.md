@@ -26,10 +26,9 @@ One scenario, start to finish: OSIRIS-REx on approach to Bennu, June 1–8, 2018
 0. The notebooks target the Scarabaeus sync of 2026-12-08 (`sync/internal-2026-12-08`, the release after 2.0); they do not run on 2.0. On recent macOS, build the Rust extension with `CARGO_PROFILE_RELEASE_STRIP=none` (see PLAN.md).
 1. Download the data once, from this folder (`tutorials/v2/`):
    ```bash
-   python get_data.py               # chapters 0–8: six kernels, about 41 MB
-   python get_data.py --real-data   # chapters 9–11 as well: 31 MB of tracking data
+   python get_data.py               # the SPICE kernels, about 41 MB
    ```
-   The three DSN passes of chapters 9–11 come from the Planetary Data System (OSIRIS-REx radio-science bundle, TRK-2-34 files): `get_data.py` downloads them, checks each against the MD5 checksum of its PDS label, and converts them with `trk234_to_json.py` into `../supplementary/supp_data/measurements/raw_tnf/json/`. The media-correction files are in the repository. (`load_data()` in `tutorials/supplementary` fetches the data of every tutorial, 2.8 GB; the series does not need it.)
+   The three DSN passes of chapters 9–11 (from the OSIRIS-REx radio-science bundle of the Planetary Data System, converted from TRK-2-34 to JSON) and the media-correction files are in the repository, under `../supplementary/supp_data/measurements/`. (`load_data()` in `tutorials/supplementary` fetches the data of every tutorial, 2.8 GB; the series does not need it.)
 2. Run the notebooks **from this folder** (`tutorials/v2/`): the metakernel `orex_approach.tm` and `scenario.py` use paths relative to it.
 
 The objects chapters 1–5 build on the page (epochs, spacecraft, stations, measurement models, a-priori state and covariance) are collected in `scenario.py`, and so are the real-data pieces of chapters 9 and 10 (`real_tracking`, `save_editing` / `load_editing`, `real_data_fit`). From chapter 2 on, setup cells import from it what earlier chapters built (chapters 2–5 still build their own new objects on the page; chapters 6–9 import everything they reuse). Keep the module in sync with the chapter code.
@@ -52,7 +51,6 @@ The prerequisite notebooks are executed in memory and are not modified. If the i
 Library features the notebooks work around until they are added to Scarabaeus:
 
 - **Progress output.** The filters and measurement models print progress that cannot be switched off yet, so the cells that run them start with `%%capture`.
-- **Plotting functions.** `plotting_prototype.py` holds the plots of this series, drawn with `scb.Plotting` where it has the piece; `use_style()` gives every figure, the library's included, the same look. What the library lacks is planned to move into it.
 - **Results of earlier fits.** Reading `state_est` of a solution after a later fit of the same spacecraft returns the later fit's values, so the chapters read each solution right after its fit.
 - **Real-data workflow.** No file format for an edited, weighted measurement set (chapter 9 saves flags and weights to JSON for chapter 10); no one-call prediction of a new pass (chapter 11 propagates the estimate to its own SPK and computes h P hᵀ from the model partials).
 

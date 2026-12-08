@@ -100,12 +100,12 @@ def output_folder(chapter):
 
 # --- Real tracking data (chapters 9-11) ---------------------------------------------------------
 # Three DSN passes of June 7-8, 2018: the TRK-2-34 files of the PDS OSIRIS-REx radio-science
-# bundle, converted by trk234_to_json.py (``python get_data.py --real-data``); the flight
+# bundle, converted to the JSON that Scarabaeus reads; the flight
 # reconstruction (OD044, ``orex_flight``) is the reference. Chapter 9 builds and edits them on the
 # page; chapters 10 and 11 rebuild them with ``real_tracking`` and apply chapter 9's editing with
 # ``load_editing``.
 REAL_DATA_DIR = Path("../supplementary/supp_data/measurements")
-TRACKING_DIR_REAL = REAL_DATA_DIR / "raw_tnf" / "json"  # converted passes
+TRACKING_DIR_REAL = REAL_DATA_DIR / "radiometric"
 MEDIA_DIR = REAL_DATA_DIR / "media_correction"
 JUNE_PASSES = {  # pass label -> tracking file
     "DSS-65 June 7": "orex_beno_2018_158_184515_2018_158_230501_65.json",
