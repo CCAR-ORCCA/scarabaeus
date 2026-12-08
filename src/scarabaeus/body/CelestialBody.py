@@ -415,19 +415,20 @@ class CelestialBody(Body):
         #------------------#
         # input validation #
         #------------------#
-        # must be a string
-        # if not isinstance(cb_name, str):
-        #     not_str_err = (
-        #         "Argument [ccb_name] must be an object of "
-        #         f"type string. Received: {type(cb_name)}"
-        #     )
-        #     raise TypeError(not_str_err)
         if not isinstance(cb_names, list):
             cb_names = [cb_names]
 
         to_return = [None] * len(cb_names)
 
         for i, cb_name in enumerate(cb_names):
+            # must be a string
+            if not isinstance(cb_name, str):
+                not_str_err = (
+                    "Argument [cb_names] must contain only objects of "
+                    f"type string. Received: {type(cb_name)}"
+                )
+                raise TypeError(not_str_err)
+
             # must be defined in Constants
             if not hasattr(constants, cb_name.upper()):
                 not_def_err = (f"Requested constant {cb_name.upper()} not defined for CelestialBody "

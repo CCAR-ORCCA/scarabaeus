@@ -54,6 +54,9 @@ class StateArray:
         Epoch for which the state vector is defined (time tag of this state).
     origin : Body
         Origin body with respect to which kinematic components (e.g., position/velocity) are expressed.
+        It is stamped on every position and velocity value
+        (:class:`~scarabaeus.ArrayWFrame` ``origin``) that has none; the
+        caller's values are not modified.
     state : StateDefinition
         Fluent state builder. When iterated, it produces a sequence of 6-tuples:
 
@@ -74,7 +77,8 @@ class StateArray:
     ------
     ValueError
         If the builder emits an unsupported token for ``estimation``/``dynamics``,
-        or if a vector ``value`` length is inconsistent with ``dim`` (when validated).
+        or if a vector ``value`` length is inconsistent with ``dim`` (when validated),
+        or if a position or velocity value already has an origin other than ``origin``.
 
     See Also
     --------
@@ -137,6 +141,9 @@ class StateArray:
         state_vec = scb.StateArray(epoch=epoch_array[0], origin=Vesta, state=state_def)
     """
 
+    # Components that are measured from the state's origin
+    _ORIGIN_COMPONENTS = ("position", "velocity")
+
     # --------------------#
     # region Constructor #
     # --------------------#
@@ -149,7 +156,7 @@ class StateArray:
         # Initialize properties
         self._epoch = epoch
         self._origin = origin
-        self._state = state.components
+        self._state = self._with_origin(state.components, origin)
         self._state_definition = self._extract_state_definition()
         self._values0 = self._extract_values0()
         self._values_array = self._extract_values_array()
@@ -236,7 +243,8 @@ class StateArray:
         estimation/dynamics modes, owner, values, units, and frame) so the state
         can be reconstructed by :meth:`from_dict`. Supports the position /
         velocity / dynamic+static parameter components used by the propagator;
-        each component's values must be an ``ArrayWFrame``.
+        each component's values must be an ``ArrayWFrame``. A component with no
+        frame (e.g. a dimensionless parameter) is stored with ``"frame": None``.
         """
         components = []
         for entry in self._state:
@@ -251,7 +259,7 @@ class StateArray:
                     "owner": owner_to_dict(owner),
                     "values": numpy.asarray(q.values).tolist(),
                     "units": q.units.to_dict(),
-                    "frame": awf.frame.name,
+                    "frame": awf.frame.name if awf.frame is not None else None,
                 }
             )
         return {
@@ -274,6 +282,10 @@ class StateArray:
             (e.g. so a Propagator reuses its ``primary_body`` instance instead
             of constructing a duplicate). Components whose owner ``spice_id`` is
             present here use the supplied object.
+
+        Notes
+        -----
+        A component stored with ``"frame": None`` is restored without a frame.
         """
         from scarabaeus.timeAndFrame.Frame import Frame
         from scarabaeus.units.Units import Units
@@ -287,7 +299,7 @@ class StateArray:
             sid = c["owner"].get("spice_id")
             owner = owner_overrides.get(sid) or owner_from_dict(c["owner"])
             units = Units.from_dict(c["units"])
-            frame = Frame(c["frame"])
+            frame = Frame(c["frame"]) if c["frame"] is not None else None
             awf = ArrayWFrame(numpy.array(c["values"]), units, frame)
             components.append(
                 (c["name"], c["dim"], c["estimation"], c["dynamics"], owner, awf)
@@ -607,6 +619,51 @@ class StateArray:
 
         return direct_rep
 
+    @staticmethod
+    def _without_origin(components: list) -> list:
+        """ Components with the origin cleared from position and velocity values (copies). """
+        out = []
+        for entry in components:
+            if isinstance(entry, tuple) and len(entry) == 6 and entry[0] in StateArray._ORIGIN_COMPONENTS \
+                    and isinstance(entry[5], ArrayWFrame) and entry[5].origin is not None:
+                entry = entry[:5] + (entry[5].with_origin(None),)
+            out.append(entry)
+        return out
+
+    @staticmethod
+    def _with_origin(components: list, origin) -> list:
+        """
+        Components with the state's origin set on their position and velocity values.
+
+        A value with no origin gets a shallow copy carrying ``origin`` (the caller's
+        object is not modified; the copy shares its quantity). A value that already
+        has a different origin is an error: every position and velocity in a state
+        is measured from the state's origin.
+        """
+        if origin is None:
+            return components
+        from scarabaeus.timeAndFrame.Frame import Frame
+
+        out = []
+        for entry in components:
+            # Malformed entries are left for _extract_state_definition to reject
+            if not isinstance(entry, tuple) or len(entry) != 6:
+                out.append(entry)
+                continue
+            name, dim, est, dyn, owner, value = entry
+            if name in StateArray._ORIGIN_COMPONENTS and isinstance(value, ArrayWFrame):
+                if value.origin is None:
+                    value = value.with_origin(origin)
+                    entry = (name, dim, est, dyn, owner, value)
+                elif Frame._origin_key(value.origin) != Frame._origin_key(origin):
+                    raise ValueError(
+                        f"{name} of {getattr(owner, 'name', owner)} has origin "
+                        f"{getattr(value.origin, 'name', value.origin)}, but the state's "
+                        f"origin is {getattr(origin, 'name', origin)}."
+                    )
+            out.append(entry)
+        return out
+
     def reinitialize(self, **kwargs):
         """
         Reinitializes the StateArray object with new attribute values in place.
@@ -625,9 +682,19 @@ class StateArray:
         Updates the existing instance (``self``) instead of creating a new one.
         If 'state' is provided as a raw list of tuples, it will be automatically
         converted to a StateDefinition object for compatibility.
+
+        The origin is stamped on the position and velocity values, as in the
+        constructor. A new ``origin`` without a new ``state`` relabels the
+        current values: their old origin is cleared and the new one stamped.
+        The values themselves are not transformed.
         """
         self._epoch = kwargs.get("epoch", self._epoch)
+        relabel = "origin" in kwargs and "state" not in kwargs
         self._origin = kwargs.get("origin", self._origin)
+        if relabel:
+            # A new origin for the same values relabels them, as the origin was
+            # a bare label before entries carried their own
+            self._state = self._without_origin(self._state)
 
         # Handle state input - accept both StateDefinition and raw list
         new_state = kwargs.get("state", self._state)
@@ -642,6 +709,8 @@ class StateArray:
             self._state = new_state.components
             # State layout changed -> drop the cached _make_direct_representation plan.
             self._direct_rep_layout = None
+
+        self._state = self._with_origin(self._state, self._origin)
 
         # Recompute dependent attributes
         self._state_definition = self._extract_state_definition()
@@ -1276,3 +1345,103 @@ class StateArray:
             new_state.append((param_name, size, est_type, dyn_type, body, values))
 
         return new_state
+
+    # region Helpers
+    @staticmethod
+    def _owner_key(owner):
+        """Identity of a component owner, for pairing its position and velocity."""
+        spice_id = getattr(owner, "spice_id", None)
+        return ("id", spice_id) if spice_id is not None else ("obj", id(owner))
+
+    @staticmethod
+    def convert_components_frames(components, target_frames, epoch, origin):
+        """
+        Express position and velocity components in new frames.
+
+        Each body's position and velocity are converted together through
+        :meth:`SpiceManager.transform_states`, so a velocity going into or out of a
+        rotating frame (e.g. ``IAU_EARTH``) gets the frame-rotation term that rotating
+        it alone would miss. A position or velocity with no partner is rotated on its
+        own. The origin is unchanged. Inputs are not modified.
+
+        Parameters
+        ----------
+        components : list of tuple
+            ``(name, dim, estimation, dynamics, owner, value)`` with
+            :class:`~scarabaeus.ArrayWFrame` values.
+        target_frames : list of Frame or None
+            Frame to express each component in, by index; ``None`` leaves it as is.
+            Only position and velocity components are converted.
+        epoch : EpochArray or float
+            Epoch of the state (TDB seconds past J2000 if a float). One epoch per
+            row when the values hold a history.
+        origin : Body, str or int
+            Origin of the state (only used to name it to SPICE; it does not change).
+
+        Returns
+        -------
+        list of tuple
+            Components with converted values; untouched components are the same objects.
+        """
+        from scarabaeus import SpiceManager
+
+        out = list(components)
+
+        def _needs(i):
+            name, _dim, _est, _dyn, _owner, awf = components[i]
+            target = target_frames[i]
+            return (
+                name in StateArray._ORIGIN_COMPONENTS
+                and target is not None
+                and awf.frame is not None
+                and awf.frame.name != target.name
+            )
+
+        # Pair each owner's position and velocity
+        pairs = {}
+        for i, (name, *_rest) in enumerate(components):
+            if _needs(i):
+                pairs.setdefault(StateArray._owner_key(components[i][4]), {})[name] = i
+
+        def _values(awf, unit):
+            return numpy.asarray(awf.quantity.convert_to(unit).values, dtype=float)
+
+        def _rebuild(i, values_km, unit_km, target):
+            name, dim, est, dyn, owner, awf = components[i]
+            units = awf.quantity.units
+            values = ArrayWUnits(values_km, unit_km).convert_to(units).values
+            new = ArrayWFrame(ArrayWUnits(values, units), target, origin=awf.origin)
+            out[i] = (name, dim, est, dyn, owner, new)
+
+        km = SpiceManager._spc_pos_units
+        kms = SpiceManager._spc_vel_units
+        for entry in pairs.values():
+            i_pos, i_vel = entry.get("position"), entry.get("velocity")
+            if (
+                i_pos is not None
+                and i_vel is not None
+                and components[i_pos][5].frame.name == components[i_vel][5].frame.name
+                and target_frames[i_pos].name == target_frames[i_vel].name
+            ):
+                pos, vel = components[i_pos][5], components[i_vel][5]
+                state = numpy.concatenate([_values(pos, km), _values(vel, kms)], axis=-1)
+                state = SpiceManager.transform_states(
+                    epoch, state, origin, pos.frame, origin, target_frames[i_pos]
+                )
+                _rebuild(i_pos, state[..., :3], km, target_frames[i_pos])
+                _rebuild(i_vel, state[..., 3:], kms, target_frames[i_vel])
+                continue
+
+            # Unpaired (or frames disagree): rotate each on its own
+            for i in (i_pos, i_vel):
+                if i is None:
+                    continue
+                awf = components[i][5]
+                unit = km if components[i][0] == "position" else kms
+                rotated = SpiceManager.transform_states(
+                    epoch, _values(awf, unit), origin, awf.frame, origin, target_frames[i]
+                )
+                _rebuild(i, rotated, unit, target_frames[i])
+
+        return out
+    # endregion Helpers

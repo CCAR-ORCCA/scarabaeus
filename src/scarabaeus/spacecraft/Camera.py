@@ -33,6 +33,41 @@ class Camera(Instrument):
     :math:`(c_u, c_v)` is the principal-point offset.  This matrix is
     stored in :attr:`calibration_matrix`.
 
+    The mounting offset :math:`\\mathbf{m}_b` is the position of the optical
+    center relative to the spacecraft center of mass, in the spacecraft-fixed
+    frame. A model observing with this camera
+    (:class:`~scarabaeus.CentroidingIdeal`, or :class:`~scarabaeus.AngularIdeal`
+    with the camera as observer) places the observer at
+
+    .. math::
+
+        \\mathbf{r}_{cam}(t) = \\mathbf{r}_{CoM}(t) + C(t)\\,\\mathbf{m}_b,
+
+    with :math:`C` the rotation from the spacecraft-fixed frame to J2000 given
+    by the attitude of the spacecraft the camera is attached to (see
+    :meth:`~scarabaeus.Measurement._antenna_offset_state`). The camera
+    pointing (:meth:`get_rotation_to_camera`) turns the line of sight; the
+    mounting offset moves its origin. The offset is estimable as
+    ``cam_mounting_offset_[tag]``; this value is its nominal when that state
+    is not estimated. :meth:`target_in_fov` looks from the optical center
+    too, placed with this nominal offset.
+
+    The mounting rotation :math:`R_{cb}` is the camera's fixed orientation on
+    the spacecraft, from the spacecraft-fixed frame to the camera frame. When
+    it is set the camera turns with its spacecraft,
+
+    .. math::
+
+        R_{ci}(t) = R_{cb}\\,C^T(t),
+
+    with :math:`C` the same attitude that turns the mounting offset, so the
+    pointing follows the spacecraft's attitude law (C kernel, fixed, or
+    ``"nadirPointingSun"``) rather than a SPICE camera frame. For
+    ``"nadirPointingSun"`` the attitude follows the spacecraft position and
+    velocity, and :class:`~scarabaeus.CentroidingIdeal` differentiates the
+    pointing by them (:meth:`Measurement._camera_pointing_jacobian
+    <scarabaeus.Measurement._camera_pointing_jacobian>`).
+
     Parameters
     ----------
     name : str
@@ -62,6 +97,18 @@ class Camera(Instrument):
         Principal point offset in the image plane. If ``pp_offset = None``, defaults to
         ``[0, 0] [unitless ... unitless]``.
 
+    mounting_offset : ArrayWUnits or array_like, optional
+        Optical-center position relative to the spacecraft center of mass in
+        the spacecraft-fixed frame. Bare values are km. Defaults to ``None``,
+        the optical center at the center of mass.
+
+    mounting_rotation : array_like, optional
+        Rotation :math:`R_{cb}` (3, 3) from the spacecraft-fixed frame to the
+        camera frame. When set, :meth:`get_rotation_to_camera` is
+        :math:`R_{cb}\\,C^T` with :math:`C` the attitude of the spacecraft the
+        camera is attached to. Defaults to ``None``: the pointing comes from
+        SPICE or :attr:`attitude_matrix`.
+
     pos_craft_cntrd : ArrayWFrame, optional
         Defaults to ``None``.
 
@@ -70,6 +117,14 @@ class Camera(Instrument):
     scarabaeus.Instrument : Parent class providing SPICE ID and measurement-type handling.
     scarabaeus.CentroidingIdeal : Optical measurement model that uses Camera internally.
     """
+
+    MOUNTING_ROTATION_TOLERANCE = 1.0e-9
+    r"""Largest entry of :math:`|R^T R - I|`, and largest
+    :math:`|\det R - 1|`, that :attr:`mounting_rotation` accepts. A matrix
+    off orthonormal by :math:`\epsilon` turns a line of sight by at most
+    about :math:`\epsilon` rad: 1e-9 admits a rotation written to about ten
+    significant digits, and keeps that error four orders of magnitude below
+    a 10 urad pixel."""
 
     # --------------------#
     # region Constructor #
@@ -85,6 +140,8 @@ class Camera(Instrument):
         ifov_angle: ArrayWUnits,
         pp_offset: ArrayWUnits = None,
         measurement_type: str = "opnav",
+        mounting_offset: ArrayWUnits = None,
+        mounting_rotation: np.ndarray = None,
     ):
         # Initialize the base Instrument class
         super().__init__(name, associated_body_spice_id, measurement_type)
@@ -107,6 +164,10 @@ class Camera(Instrument):
         self._fov_pixels = fov_pixels
         self._ifov_angle = ifov_angle
         self.pp_offset = pp_offset
+        # Optical center relative to the spacecraft CoM, body frame [km]
+        self.mounting_offset = mounting_offset
+        # Spacecraft-fixed to camera rotation; None leaves the pointing to SPICE
+        self.mounting_rotation = mounting_rotation
 
         # Compute the Instantaneous Field of View (IFOV) for each axis
         self._ifov = 2 * focal_length * np.tan(ifov_angle / 2)  # millimeters
@@ -251,6 +312,64 @@ class Camera(Instrument):
         self._pp_offset = input_val
 
     @property
+    def mounting_offset(self) -> ArrayWUnits | None:
+        """Optical-center offset from the center of mass in the spacecraft-fixed frame [km], or None.
+
+        Returns a copy. Assign three finite lengths (ArrayWUnits or km values),
+        or None to place the optical center at the center of mass.
+        """
+        if self._mounting_offset is None:
+            return None
+        return ArrayWUnits(self._mounting_offset.copy(), km)
+
+    @mounting_offset.setter
+    def mounting_offset(self, value):
+        if value is None:
+            self._mounting_offset = None
+            return
+        # Strip units: stored in km
+        if hasattr(value, "convert_to"):
+            value = value.convert_to(km).values
+        value = np.asarray(value, dtype=float)
+        # Exactly three finite body-frame components
+        if value.shape != (3,) or not np.all(np.isfinite(value)):
+            raise ValueError("mounting_offset must contain three finite Cartesian lengths")
+        # Own copy, so the caller's array cannot change it afterwards
+        self._mounting_offset = value.copy()
+
+    @property
+    def mounting_rotation(self) -> np.ndarray | None:
+        """Rotation from the spacecraft-fixed frame to the camera frame, (3, 3), or None.
+
+        Returns a copy. Assign a proper rotation (orthonormal, determinant +1,
+        to :attr:`MOUNTING_ROTATION_TOLERANCE`), or None to take the pointing
+        from SPICE or :attr:`attitude_matrix` instead of the spacecraft
+        attitude.
+        """
+        if self._mounting_rotation is None:
+            return None
+        return self._mounting_rotation.copy()
+
+    @mounting_rotation.setter
+    def mounting_rotation(self, value):
+        if value is None:
+            self._mounting_rotation = None
+            return
+        value = np.asarray(value, dtype=float)
+        # A finite 3 x 3 matrix ...
+        if value.shape != (3, 3) or not np.all(np.isfinite(value)):
+            raise ValueError("mounting_rotation must be a finite 3 x 3 matrix")
+        # ... that is a rotation: orthonormal, and without a reflection
+        tolerance = self.MOUNTING_ROTATION_TOLERANCE
+        if (np.max(np.abs(value.T @ value - np.eye(3))) > tolerance
+                or abs(np.linalg.det(value) - 1.0) > tolerance):
+            raise ValueError(
+                "mounting_rotation must be a proper rotation, orthonormal with "
+                f"determinant +1 to {tolerance:g} (Camera.MOUNTING_ROTATION_TOLERANCE)")
+        # Own copy, so the caller's array cannot change it afterwards
+        self._mounting_rotation = value.copy()
+
+    @property
     def calibration_matrix(self) -> np.ndarray:
         """
         Camera calibration matrix.
@@ -274,11 +393,47 @@ class Camera(Instrument):
         """
         Return the (3, 3) rotation matrix that maps vectors from J2000 to camera frame.
 
-        Tries SPICE first (requires a SPICE camera-frame kernel). Falls back to a
-        manually set attitude matrix (``camera.attitude_matrix = R``), or identity
-        if neither is available.
+        The first source that applies gives it:
+
+        1. the :attr:`mounting_rotation` :math:`R_{cb}`, when set:
+           :math:`R_{cb}\\,C^T(t)`, with :math:`C` the spacecraft-fixed to
+           J2000 attitude of :attr:`host` (:meth:`_host_attitude`), so the
+           camera turns with its spacecraft's attitude law;
+        2. SPICE, J2000 to :attr:`camera_frame` (needs a camera-frame kernel);
+        3. the manually set :attr:`attitude_matrix`, or the identity.
+
+        Parameters
+        ----------
+        epoch_time : float or array_like
+            Epoch, TDB seconds past J2000; a single one with a
+            :attr:`mounting_rotation`.
+
+        Returns
+        -------
+        numpy.ndarray
+            :math:`R_{ci}`, shape (3, 3).
+
+        Raises
+        ------
+        ValueError
+            With a :attr:`mounting_rotation`, if ``epoch_time`` holds more
+            than one epoch.
+        Measurement.CameraOffsetError
+            With a :attr:`mounting_rotation`, see :meth:`_host_attitude`.
         """
         from scarabaeus import SpiceManager
+
+        if self._mounting_rotation is not None:
+            # Mounted on the spacecraft: J2000 to spacecraft-fixed (C^T), then
+            # spacecraft-fixed to camera (R_cb). The host check is not in a
+            # try, so a camera attached to no spacecraft is reported
+            epochs = np.ravel(np.asarray(epoch_time, dtype=float))
+            if epochs.size != 1:
+                raise ValueError(
+                    f"camera {self.name!r}: a mounting rotation gives the pointing "
+                    f"at one epoch, not {epochs.size}")
+            C = self._host_attitude(float(epochs[0]), "a mounting rotation")
+            return self._mounting_rotation @ C.T
 
         try:
             return np.asarray(
@@ -296,7 +451,8 @@ class Camera(Instrument):
     def attitude_matrix(self) -> np.ndarray:
         """
         Fallback (3, 3) rotation matrix (J2000 to camera frame) used when SPICE
-        does not have the camera frame defined. Identity by default.
+        does not have the camera frame defined. Identity by default. Not read
+        when a :attr:`mounting_rotation` is set.
         """
         return getattr(self, "_attitude_matrix", np.eye(3))
 
@@ -316,7 +472,12 @@ class Camera(Instrument):
         Uses pinhole projection in the camera frame: the target is considered
         visible when its z-component (along the boresight) is positive and the
         projected pixel coordinates fall within the sensor bounds defined by
-        ``max_sample_line``.
+        ``max_sample_line``. The line of sight starts at the optical center,
+        the center of mass moved by the nominal :attr:`mounting_offset`
+        (:meth:`_mounting_lever_arm`). With a :attr:`mounting_rotation` the
+        camera turns with its spacecraft, which a SPICE camera frame does not
+        know, so the J2000 line of sight is rotated by
+        :meth:`get_rotation_to_camera`.
 
         Parameters
         ----------
@@ -331,6 +492,11 @@ class Camera(Instrument):
         in_fov : bool or np.ndarray of bool
             ``True`` if the target projects into the camera sensor bounds.
             Returns a scalar for a single epoch or an array for multiple epochs.
+
+        Raises
+        ------
+        Measurement.CameraOffsetError
+            See :meth:`_mounting_lever_arm` and :meth:`get_rotation_to_camera`.
         """
         from scarabaeus import SpiceManager
 
@@ -340,15 +506,30 @@ class Camera(Instrument):
 
         in_fov_list = []
         for t in epoch_vals:
-            try:
-                rel_state = SpiceManager.get_state(
-                    trgt_bdy=target.name,
-                    epoch_time=t,
-                    reference_frame=self._camera_frame,
-                    obsvr_bdy=self.name,
-                )
-                r_cam = np.asarray(rel_state.values[0:3])
-            except Exception:
+            # Optical center from the center of mass in J2000, None when they
+            # coincide; outside the try, so a missing host is not swallowed
+            lever = self._mounting_lever_arm(float(t))
+            r_cam = None
+            # A SPICE camera frame, unless the camera turns with its
+            # spacecraft's modeled attitude, which that frame does not follow
+            if self._mounting_rotation is None:
+                try:
+                    rel_state = SpiceManager.get_state(
+                        trgt_bdy=target.name,
+                        epoch_time=t,
+                        reference_frame=self._camera_frame,
+                        obsvr_bdy=self.name,
+                    )
+                    r_cam = np.asarray(rel_state.values[0:3])
+                    # SPICE looks from the center of mass: step to the optical
+                    # center, the lever arm rotated into the camera frame
+                    if lever is not None:
+                        r_cam = r_cam - self.get_rotation_to_camera(t) @ lever
+                except Exception:
+                    r_cam = None
+            if r_cam is None:
+                # J2000 line of sight from the center of mass, rotated by
+                # get_rotation_to_camera (the mounting, SPICE, or the fallback)
                 rel_inertial = SpiceManager.get_state(
                     trgt_bdy=target.name,
                     epoch_time=t,
@@ -356,7 +537,11 @@ class Camera(Instrument):
                     obsvr_bdy=str(self._associated_body_spice_id),
                 )
                 R_ci = self.get_rotation_to_camera(t)
-                r_cam = R_ci @ np.asarray(rel_inertial.values[0:3])
+                rel = np.asarray(rel_inertial.values[0:3])
+                # Target from the optical center rather than the center of mass
+                if lever is not None:
+                    rel = rel - lever
+                r_cam = R_ci @ rel
 
             z = r_cam[2]
             if z <= 0:
@@ -370,6 +555,102 @@ class Camera(Instrument):
             )
 
         return in_fov_list[0] if scalar_input else np.array(in_fov_list)
+
+    def _mounting_lever_arm(self, epoch_time: float):
+        """
+        Optical center from the center of mass in J2000 [km], or None.
+
+        Parameters
+        ----------
+        epoch_time : float
+            TDB seconds past J2000.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            :math:`C\\,\\mathbf{m}_b`, shape (3,), with :math:`C` the
+            spacecraft-fixed to J2000 rotation of :attr:`host`. None without
+            a :attr:`mounting_offset`, or with a zero one.
+
+        Raises
+        ------
+        Measurement.CameraOffsetError
+            If the camera has a mounting offset but is attached to no
+            spacecraft, or to one whose SPICE ID is not the camera's
+            (:meth:`_host_attitude`).
+
+        Notes
+        -----
+        The offset is the nominal one: an estimated
+        ``cam_mounting_offset_[tag]`` lives in the filter state, which a
+        visibility screen does not read.
+        """
+        # No offset: the optical center is the center of mass
+        if self._mounting_offset is None or not np.any(self._mounting_offset):
+            return None
+        # Body-frame offset turned to J2000 by the host's attitude
+        return self._host_attitude(epoch_time, "a mounting offset") @ self._mounting_offset
+
+    def _host_attitude(self, epoch_time: float, mounting: str) -> np.ndarray:
+        """
+        Spacecraft-fixed to J2000 rotation of the spacecraft the camera rides on.
+
+        Parameters
+        ----------
+        epoch_time : float
+            TDB seconds past J2000.
+        mounting : str
+            What ties the camera to the spacecraft's axes, for the error
+            message: ``"a mounting offset"`` or ``"a mounting rotation"``.
+
+        Returns
+        -------
+        numpy.ndarray
+            :math:`C`, shape (3, 3), the attitude of :attr:`host`.
+
+        Raises
+        ------
+        Measurement.CameraOffsetError
+            If the camera is attached to no spacecraft, or to one whose SPICE
+            ID is not the camera's.
+
+        Notes
+        -----
+        The attitude is the host's, read as
+        :meth:`Measurement._antenna_offset_state
+        <scarabaeus.Measurement._antenna_offset_state>` reads it: the C-kernel
+        pointing (``"CK"``), the fixed rotation
+        (``"inertialFixedAttitude"``), or the axes built from the host's
+        Sun-relative state (``"nadirPointingSun"``).
+        """
+        import scarabaeus as scb
+        from scarabaeus import SpiceManager
+
+        host = self.host
+        # The camera turns with the host's attitude, and the center of mass
+        # is read at the camera's SPICE ID, so the host must be that body
+        if host is None or scb.Measurement._spice_id(host) != scb.Measurement._spice_id(self):
+            raise scb.Measurement.CameraOffsetError(
+                f"camera {self.name!r} has {mounting} but is attached to "
+                + ("no spacecraft" if host is None else
+                   f"{host.name!r}, whose SPICE ID is not the camera's")
+                + ": give it to Spacecraft.add_instrument (or instrument_list) of the "
+                "spacecraft it rides on")
+        mode = scb.DynamicalUtils.attitude_mode(host)
+        if mode == "CK":
+            # C-kernel pointing, as the force models read it
+            C = scb.DynamicalUtils.ck_dcm(host, epoch_time)
+        elif mode == "inertialFixedAttitude":
+            # One constant spacecraft-fixed to J2000 rotation
+            C = scb.DynamicalUtils.fixed_dcm(host)
+        else:
+            # nadirPointingSun: axes from the host's Sun-relative state
+            sun_state = np.asarray(SpiceManager.get_state(
+                trgt_bdy=str(host.spice_id), epoch_time=epoch_time,
+                reference_frame="J2000", obsvr_bdy="10").values, dtype=float).reshape(-1)
+            C = np.asarray(scb.DynamicalUtils.nadirPointingSun(
+                sun_state[:3], sun_state[3:6])[0], dtype=float)
+        return C
 
     def _compute_max_sample_line(self):
         """

@@ -125,7 +125,9 @@ Analysis tools
 - :class:`~scarabaeus.Plotting`: ``plot_postfits_scatter``,
   ``plot_postfits_histogram``, ``plot_covariance_est``, ``plot_state_errors``,
   ``plot_parameters_estimate``, ``plot_orbit_3d`` and others. Each takes a solution
-  and plots its smoothed or filtered history.
+  and plots its smoothed or filtered history. The residual plots group datasets by
+  measurement type and units, which the solution records for each dataset
+  (``dataset_types``, ``dataset_units``), so a dataset can have any name.
 
 See also
 --------

@@ -9,7 +9,6 @@ from scarabaeus import (
     ArrayWFrame,
     EpochArray,
     Spacecraft,
-    Noise,
     Instrument,
     StateDefinition,
 )
@@ -145,6 +144,9 @@ class RangeIdeal(Measurement):
             observed_meas=obs_quantities_range,
         )
     """
+
+    # Units of the computed range and of the files the model writes
+    _MEAS_UNITS = km
 
     # -------------#
     # Constructor #
@@ -317,10 +319,8 @@ class RangeIdeal(Measurement):
 
             # Noise
             if noisy:
-                range_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma.values,
-                    units=self.sigma.units,
+                range_meas += ArrayWUnits(
+                    self._measurement_noise(range_meas.units), range_meas.units
                 )
 
             meas_list.append(range_meas)

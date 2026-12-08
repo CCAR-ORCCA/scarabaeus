@@ -448,6 +448,16 @@ class Constants:
 
     # endregion Unit conversions
 
+    # region Frame checks
+    fixed_frame_sample_ets = (0.0, 315576000.0)
+    """ Epochs (TDB seconds past J2000) at which two frames are compared.
+
+        :meth:`~scarabaeus.SpiceManager.frames_fixed_relative` decides whether
+        two frames' axes are fixed relative to each other from their state
+        transformation at these epochs: J2000 and 2010 Jan 1, ten years apart.
+    """
+    # endregion Frame checks
+
     # region Major Planets
     SUN = PCInfo(name              = 'Sun',
                  spice_name        = 'SUN',
@@ -740,6 +750,38 @@ class Constants:
             Values of Deep Space Network Data Types for Navigation. JPL Publication
             00-7, Monograph 2, Deep Space Communications and Navigation Series,
             Eq. 8-55.
+    """
+
+    ET_TAI_BODIES = (
+        (str(JUPITER.barycenter_id), JUPITER.GM_barycenter),
+        (str(SATURN.barycenter_id), SATURN.GM_barycenter),
+    )
+    """ Default bodies of the Jupiter and Saturn terms of the ET-TAI series, as
+        ``(spice_id, GM)`` pairs.
+
+        Each pair adds
+        :math:`\\frac{1}{c^2} \\frac{\\mu_b}{\\mu_S + \\mu_b} \\dot{\\mathbf{R}}_b^S \\cdot \\mathbf{R}_b^S`
+        to ET - TAI, with :math:`\\mathbf{R}_b^S` the heliocentric state of the
+        body [1]_. The term stands for the Sun's motion about the solar-system
+        barycentre caused by the body.
+
+        Jupiter and Saturn are taken at their system barycentres with the system
+        GM, so that only the planetary ephemeris is needed, not the satellite
+        kernels. The planet centres (``"599"`` and ``"699"`` with
+        :attr:`JUPITER` and :attr:`SATURN` ``GM``) are the other choice, and
+        what the series used before. Between 2015 and 2035 the two choices differ
+        in ET - TAI by at most 26 ns, mostly Jupiter. The difference changes by
+        up to 4.3e-13 s per second, so the round-trip light time moves by up to
+        1.5 ns per hour of round trip, 0.46 m of round-trip path. Against the
+        Fairhead-Bretagnon TDB - TT series, the centres add 3 to 7 ns lines
+        at the synodic periods of Io, Europa, Ganymede, Callisto and Titan,
+        the planet's motion about its own system barycentre. The barycentres
+        leave those lines below 1.6 ns.
+
+        .. [1] Moyer, T.D. (2000). Formulation for Observed and Computed
+            Values of Deep Space Network Data Types for Navigation. JPL Publication
+            00-7, Monograph 2, Deep Space Communications and Navigation Series,
+            Eq. 2-26.
     """
 
     # endregion Light-time

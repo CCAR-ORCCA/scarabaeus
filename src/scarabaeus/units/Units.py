@@ -181,6 +181,24 @@ class Units:
         },
     }
 
+    # ---------------#
+    # region Errors #
+    # ---------------#
+
+    class UnitlessFactorError(ValueError):
+        """A product or quotient of units is unitless but not of size 1.
+
+        Dimensions that cancel leave their scales behind: km/m is unitless times
+        1000, kHz*sec is unitless times 1000. A unitless Units object has no
+        scale to hold that factor, so the bare Units operation refuses it rather
+        than drop it. The same holds for a unitless unit times a plain number
+        other than 1. ArrayWUnits multiplication and division put the factor
+        into the values.
+        """
+
+    # endregion Errors #
+    # ------------------#
+
     # region Constructor
     def __init__(
         self, dimensions: Dimensions = None, scales: npt.NDArray | list = None
@@ -313,61 +331,20 @@ class Units:
     def __mul__(self, other) -> Self:
         ## Unit object * Unit object
         if isinstance(other, self.__class__):
-            ## multiplied by another unit -> perform logic on powers and scales
-            # add powers
-            new_pwr = self.dimensions.powers + other.dimensions.powers
-            new_dim = Dimensions(new_pwr)
-
-            # multiply scales
-            new_scl = np.zeros(4)
-            for i, (self_scl, other_scl, self_pow, other_pow) in enumerate(
-                zip(
-                    self.scales,
-                    other.scales,
-                    self.dimensions.powers,
-                    other.dimensions.powers,
+            unit, factor = self._combine(other, 1)
+            if factor != 1.0:
+                raise Units.UnitlessFactorError(
+                    f"{self.name} * {other.name} is unitless with a factor {factor:g}, "
+                    "which a Units object cannot hold. Multiply ArrayWUnits instead: "
+                    "the factor goes into the values."
                 )
-            ):
-                if new_pwr[i] != 0:
-                    if (self_scl != 0) and (other_scl != 0):
-                        ## both are nonzero -> keep their product
-                        # get scale power with respect to base units and use same sign as power
-                        self_scl_wrt_base = math.copysign(
-                            math.log10(self_scl), self_pow
-                        )
-                        other_scl_wrt_base = math.copysign(
-                            math.log10(other_scl), other_pow
-                        )
-
-                        # raise back to a power
-                        if new_pwr[i] > 0:
-                            new_scl[i] = 10.0 ** (
-                                self_scl_wrt_base + other_scl_wrt_base
-                            )
-                        else:
-                            new_scl[i] = 10.0 ** abs(
-                                self_scl_wrt_base + other_scl_wrt_base
-                            )
-
-                    else:
-                        # one is zero -> keep nonzero scale
-                        if self_scl != 0:
-                            new_scl[i] = self_scl
-                        else:
-                            new_scl[i] = other_scl
-
-            return Units(new_dim, new_scl)
+            return unit
 
         ## Unit object * float or int
         elif isinstance(other, float) or isinstance(other, int):
-            # multiplied by a single value -> perform logic on scales only
+            # multiplied by a single value -> the value becomes part of the unit's size
             if other != 0:
-                ## nonzero product -> normal multiplication
-                # scales multiplied by vectorized other
-                new_scl = self.scales * (other * np.ones(4, dtype=float))
-
-                # return new unit
-                return Units(self.dimensions, new_scl)
+                return self._times_number(other)
             else:
                 # multiplying by 0 -> return 0
                 return 0.0
@@ -417,45 +394,19 @@ class Units:
     def __truediv__(self, other) -> Self:
         ## Unit object / Unit object
         if isinstance(other, self.__class__):
-            # subtract powers
-            new_pwr = self.dimensions.powers - other.dimensions.powers
-            new_dim = Dimensions(new_pwr)
-
-            # boolean mask delineating zero and non-zero elements in the dimensional powers array
-            dim_mask = np.zeros(4, dtype=float)
-            dim_mask[np.nonzero(new_dim.powers)] = 1
-
-            # divide scales per element
-            new_scl = []
-            for i, scale in enumerate(self.scales):
-                if dim_mask[i] == 1:
-                    # scaling relevant to dimensions -> divide
-                    if (scale != 0) and (other.scales[i] != 0):
-                        # both have scaling for this dimension -> divide
-                        new_scl.append(scale / other.scales[i])
-
-                    elif (scale != 0) and (other.scales[i] == 0):
-                        # self has scaling for this dimensions but other does not -> keep self's scaling
-                        new_scl.append(scale)
-
-                    elif (scale == 0) and (other.scales[i] != 0):
-                        # self does not have scaling for this dimension but other does -> keep other's scaling
-                        new_scl.append(other.scales[i])
-
-                    else:
-                        # both don't have scales -> set = 0
-                        new_scl.append(0)
-                else:
-                    # scaling irrelevant to dimensions -> set = 0
-                    new_scl.append(0)
-
-            # return new unit
-            return Units(new_dim, np.array(new_scl))
+            unit, factor = self._combine(other, -1)
+            if factor != 1.0:
+                raise Units.UnitlessFactorError(
+                    f"{self.name} / {other.name} is unitless with a factor {factor:g}, "
+                    "which a Units object cannot hold. Divide ArrayWUnits instead: "
+                    "the factor goes into the values."
+                )
+            return unit
 
         ## Unit object / float or int
         elif isinstance(other, float) or isinstance(other, int):
-            # raise divisor to a negative power and multiply
-            return self * (other**-1)
+            # multiply by the reciprocal, exact for a power of ten
+            return self * Units._exact_reciprocal(other)
 
         ## Unit object / invalid object
         else:
@@ -469,18 +420,8 @@ class Units:
     def __rtruediv__(self, other) -> Self:
         ## float or int / Unit object
         if isinstance(other, float) or isinstance(other, int):
-            # flip powers
-            new_pwr = []
-            for power in self.dimensions.powers:
-                new_pwr.append(-power if power != 0 else 0)
-
-            new_dim = Dimensions(np.array(new_pwr))
-
-            # multiply scales by other
-            new_scl = (other * np.ones(4, dtype=float)) * self.scales
-
-            # return new unit
-            return Units(new_dim, new_scl)
+            # the reciprocal unit times the number
+            return (self**-1) * other
 
         ## np.array or list of Unit objects / Unit object
         elif isinstance(other, np.ndarray) or isinstance(other, list):
@@ -813,9 +754,12 @@ class Units:
                 )
                 raise ValueError(bad_pref_err)
             else:
-                # prefix exists in library -> multiply base scale by prefix
-                base_scales = np.array(potential_units[base]["scales"])
-                scales_to_return = self._prefixes[prefix] * base_scales
+                # prefix exists in library -> apply it to the base scales
+                scales_to_return = self._prefixed_scales(
+                    prefix,
+                    potential_units[base]["dimensions"],
+                    potential_units[base]["scales"],
+                )
 
                 # return unit
                 return (
@@ -830,6 +774,156 @@ class Units:
                 np.array(self._base_units[unit_str]["scales"]),
             )
 
+    @classmethod
+    def _prefixed_scales(
+        cls, prefix: str, powers: npt.NDArray, scales: npt.NDArray
+    ) -> npt.NDArray:
+        """Internal method to apply a metric prefix to the scales of a single unit.
+
+        The prefix scales the unit as a whole, so it goes on the unit's first
+        dimension only. A dimension with a negative power holds the scale of its
+        reciprocal, so there the prefix is inverted: GHz is 1/nsec, not 1/Gsec.
+        """
+        prefixed = np.array(scales, dtype=float)
+        nonzero = np.flatnonzero(powers)
+        if nonzero.size:
+            i = nonzero[0]
+            factor = cls._prefixes[prefix]
+            if powers[i] < 0:
+                # exact reciprocal of the power of ten (1 / 1e-9 is not exactly 1e9)
+                factor = 10.0 ** -math.log10(factor)
+            prefixed[i] *= factor
+
+        return prefixed
+
+    @staticmethod
+    def _exact_product(a: float, b: float) -> float:
+        """Product of two scale factors, exact when both are powers of ten.
+
+        Powers of ten are added in log space: 1e-3 * 1e9 is not exactly 1e6 in
+        floating point, and equality of Units compares scales exactly.
+        """
+        if a == 1.0:
+            return b
+        if b == 1.0:
+            return a
+        if a > 0.0 and b > 0.0:
+            log_a, log_b = math.log10(a), math.log10(b)
+            if log_a.is_integer() and log_b.is_integer():
+                return 10.0 ** (log_a + log_b)
+        return a * b
+
+    @staticmethod
+    def _exact_reciprocal(a: float) -> float:
+        """Reciprocal of a scale factor, exact when it is a power of ten."""
+        if a > 0.0:
+            log_a = math.log10(a)
+            if log_a.is_integer():
+                return 10.0 ** -log_a
+        return 1.0 / a
+
+    def _combine(self, other: "Units", sign: int) -> tuple["Units", float]:
+        """Product (``sign`` = 1) or quotient (``sign`` = -1) of two units.
+
+        The size of a unit in base units is the product, over its dimensions, of
+        each scale raised to the sign of that dimension's power: a scale already
+        holds the power (km^2 has the scale 1e6) and a negative power holds the
+        scale of the reciprocal (1/msec has the scale 1e-3). Sizes multiply, so
+        the size of each dimension of the result is the product of the sizes of
+        that dimension in the operands.
+
+        A dimension whose powers cancel leaves its size behind (the 1e6 of the
+        Mg in kN divided by the 1e-3 of 1/kg). That leftover factor goes on the
+        first dimension the result keeps, the same place a metric prefix goes,
+        so kN/kg is km/sec^2. When no dimension is left there is nowhere to put
+        it, and it is returned instead: kHz*sec is unitless with a factor 1000.
+
+        A dimension that neither operand gives a scale (a scale of 0) keeps a
+        scale of 0 unless the leftover factor lands on it.
+
+        Returns
+        -------
+        tuple[Units, float]
+            The resulting unit, and the factor the values must be multiplied by
+            to express the product in that unit. The factor is 1 unless the
+            result is unitless.
+        """
+        new_pwr = self.dimensions.powers + sign * other.dimensions.powers
+        # plain Python numbers: indexing numpy arrays element by element is slow
+        self_pwr = self.dimensions.powers.tolist()
+        other_pwr = (sign * other.dimensions.powers).tolist()
+        self_scl = np.asarray(self.scales, dtype=float).tolist()
+        other_scl = np.asarray(other.scales, dtype=float).tolist()
+
+        sizes = {}
+        leftover = 1.0
+        for i in range(4):
+            if self_pwr[i] == 0 and other_pwr[i] == 0:
+                continue
+            size = Units._exact_product(
+                Units._dimension_size(self_scl[i], self_pwr[i]),
+                Units._dimension_size(other_scl[i], other_pwr[i]),
+            )
+            if new_pwr[i] == 0:
+                leftover = Units._exact_product(leftover, size)
+            else:
+                sizes[i] = size
+
+        if not sizes:
+            return Units(Dimensions(new_pwr), np.zeros(4)), leftover
+
+        first = next(iter(sizes))
+        sizes[first] = Units._exact_product(sizes[first], leftover)
+
+        new_scl = np.zeros(4)
+        for i, size in sizes.items():
+            scaleless = self_scl[i] == 0 and other_scl[i] == 0
+            if scaleless and size == 1.0:
+                continue
+            new_scl[i] = size if new_pwr[i] > 0 else Units._exact_reciprocal(size)
+
+        return Units(Dimensions(new_pwr), new_scl), 1.0
+
+    def _times_number(self, number: float) -> "Units":
+        """The unit multiplied by a plain number, which becomes part of its size.
+
+        The number scales the unit as a whole, so it goes on the first dimension
+        the unit uses, the same place a metric prefix and the leftover of a
+        cancelled dimension go: 1000 times msec is sec. A dimension with a
+        negative power holds the scale of its reciprocal, so there the size is
+        stored inverted: 1000 / msec is 1/microsec, not 1/sec.
+
+        Raises
+        ------
+        Units.UnitlessFactorError
+            If the unit is unitless and the number is not 1: there is no
+            dimension to hold it.
+        """
+        scales = np.array(self.scales, dtype=float)
+        if number == 1:
+            return Units(self.dimensions, scales)
+
+        powers = self.dimensions.powers
+        used = np.flatnonzero(powers)
+        if used.size == 0:
+            raise Units.UnitlessFactorError(
+                f"{self.name} times {number:g} is unitless with a factor {number:g}, "
+                "which a Units object cannot hold. Use ArrayWUnits instead: the "
+                "factor goes into the values."
+            )
+
+        i = used[0]
+        size = Units._exact_product(Units._dimension_size(scales[i], powers[i]), float(number))
+        scales[i] = size if powers[i] > 0 else Units._exact_reciprocal(size)
+        return Units(self.dimensions, scales)
+
+    @staticmethod
+    def _dimension_size(scale: float, power: float) -> float:
+        """Size in base units of one dimension of a unit (1 when it is unused)."""
+        if power == 0 or scale == 0:
+            return 1.0
+        return scale if power > 0 else Units._exact_reciprocal(scale)
+
     def _name_casting(self, in_power: npt.NDArray, in_scale: npt.NDArray) -> str:
         """Internal method for fetching named units or creating compound
         names for unnamed units.
@@ -838,6 +932,20 @@ class Units:
         for unit_name, p in self._unit_dictionary.items():
             if all(p["dimensions"] == in_power) and all(p["scales"] == in_scale):
                 return unit_name
+
+        # then check for a prefixed single-dimension named unit (ie GHz). A prefixed
+        # compound unit can coincide with a plain base-unit product (nmu is m^3/sec^2),
+        # which reads better as the compound name built below
+        for unit_name, p in self._unit_dictionary.items():
+            if (
+                p["prfx"]
+                and np.count_nonzero(p["dimensions"]) == 1
+                and all(p["dimensions"] == in_power)
+            ):
+                for prfx in self._prefixes:
+                    prfx_scales = self._prefixed_scales(prfx, p["dimensions"], p["scales"])
+                    if all(prfx_scales == in_scale):
+                        return f"{prfx}{unit_name}"
 
         # not in named units dictionary -> try to created compound name
         try:

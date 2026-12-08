@@ -5,6 +5,7 @@ import os
 
 import scarabaeus.utils.NumpyWrapper as np
 from scarabaeus import ArrayWUnits, Units, Constants
+from scarabaeus.utils.Serialization import SCBJSONEncoder
 
 try:
     from scarabaeus.rust import PolyhedronHarmonics as _PolyhedronHarmonics
@@ -345,7 +346,7 @@ class ShapeHarmonics:
         if directory:
             os.makedirs(directory, exist_ok=True)
         with open(path, "w") as handle:
-            json.dump(record, handle, indent=2)
+            json.dump(record, handle, indent=2, cls=SCBJSONEncoder)
 
         return record
 

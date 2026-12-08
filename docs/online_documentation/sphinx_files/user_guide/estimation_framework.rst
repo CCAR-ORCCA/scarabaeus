@@ -76,7 +76,9 @@ Setting up a run
     P0 = scb.CovarianceMatrix([scb.ArrayWUnits(3.0, km)] * 3
                               + [scb.ArrayWUnits(3e-3, km / sec)] * 3,
                               t0, from_list=True)                 # sigmas
-    Q = scb.CovarianceMatrix([scb.ArrayWUnits(1e-9, km / sec**2)] * 3,
+    # SNC: spectral density of the unmodelled acceleration, of dimension
+    # length²/time³ (sigmas of length/time^1.5)
+    Q = scb.CovarianceMatrix([scb.ArrayWUnits(1e-9, km * sec**-1.5)] * 3,
                              t0, frame="RTN", from_list=True)
     settings = scb.FilterSettings(
         initial_covariance=P0,
@@ -116,12 +118,52 @@ Process noise is accepted by the sequential filters only. Pass one
 :class:`~scarabaeus.ProcessNoiseSettings`, or a list with one entry per propagated body
 (``body=``).
 
-- ``"SNC"``: white unmodelled acceleration, :math:`Q_c` in km²/s⁴.
-- ``"DMC"``: a first-order Gauss–Markov acceleration ``a_fogm`` in the state, driven by
-  noise in km²/s⁶. Its decay rates :math:`\beta` come from the dynamics.
+- ``"SNC"``: a white unmodelled acceleration. ``Q_cont`` is its power spectral density
+  :math:`Q_c`, of dimension length²/time³ (sigmas of length/time\ :sup:`1.5`). Over an
+  interval :math:`\Delta t` the position and velocity receive
 
-A covariance given in ``frame="RTN"`` is rotated along the reference trajectory.
-``max_interval`` caps how much noise accumulates across a data gap.
+  .. math::
+
+      Q_k = \begin{bmatrix} \Delta t^3/3 & \Delta t^2/2 \\
+                             \Delta t^2/2 & \Delta t \end{bmatrix} \otimes Q_c .
+
+- ``"DMC"``: a first-order Gauss–Markov acceleration ``a_fogm`` in the state,
+  :math:`\dot{\mathbf{w}} = -\mathbf{B}\,\mathbf{w} + \mathbf{u}`. ``Q_cont`` is the
+  power spectral density :math:`Q_u` of the white noise :math:`\mathbf{u}` driving it,
+  of dimension length²/time⁵ (sigmas of length/time\ :sup:`2.5`). It reaches the
+  acceleration, velocity and position through the Gauss–Markov dynamics, integrated
+  exactly over each interval; on the acceleration alone it adds
+  :math:`Q_{u,ij}\,(1 - e^{-(\beta_i + \beta_j)\Delta t})/(\beta_i + \beta_j)`.
+  The decay rates :math:`\mathbf{B} = \mathrm{diag}(\beta)` come from the dynamics:
+  the ``beta_fogm`` state, or ``fogm_beta`` of the force model, an ArrayWUnits of
+  dimension 1/time. One of the two is required, as the model has no default rate. A
+  ``beta=`` given in the settings has the same form and must match them.
+
+Both are integrated exactly over each interval of the filter timeline, so the noise
+does not depend on how often the data come. Every input is an ArrayWUnits, in any units
+of the right dimension; a wrong dimension raises
+:class:`~scarabaeus.ProcessNoise.CovarianceUnitsError`.
+
+``Q_cont`` may be given in a frame other than the one the trajectory is integrated
+in. Its ``frame`` is ``"RTN"``, or any SPICE frame, inertial (``"J2000"``, the
+default, or ``"ECLIPJ2000"``) or body-fixed (``"IAU_MARS"``). At the middle of each
+interval the filter rotates it into the propagation frame, :math:`R\,Q\,R^T`; on a
+:class:`~scarabaeus.MissionSequence`, into the frame of the leg the interval lies on.
+RTN is not a SPICE frame: its axes come from the reference position and velocity, so
+they are rebuilt at every iteration. A body-fixed frame needs its PCK loaded. For DMC
+the density is then taken into the frame of the Gauss–Markov acceleration
+(``fogm_frame``), which may differ from that of the noise.
+``max_interval``, a time as an ArrayWUnits, caps how much noise accumulates across a
+data gap.
+
+A ``piecewise_first_order_gauss_markov`` acceleration is not driven by process noise.
+Each batch :math:`\mathbf{a}_k` is an estimated parameter that decays over its own
+window, :math:`\dot{\mathbf{a}}_k = -\beta_k\,\mathbf{a}_k`; outside its window a
+batch neither acts nor decays. The decay rates are read from the static state entry
+``beta_pfogm`` (one per axis and batch, stacked as ``a_pfogm``), which can be
+estimated, or else from ``pfogm_beta`` of the force model (an ArrayWUnits of
+dimension 1/time). The batches are independent a priori: give each its own variance
+in a diagonal a-priori covariance.
 
 Consider parameters and covariance analysis
 -------------------------------------------

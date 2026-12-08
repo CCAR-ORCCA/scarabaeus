@@ -8,7 +8,6 @@ from scarabaeus import (
     Frame,
     Instrument,
     Measurement,
-    Noise,
     SpiceManager,
     StateDefinition,
 )
@@ -555,6 +554,45 @@ class CustomMeasurement(Measurement):
     # ----------------#
     # region Methods #
     # ----------------#
+    def observed_measurements(
+        self,
+        file_name,
+        meas_name: str = "meas_sim",
+        units=None,
+        frame: Frame = J2000,
+        **read_kwargs,
+    ):
+        """
+        Load observations of this model from a measurement file.
+
+        Parameters
+        ----------
+        file_name : str
+            Path to the file holding the observed measurements.
+        meas_name : str, optional
+            Name of the measurement block to read. Defaults to
+            ``"meas_sim"``.
+        units : Units, optional
+            Units the stored values are in. Defaults to ``None``, which takes
+            the units this model computes in (:attr:`units`), so observed and
+            computed values can be differenced.
+        frame : Frame, optional
+            Reference frame of the loaded measurements. Defaults to ``J2000``.
+        **read_kwargs
+            Forwarded to :meth:`~scarabaeus.Measurement.observed_measurements`.
+
+        Returns
+        -------
+        ObsData
+            The observation tuple returned by
+            :meth:`~scarabaeus.Measurement.observed_measurements`.
+        """
+        if units is None:
+            units = self._units
+        return super().observed_measurements(
+            file_name, meas_name, units, frame, **read_kwargs
+        )
+
     def computed_measurements(
         self,
         target,
@@ -607,11 +645,10 @@ class CustomMeasurement(Measurement):
             measurement = self._as_vector(self._observable(context), "observable")
 
             if noisy:
-                measurement = measurement + Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma.values,
-                    units=self.sigma.units,
-                ).values
+                # Independent on each component, in the observable's units
+                measurement = measurement + self._measurement_noise(
+                    self._units, measurement.size
+                )
 
             values.append(measurement)
 

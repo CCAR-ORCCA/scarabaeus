@@ -62,6 +62,10 @@ class CannonballSRP(DynamicModel):
     base_frame : Frame
         Frame of the propagator.
 
+    eta_srp : float, optional
+        Scale factor applied when the state holds no ``eta_srp`` entry for the
+        spacecraft. A state entry takes precedence. Default ``1.0``.
+
     See Also
     --------
     scarabaeus.StateArray : Represents state vectors with origins and reference frames.
@@ -132,6 +136,7 @@ class CannonballSRP(DynamicModel):
         base_frame: Frame,
         t0: float = None,
         tf: float = None,
+        eta_srp: float = 1.0,
     ):
         # Origin and reference frame
         self._origin = origin
@@ -157,6 +162,10 @@ class CannonballSRP(DynamicModel):
         # _get_eta_srp). The map is kept only so callers that poke a value in
         # directly — the partial-derivative diagnostics do — still work.
         self._eta_srp_map: dict[int, float] = {}
+
+        # Scale factor applied when the state holds no eta_srp entry, i.e.
+        # when it is neither estimated nor considered.
+        self._eta_srp = eta_srp
 
         # Sun-position source. When the origin IS the Sun the vector is
         # identically zero. Otherwise, if the propagation span is known and
@@ -295,7 +304,8 @@ class CannonballSRP(DynamicModel):
     @property
     def eta_srp(self) -> float:
         """
-        The SRP scale factor. Unitless.
+        The SRP scale factor used when the state holds no ``eta_srp`` entry.
+        Unitless.
         """
         return self._eta_srp
 
@@ -329,7 +339,8 @@ class CannonballSRP(DynamicModel):
         Priority:
         1. The propagated state, ``current_state[("eta_srp", spice_id)]``
         2. Any value pushed into ``self._eta_srp_map`` by a caller
-        3. Fallback: 1.0
+        3. Fallback: the model's own :attr:`eta_srp` (1.0 unless configured),
+           the value of a scale factor that is not part of the state
 
         The state comes first so that an estimated eta_srp takes effect, which
         also matches how every other model resolves its parameters.
@@ -345,7 +356,7 @@ class CannonballSRP(DynamicModel):
             if spice_id in self._eta_srp_map:
                 return self._eta_srp_map[spice_id]
 
-        return 1.0
+        return self._eta_srp
 
     def _sun_to_origin(self, epoch: float) -> np.ndarray:
         """

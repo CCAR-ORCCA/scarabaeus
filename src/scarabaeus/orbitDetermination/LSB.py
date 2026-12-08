@@ -380,8 +380,11 @@ class LSB(FilterOD):
                     Pc_leg = Pxx_leg + Sxc @ Pcc_bar_0 @ Sxc.T
 
                     # Store covariances:
-                    # - "no-consider" full block (x,c) but with x part = Pxx_leg (not inflated)
-                    P_leg_full = np.block([[Pxx_leg, Pxc_leg], [Pxc_leg.T, Pcc_leg]])
+                    # - "no-consider" full block (x,c): x part = Pxx_leg (not
+                    #   inflated) and Pcc, uncorrelated
+                    P_leg_full = self._no_consider_covariance(
+                        self.idx_est, self.idx_con, Pxx_leg, Pcc_leg
+                    )
 
                     # - "consider-inflated" covariance block (x inflated)
                     P_cons_leg_full = np.block(
@@ -418,8 +421,7 @@ class LSB(FilterOD):
                 dx_node_pre = STM_k_prev_leg @ deviation_0_legs[-1]
                 # Covariance of the errors at the node: with consider states the
                 # joint one, whose estimated block is the consider-inflated Pc.
-                # P_leg_full pairs the conditional Pxx with Pxc and Pcc and need
-                # not be positive definite.
+                # P_leg_full drops the leg's correlation with them.
                 P_node_pre = (
                     STM_k_prev_leg
                     @ (P_cons_leg_full if self.has_consider else covariance_0_legs[-1])
@@ -483,7 +485,10 @@ class LSB(FilterOD):
             full_dev = np.zeros((self.n, 1))
             full_dev[self.idx_est, :] = dx_hat
 
-            P_full = np.block([[Pxx_hat, Pxc], [Pxc.T, Pcc]])
+            # no-consider: Pxx and Pcc, uncorrelated
+            P_full = self._no_consider_covariance(
+                self.idx_est, self.idx_con, Pxx_hat, Pcc
+            )
             P_cons_full = np.block([[Pc, Pxc], [Pxc.T, Pcc]])
 
             deviation_0_legs.append(full_dev)

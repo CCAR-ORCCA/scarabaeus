@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 from scarabaeus import (
+    ArrayWUnits,
+    Units,
     Body,
     EpochArray,
     StateArray,
@@ -57,11 +59,11 @@ class FirstOrderGaussMarkov(DynamicModel):
         Spacecraft object associated with the propagated body.
     base_frame : Frame
         Reference frame of the propagator.
-    default_beta : np.ndarray, optional
-        Default inverse correlation coefficients
-        :math:`[\\beta_x, \\beta_y, \\beta_z]` in 1/TU.  Used when
-        ``beta_fogm`` is not found in the state array.  Defaults to
-        isotropic unit decay ``[1, 1, 1]``.
+    default_beta : ArrayWUnits, optional
+        Inverse correlation times :math:`[\\beta_x, \\beta_y, \\beta_z]`, of
+        dimension 1/time, one for every axis or one per axis. Used when
+        ``beta_fogm`` is not found in the state array. Without it the state
+        must carry ``beta_fogm``: the model has no rate of its own.
     frame : str, optional
         Frame the components of :math:`\\mathbf a_{gm}` (and of
         :math:`\\boldsymbol\\beta`) are expressed in: ``"inertial"`` (the
@@ -73,6 +75,17 @@ class FirstOrderGaussMarkov(DynamicModel):
     relative_body : str or Body, optional
         Body the RTN triad is built about, when that is not the propagation
         origin. Defaults to the propagation origin.
+
+    Raises
+    ------
+    BetaUnitsError
+        If ``default_beta`` is not an ArrayWUnits of dimension 1/time.
+    BetaSizeError
+        If ``default_beta`` has neither 1 nor 3 components.
+    DynamicalUtils.InvalidFrameError
+        If ``frame`` is not one of the supported frames.
+    DynamicalUtils.MissingBodyFixedFrameError
+        If ``frame="body_fixed"`` is requested without ``body_fixed_frame``.
 
     See Also
     --------
@@ -138,12 +151,23 @@ class FirstOrderGaussMarkov(DynamicModel):
         )
     """
 
+    class BetaUnitsError(ValueError):
+        """Raised when the decay rates are not an ArrayWUnits of dimension
+        1/time."""
+
+    class BetaSizeError(ValueError):
+        """Raised when the decay rates have neither 1 nor 3 components."""
+
+    class MissingBetaError(ValueError):
+        """Raised when the decay rates are needed and neither the state
+        (``beta_fogm``) nor the model (``default_beta``) gives them."""
+
     def __init__(
         self,
         origin: Body,
         spacecraft: Spacecraft,
         base_frame: Frame,
-        default_beta: np.ndarray | None = None,
+        default_beta: ArrayWUnits | None = None,
         frame: str = "inertial",
         body_fixed_frame=None,
         relative_body=None,
@@ -161,12 +185,55 @@ class FirstOrderGaussMarkov(DynamicModel):
         self._beta_map: dict[int, np.ndarray] = {}
         self._a0_map: dict[int, np.ndarray] = {}
 
+        # Kept internally in inverse seconds, the propagator time axis; None
+        # when the rates come from the beta_fogm state
         self._default_beta = (
-            np.array(default_beta, dtype=float)
-            if default_beta is not None
-            else np.ones(3, dtype=float)
+            self._rates_per_axis(default_beta) if default_beta is not None else None
         )
 
+    @staticmethod
+    def _rates_per_axis(beta: ArrayWUnits) -> np.ndarray:
+        """
+        Read the decay rates as one per axis, in inverse seconds.
+
+        Parameters
+        ----------
+        beta : ArrayWUnits
+            Decay rates, of dimension 1/time, with 1 or 3 components.
+
+        Returns
+        -------
+        np.ndarray
+            Rates ``[beta_x, beta_y, beta_z]`` in inverse seconds.
+
+        Raises
+        ------
+        BetaUnitsError
+            If ``beta`` is not an ArrayWUnits of dimension 1/time.
+        BetaSizeError
+            If ``beta`` has neither 1 nor 3 components.
+        """
+        cls = FirstOrderGaussMarkov
+        if not isinstance(beta, ArrayWUnits):
+            raise cls.BetaUnitsError(
+                "The decay rates are rates: give them with units, as an "
+                f"ArrayWUnits of dimension 1/time, not {beta!r}."
+            )
+        try:
+            rates = ArrayWUnits.values_in(
+                beta, Units.get_units("sec") ** -1
+            ).reshape(-1)
+        except ValueError as error:
+            raise cls.BetaUnitsError(
+                f"The decay rates are of dimension 1/time: {error}"
+            ) from error
+        if rates.size == 1:
+            return np.full(3, float(rates[0]))
+        if rates.size == 3:
+            return np.array(rates, dtype=float)
+        raise cls.BetaSizeError(
+            f"The decay rates take 1 or 3 components, got {rates.size}."
+        )
 
     @property
     def origin(self) -> Body:
@@ -210,14 +277,12 @@ class FirstOrderGaussMarkov(DynamicModel):
         return self._frame == "RTN"
 
     @property
-    def default_beta(self) -> np.ndarray:
-        """Default inverse correlation coefficients used when not specified in state."""
-        return self._default_beta
-
-    @default_beta.setter
-    def default_beta(self, input_val):
-        """Set the default inverse correlation coefficients."""
-        self._default_beta = input_val
+    def default_beta(self) -> ArrayWUnits | None:
+        """Decay rates used when ``beta_fogm`` is not in the state, one per
+        axis, or ``None`` when the state is the only source."""
+        if self._default_beta is None:
+            return None
+        return ArrayWUnits(self._default_beta, Units.get_units("sec") ** -1)
 
     def _get_a_fogm(self, current_state: dict, body: Body) -> np.ndarray:
         """
@@ -246,25 +311,36 @@ class FirstOrderGaussMarkov(DynamicModel):
 
     def _get_beta_fogm(self, current_state: dict, body: Body) -> np.ndarray:
         """
-        Resolve the inverse correlation coefficients for the given body.
+        Resolve the inverse correlation coefficients for the given body, in
+        inverse seconds.
 
         Priority:
         1. current_state[('beta_fogm', spice_id)]
         2. cached StateArray value
-        3. fallback default_beta
+        3. default_beta
+
+        Raises
+        ------
+        MissingBetaError
+            If none of the three gives the rates.
         """
         spice_id = getattr(body, "spice_id", None)
-        if spice_id is None:
-            return self._default_beta
-
         key = ("beta_fogm", spice_id)
-        if key in current_state:
+        if spice_id is not None and key in current_state:
             val = current_state[key]
             return np.atleast_1d(val.values if hasattr(val, "values") else val).astype(
                 float
             )[:3]
 
-        return self._beta_map.get(spice_id, self._default_beta)
+        beta = self._beta_map.get(spice_id, self._default_beta)
+        if beta is None:
+            raise self.MissingBetaError(
+                "The first-order Gauss-Markov acceleration has no decay rates: "
+                "carry ('beta_fogm', spice_id) in the state, or give them to "
+                "ForceModelTranslation as fogm_beta (an ArrayWUnits of "
+                "dimension 1/time)."
+            )
+        return beta
 
     def compute_acceleration(
         self,

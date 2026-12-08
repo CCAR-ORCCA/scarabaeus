@@ -3,17 +3,15 @@
 import numpy as np
 
 from scarabaeus import (
-    ArrayWFrame,
     ArrayWUnits,
     EpochArray,
     Frame,
-    Measurement,
-    Noise,
     SpiceManager,
     Units,
-    StateDefinition,
 )
 from scarabaeus.body.Body import Body
+from scarabaeus.measurements.OpNavManager import OpNavManager
+from scarabaeus.measurements.OpticalMeasurement import OpticalMeasurement
 from scarabaeus.spacecraft.Instrument import Instrument
 
 # ------------------#
@@ -30,7 +28,7 @@ J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 # --------------------#
 #  Class Definition  #
 # --------------------#
-class AngularIdeal(Measurement):
+class AngularIdeal(OpticalMeasurement):
     """ Models the ideal angular measurement model.
 
     Generates angular observables (right ascension and declination) between
@@ -46,7 +44,38 @@ class AngularIdeal(Measurement):
         \\qquad
         \\delta = \\arcsin(\\ell_z)
 
-    No light-time or atmospheric refraction effects are modelled.
+    With ``light_time`` a body centre or landmark is observed where its light
+    left it, aberrated by the observer's velocity, and ``deflecting_bodies``
+    bend the line of sight by their gravity and delay the light; ``occlusion``
+    and ``illumination`` drop the rows whose object is
+    hidden or in shadow (see :class:`~scarabaeus.OpticalMeasurement`).
+    Atmospheric refraction is not modelled.
+
+    What a row observes is set by ``mode``:
+
+    * ``"body"`` -- the centre of the target passed to
+      :meth:`computed_measurements` (or ``observed_target``): an asteroid, or
+      another spacecraft.
+    * ``"landmark"`` -- a surface landmark of ``landmark_catalogue``, at
+      :math:`\\mathbf{r}_{body} + R_{bf \\to in}\\,s\\,\\boldsymbol{\\ell}_i`.
+      The landmark positions and their common scale :math:`s` are read from
+      the state when it holds them, as ``landmark_<id>`` and
+      ``landmark_scale`` parameters owned by the body (see
+      :class:`~scarabaeus.LandmarkCatalogue`), so they can be estimated;
+      :math:`R_{bf \\to in}` follows the body's ``pole_ra``, ``pole_dec``,
+      ``pole_pm`` and ``pole_w0`` entries when the state holds them.
+    * ``"celestial"`` -- an entry of ``celestial_catalogue``: a star along its
+      astrometric direction (:meth:`CelestialCatalogue.astrometric_direction`),
+      deflected by ``deflecting_bodies`` and aberrated by the observer's
+      barycentric velocity (:meth:`OpNavManager.aberrate`), or a planet, moon
+      or asteroid centre observed as in ``"body"`` mode. A body entry whose
+      position and velocity are in the state is estimated with them.
+
+    In the two catalogue modes each row observes one catalogue entry, named
+    by :attr:`object_ids`, so an image with several landmarks or celestial
+    objects is several rows at the same epoch. :meth:`expand_image_epochs`
+    builds them from image epochs, and the ids are written to and read from
+    the ``object_id`` column of the measurement file.
 
     Parameters
     ----------
@@ -66,17 +95,73 @@ class AngularIdeal(Measurement):
     sequence_definition : MissionSequence, optional
         Mission sequence whose per-leg state definitions replace
         *state_definition*. Defaults to ``None``.
+    observed_target : Body, optional
+        Body imaged in ``"body"`` mode, in place of the target passed to every
+        call (:meth:`computed_measurements`, :meth:`compute_partials`,
+        :meth:`write_observed_measurements`, the filter's
+        :meth:`generate_measurement_dataset`). Defaults to ``None``, which
+        images the target passed.
+    mode : {"body", "landmark", "celestial"}, optional
+        What each row observes. Defaults to ``"body"``.
+    landmark_catalogue : LandmarkCatalogue, optional
+        Landmarks observed in ``"landmark"`` mode. Defaults to ``None``.
+    celestial_catalogue : CelestialCatalogue, optional
+        Stars and ephemeris bodies observed in ``"celestial"`` mode. Defaults
+        to ``None``.
+    light_time : bool, optional
+        Observe body centres and landmarks at the light-time-corrected
+        emission epoch, aberrated by the observer's velocity. Defaults to
+        ``False``.
+    light_time_settings : dict, optional
+        ``"tolerance"`` [s] and ``"max_iterations"`` of the light-time
+        iteration. Defaults to ``None``.
+    deflecting_bodies : sequence of Body, optional
+        Bodies whose gravity deflects the line of sight; each needs a
+        ``grav_param``. Defaults to ``()``.
+    occlusion : bool, optional
+        Drop the rows whose object is hidden behind ``occulting_bodies`` or,
+        for a landmark, faces away from the observer. Defaults to ``False``.
+    illumination : bool, optional
+        Drop the rows whose body centre or landmark is in shadow. Defaults to
+        ``False``.
+    occulting_bodies : sequence of Body, optional
+        Bodies tested by ``occlusion`` and ``illumination``, as spheres of
+        their ``mean_radius``. Defaults to ``()``.
 
     Raises
     ------
     RuntimeError
         If the units extracted from the measurements are not consistent.
     ValueError
-        If neither an EpochArray nor start/end Epochs are provided.
+        If neither an EpochArray nor start/end Epochs are provided, the mode is
+        unknown, or its catalogue is missing.
+    Measurement.LightTimeSettingsError
+        If ``light_time_settings`` has an unknown key or a value out of range.
+
+    Notes
+    -----
+    The light time is Newtonian plus the Shapiro delay of the deflecting
+    bodies, solved in the barycentric J2000 frame, and comes with the
+    aberration by the observer's velocity; the deflection is the
+    post-Newtonian one of point masses, each deflector taken where it is when
+    the light passes it. Light time applies to body centres and landmarks; a
+    star is placed by its astrometric direction, deflected and aberrated, at
+    the observation epoch. The partials cover the observer, the imaged body
+    and the deflecting bodies in the state, the landmarks and their scale,
+    the body pole, ``gamma_rel``, the angular bias and the station parameters
+    of a ground-station observer. A position read at another epoch than the
+    observation's -- the imaged body at the emission epoch, a deflector at
+    the passage -- is mapped by the trajectory STMs, which then must be
+    attached with :meth:`Measurement.set_trajectory`. The aberration of a
+    star, or of a body centre or landmark with ``light_time``, uses the
+    observer's J2000 velocity, so the velocity partial assumes the state
+    velocity is expressed in a non-rotating ``frame``.
 
     See Also
     --------
-    scarabaeus.Measurement : Abstract base class for all measurement models.
+    scarabaeus.OpticalMeasurement : Shared base of the optical models.
+    scarabaeus.LandmarkCatalogue : Landmarks of the ``"landmark"`` mode.
+    scarabaeus.CelestialCatalogue : Objects of the ``"celestial"`` mode.
 
     Examples
     --------
@@ -138,7 +223,7 @@ class AngularIdeal(Measurement):
     # Custom exceptions: named on the model and raised on the
     # line that detects the failure, so tracebacks point at the real cause
     # rather than a generic Exception/RuntimeError.
-    class MissingImageIndexError(Exception):
+    class MissingImageIndexError(OpticalMeasurement.MissingImageIndexError):
         """A stacked per-image angular bias has no epoch-to-image mapping.
 
         Raised by the forward model and the partials when the bias, from
@@ -149,6 +234,12 @@ class AngularIdeal(Measurement):
 
     # endregion Errors #
     # ------------------#
+
+    # Angular bias [b_ra, b_dec], in rad.
+    _BIAS_COMPONENT = "angular_bias"
+    _BIAS_PAIR = "(b_ra, b_dec)"
+    _BIAS_LABEL = "angular"
+    _MEAS_UNITS = rad
 
     # -------------#
     # Constructor #
@@ -162,25 +253,38 @@ class AngularIdeal(Measurement):
         state_definition=None,
         sequence_definition=None,
         observed_target: Body = None,
+        mode: str = "body",
+        landmark_catalogue=None,
+        celestial_catalogue=None,
+        light_time: bool = False,
+        light_time_settings: dict | None = None,
+        deflecting_bodies=(),
+        occlusion: bool = False,
+        illumination: bool = False,
+        occulting_bodies=(),
     ):
-        super().__init__(name, observer)
+        super().__init__(
+            name,
+            observer,
+            sigma,
+            state_definition,
+            sequence_definition,
+            mode,
+            landmark_catalogue,
+            celestial_catalogue,
+            light_time=light_time,
+            light_time_settings=light_time_settings,
+            deflecting_bodies=deflecting_bodies,
+            occlusion=occlusion,
+            illumination=illumination,
+            occulting_bodies=occulting_bodies,
+            observed_target=observed_target,
+        )
 
         # Initialize attributes
-        self._sigma = sigma
         self._meas_bias = meas_bias
-        self._state_definition = state_definition
-        self._sequence_definition = sequence_definition
         self._measurement_type = "AngularIdeal"
         self._component_labels = ("ra", "dec")
-        self._epoch_to_image_index: dict | None = None
-        # Optical opNav: the observer is this model's ``instrument`` (the
-        # spacecraft) and the body it images is ``observed_target`` (e.g. an
-        # asteroid / beacon).  Filters build datasets with
-        # ``target = propagator.primary_body`` (the estimated spacecraft, which
-        # for an optical model is the *observer*), so when ``observed_target`` is
-        # set we substitute it in :meth:`generate_measurement_dataset` -- without
-        # it, observer == target and the line of sight collapses to NaN.
-        self._observed_target = observed_target
 
     # ----------------------#
     # region    Properties #
@@ -200,332 +304,102 @@ class AngularIdeal(Measurement):
         """
         return self._spice_designator(self.instrument)
 
-    @property
-    def observed_target(self) -> Body:
-        """Beacon body imaged by this optical model (``None`` if not configured)."""
-        return self._observed_target
-
     # endregion Properties #
     # ----------------------#
 
     # ----------------#
-    # region Methods #
+    # region   Hooks #
+    # ----------------#
+    def _centre_vector(self, body: Body, epoch: EpochArray, frame: Frame) -> np.ndarray:
+        """
+        Observer-to-centre position of a body, in ``frame``.
+        """
+        return np.asarray(
+            np.ravel(self._relative_state(body, epoch, frame).values)[0:3], dtype=float
+        )
+
+    def _inertial_rotation(self, epoch: EpochArray, frame: Frame) -> np.ndarray:
+        """
+        Rotation from J2000 to ``frame``.
+        """
+        return np.asarray(
+            SpiceManager.get_xfrm(
+                "J2000",
+                getattr(frame, "name", frame),
+                float(np.ravel(epoch.times.values)[0]),
+            ),
+            dtype=float,
+        )
+
+    def _state_rotation(self, epoch: EpochArray, frame: Frame) -> np.ndarray:
+        """
+        Identity: the angles are formed in the state's ``frame``.
+        """
+        return np.eye(3)
+
+    def _direction_jacobian(self, p: np.ndarray) -> np.ndarray:
+        """
+        Right ascension and declination partials with respect to the vector.
+        """
+        return self._compute_h_tilde_pos(ArrayWUnits(p, km))
+
+    def _observe(self, p: np.ndarray, catalogue_row: bool):
+        """
+        Right ascension and declination of a vector, rad.
+        """
+        return (np.arctan2(p[1], p[0]), np.arctan(p[2] / np.sqrt(p[0] ** 2 + p[1] ** 2)))
+
+    def _measurement_frame(self, frame: Frame):
+        """
+        The angles are in ``frame``.
+        """
+        return frame
+
+    def _to_camera_axes(self, p: np.ndarray, epoch: EpochArray) -> np.ndarray:
+        """
+        A J2000 vector rotated to the frame of the camera observer.
+        """
+        R_ci = np.asarray(
+            self._observer_camera().get_rotation_to_camera(epoch.times.values), dtype=float
+        )
+        return R_ci @ p
+
+    def _extra_partial(
+        self,
+        Hrow: np.ndarray,
+        comp_name: str,
+        comp_dim: int,
+        comp_body,
+        start: int,
+        comp_def,
+        epoch: EpochArray,
+        frame: Frame,
+        p: np.ndarray,
+        H_pos_obs: np.ndarray,
+        H_vel_obs: np.ndarray | None,
+    ):
+        """
+        Columns of the station geometry, for a ground-station observer.
+        """
+        #  Station geometry, when this model observes from a surface
+        #  station: RA/DEC is a topocentric direction, so moving the
+        #  station moves it. The helper negates its inputs for the
+        #  station, so the observer's partials go in negated.
+        if self._is_station_parameter(comp_name):
+            Hrow[:, start : start + comp_dim] = self._compute_h_tilde_station(
+                comp_def,
+                epoch.times.values,
+                frame,
+                -H_pos_obs,
+                self._compute_h_tilde_vel() if H_vel_obs is None else -H_vel_obs,
+            )
+
+    # endregion Hooks #
     # ----------------#
 
-    def generate_measurement_dataset(
-        self,
-        dataset_name: str | None = None,
-        target: Body = None,
-        observed_meas=None,
-        epochs: EpochArray | None = None,
-        frame: Frame = J2000,
-        noisy: bool = False,
-    ):
-        """
-        Build the filter dataset for this optical measurement.
-
-        Parameters
-        ----------
-        dataset_name : str, optional
-            Name of the dataset, which becomes its residual key in
-            ``solution.json``. Defaults to :attr:`default_dataset_name`.
-        target : Body, optional
-            Body the filter passes as the target, normally the estimated
-            spacecraft. It is replaced by the configured ``observed_target`` when
-            one is set. Defaults to ``None``.
-        observed_meas : tuple or list, optional
-            Observed measurements as ``(epoch_array, meas_sec, meas_obs,
-            outlier_flag)``. Give this or ``epochs``, not both. Defaults to
-            ``None``.
-        epochs : EpochArray, optional
-            Epochs to simulate the measurements at. Give this or
-            ``observed_meas``, not both. Defaults to ``None``.
-        frame : Frame, optional
-            Reference frame of the measurements. Defaults to ``J2000``.
-        noisy : bool, optional
-            Whether noise is added to simulated measurements. Defaults to
-            ``False``.
-
-        Returns
-        -------
-        list of MeasurementDataSet
-            The datasets built by :meth:`Measurement.generate_measurement_dataset`
-            for the substituted target.
-
-        Notes
-        -----
-        ``AngularIdeal`` is an optical model: the *observer* is this model's
-        instrument (the spacecraft) and the *observed* body is a fixed beacon.
-        Filters call this with ``target = propagator.primary_body`` (the estimated
-        spacecraft), which is the right target for radiometric models, but for an
-        optical model the estimated spacecraft is the observer. When an
-        ``observed_target`` was configured it is therefore substituted for the
-        passed ``target``\\; otherwise observer and target coincide and the line of
-        sight degenerates to :math:`\\arctan(0 / \\sqrt{0})`, a NaN.
-
-        The partials still map to the estimated spacecraft (the observer): with a
-        ``state_definition`` supplied, :meth:`_partials` returns :math:`-H` for the
-        observer position, so the optical track informs the spacecraft estimate.
-        """
-        if self._observed_target is not None:
-            target = self._observed_target
-        return super().generate_measurement_dataset(
-            dataset_name,
-            target,
-            observed_meas=observed_meas,
-            epochs=epochs,
-            frame=frame,
-            noisy=noisy,
-        )
-
-    def set_image_epochs(self, image_epochs: list | None):
-        """
-        Enable per-image angular biases.
-
-        Parameters
-        ----------
-        image_epochs : list[float] | None
-            Ordered list of observation epoch values, one per image.
-            Image index equals the position in the list.
-            Pass ``None`` to revert to global-bias mode.
-        """
-        if image_epochs is None:
-            self._epoch_to_image_index = None
-        else:
-            self._epoch_to_image_index = {
-                float(t): i for i, t in enumerate(image_epochs)
-            }
-
-    def set_image_index(self, mapping: dict | None):
-        """Set the epoch-to-image mapping directly.
-
-        Parameters
-        ----------
-        mapping : dict or None
-            ``{epoch_value: image_index}`` mapping used to pick the per-image slot
-            of a stacked ``angular_bias``, or ``None`` to clear it. Use
-            :meth:`set_image_epochs` to build it from an ordered list of epochs.
-        """
-        self._epoch_to_image_index = mapping
-
-    def observed_measurements(
-        self,
-        file_name,
-        meas_name: str = "meas_sim",
-        units=None,
-        frame: Frame = J2000,
-        image_epochs: list | None = None,
-    ):
-        """
-        Load angular measurements from a .json file.
-
-        Parameters
-        ----------
-        file_name : str
-            Name of the .json file holding the measurements.
-        meas_name : str, optional
-            Key of the measurement block to read. Defaults to ``'meas_sim'``.
-        units : Units, optional
-            Units to interpret the stored values in. Defaults to ``None``.
-        frame : Frame, optional
-            Reference frame the loaded measurements are expressed in. Defaults
-            to ``J2000``.
-        image_epochs : list, optional
-            Ordered list of observation epoch values, one per image. Must be
-            provided when the state vector contains a stacked
-            ``angular_bias_<suffix>`` entry (dimension > 2). Defaults to ``None``.
-
-        Returns
-        -------
-        ObsData
-            The observation tuple returned by
-            :meth:`Measurement.observed_measurements`.
-        """
-        result = super().observed_measurements(file_name, meas_name, units, frame)
-        if image_epochs is not None:
-            self.set_image_epochs(image_epochs)
-        return result
-
-    def computed_measurements(
-        self,
-        target: Body,
-        epoch_array: EpochArray = None,
-        epoch_start: EpochArray = None,
-        epoch_end: EpochArray = None,
-        tstep: float = 1,
-        frame: Frame = J2000,
-        noisy: bool = False,
-        image_epochs: list | None = None,
-    ) -> ArrayWFrame:
-        """
-        Compute the angular measurement between an observer and a target.
-
-        Calculates the angular measurement (right ascension / declination) from
-        the observer to a specified target body, taking into account optional
-        parameters like specific epochs, time steps, reference frame and noise
-        settings.
-
-        Parameters
-        ----------
-        target : Body
-            The target body the angular measurement is computed to.
-        epoch_array : EpochArray, optional
-            Epochs at which the angular measurements are computed. Overrides
-            *epoch_start*, *epoch_end* and *tstep* when given. Defaults to
-            ``None``.
-        epoch_start : EpochArray, optional
-            Starting epoch for the angular measurement computations. Required
-            if *epoch_array* is not provided. Defaults to ``None``.
-        epoch_end : EpochArray, optional
-            Ending epoch for the angular measurement computations. Required if
-            *epoch_array* is not provided. Defaults to ``None``.
-        tstep : float, optional
-            Time step, in seconds, between consecutive angular measurements
-            when *epoch_array* is not provided. Defaults to ``1`` second.
-        frame : Frame, optional
-            Reference frame in which the angular computation is performed.
-            Defaults to ``J2000``.
-        noisy : bool, optional
-            Whether to add noise to the computed angular measurement. Defaults
-            to ``False``.
-        image_epochs : list, optional
-            Ordered list of observation epoch values, one per image. Must be
-            provided when the state vector contains a stacked
-            ``angular_bias_<suffix>`` entry. Defaults to ``None``.
-
-        Returns
-        -------
-        tuple
-            ``(t1, t2, t3, meas)``, per the contract in
-            :meth:`Measurement.computed_measurements`.
-
-            This observable is **single-epoch** -- unlike a two-way radiometric
-            measurement it is not spread across a light-time path with distinct
-            transmit, reflect and receive times -- so ``t1``, ``t2`` and ``t3``
-            are all the observation epoch. They are returned, rather than a bare
-            measurement, because the estimator reads ``t1`` when detrending
-            residuals and matches measurements on ``t2``; collapsing them here
-            is a correct statement about this observable, not padding.
-
-            ``meas`` is the computed angular measurement as an
-            :class:`~scarabaeus.ArrayWFrame`.
-
-        Raises
-        ------
-        ValueError
-            If neither *epoch_array* nor both *epoch_start* and *epoch_end* are
-            provided.
-        RuntimeError
-            If the per-epoch measurements do not share one unit.
-        MissingImageIndexError
-            If the bias holds one ``(b_ra, b_dec)`` pair per image (more
-            than two elements) and no epoch-to-image mapping is set.
-        """
-        if image_epochs is not None:
-            self.set_image_epochs(image_epochs)
-
-        ## Input check
-        epoch_array = Measurement._resolve_epoch_array(
-            epoch_array, epoch_start, epoch_end, tstep
-        )
-
-        # Extract full bias vector once (dim=2 global, dim=2*n_images stacked per-image).
-        _bias_full = self._extract_bias("angular_bias", rad)
-        if (
-            _bias_full is not None
-            and _bias_full.values.size > 2
-            and self._epoch_to_image_index is None
-        ):
-            raise AngularIdeal.MissingImageIndexError(
-                f"The angular bias has {_bias_full.values.size} elements, so it "
-                "holds one (b_ra, b_dec) bias per image, but no epoch-to-image "
-                "mapping is set and the bias of each epoch is undefined. Call "
-                "set_image_epochs() (or pass image_epochs=) first."
-            )
-
-        ## Append measurements in a list at multiple epochs
-        meas_list = []
-        for epoch in epoch_array:
-            # Determine active bias for this epoch
-            # A single (b_ra, b_dec) pair is global: it applies to every image.
-            if (
-                self._epoch_to_image_index is not None
-                and _bias_full is not None
-                and _bias_full.values.size > 2
-            ):
-                _iidx = self._epoch_to_image_index.get(float(epoch.times.values))
-                _bvals = _bias_full.values.ravel()
-                if _iidx is not None and 2 * _iidx + 1 < len(_bvals):
-                    bias_awu = ArrayWUnits(
-                        _bvals[2 * _iidx : 2 * (_iidx + 1)], _bias_full.units
-                    )
-                else:
-                    bias_awu = None
-            else:
-                bias_awu = _bias_full
-
-            relative_state = self._relative_state(target, epoch, frame)
-            # Get right ascension and declination measurement as AWU
-            ra_meas = ArrayWUnits(
-                np.arctan2(relative_state[1].values, relative_state[0].values), rad
-            )
-            dec_meas = ArrayWUnits(
-                np.arctan(
-                    relative_state[2].values
-                    / np.sqrt(
-                        relative_state[0].values ** 2 + relative_state[1].values ** 2
-                    ),
-                ),
-                rad,
-            )
-
-            # Apply bias [b_ra, b_dec]
-            if bias_awu is not None:
-                b = bias_awu.values.ravel()
-                ra_meas = ra_meas + ArrayWUnits(b[0], bias_awu.units)
-                dec_meas = dec_meas + ArrayWUnits(b[1], bias_awu.units)
-
-            # Add noise to ideal angular measurement
-            if noisy:
-                ra_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma[0].values,
-                    units=self.sigma[0].units,
-                )
-                dec_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma[1].values,
-                    units=self.sigma[1].units,
-                )
-
-            meas = ra_meas.append(dec_meas)
-            meas_list.append(meas)
-
-        ## Pack output measurement as an AWF.
-        # Ravel each epoch's [RA, Dec] to a flat (n_components,) row so the stack
-        # is exactly (n_epochs, n_components). Without this, when SpiceManager
-        # returns length-1-array components the per-epoch values come out (2, 1)
-        # and the stack becomes 3-D (n_epochs, 2, 1); generate_measurement_dataset
-        # then splits it into datasets whose `computed` stays 2-D while `observed`
-        # is scalar, which later blows up the combined block.
-        values_array = np.array([np.ravel(item.values) for item in meas_list])
-        units_list = [item.units for item in meas_list]
-        units_names = [item.units.name for item in meas_list]
-        if len(np.unique(units_names)) != 1:
-            raise RuntimeError("multiple units are extracted from the measurements")
-
-        meas_AWF = ArrayWFrame(values_array, units_list[0], frame)
-
-        # Single-epoch observable: there is no light-time path with distinct
-        # transmit / reflect / receive times to distinguish, so all three
-        # collapse to the observation epoch. Returned because the estimator
-        # detrends on t1 and matches measurements on t2 -- see
-        # Measurement.computed_measurements for the contract.
-        t1 = epoch_array
-        t2 = epoch_array
-        t3 = epoch_array
-
-        return t1, t2, t3, meas_AWF
+    # ----------------#
+    # region Methods #
+    # ----------------#
 
     ## Partial math by StateVector components
 
@@ -655,136 +529,5 @@ class AngularIdeal(Measurement):
         """
         return np.eye(2, dtype=float)
 
-    ## Compute H_tilde with partial values
-    def _partials(
-        self,
-        target: Body,
-        epoch: EpochArray,
-        frame: Frame = J2000,
-    ) -> list:
-        """
-        Assemble the right-ascension and declination rows of the global H-tilde.
-
-        Parameters
-        ----------
-        target : Body
-            The body the line of sight points to.
-        epoch : EpochArray
-            Single epoch at which the partials are evaluated.
-        frame : Frame, optional
-            Reference frame in which the partials are expressed. Defaults to
-            ``J2000``.
-
-        Returns
-        -------
-        list
-            ``[row_ra, row_dec]``, each a list of floats as long as the state.
-            Without a ``state_definition`` each row holds the target position and
-            velocity partials only.
-
-        Raises
-        ------
-        MissingImageIndexError
-            If the state holds a stacked per-image ``angular_bias``
-            (dimension > 2) and no epoch-to-image mapping is set.
-
-        Notes
-        -----
-        Sign convention, the same as :class:`~scarabaeus.CentroidingIdeal`: the
-        relative position is :math:`\\mathbf{r}_{target} - \\mathbf{r}_{observer}`,
-        so the target position enters with :math:`+H_{pos}` and the observer
-        position with :math:`-H_{pos}`. Velocity columns are zero. An
-        ``angular_bias`` of the observer gets the (2, 2) identity when it is
-        global, or ones in the two columns of the current image when it is stacked
-        per image. Every other component gets zeros.
-        """
-
-        relative_state = self._relative_state(target, epoch, frame)
-
-        H_pos = self._compute_h_tilde_pos(relative_state)  # (2, 3)
-        H_vel = self._compute_h_tilde_vel()  # (2, 3) zeros
-
-        state_allowed = StateDefinition._generate_allowed_state_dictionary()
-        target_sid = getattr(target, "spice_id", None)
-        observer_sid = getattr(self.instrument, "spice_id", None)
-
-        # Legacy: no state_definition  -> assume target pos + vel only
-        if self._state_definition is None:
-            row_ra = list(H_pos[0]) + list(H_vel[0])
-            row_dec = list(H_pos[1]) + list(H_vel[1])
-            return [row_ra, row_dec]
-
-        row_ra = []
-        row_dec = []
-
-        for comp_def in self._state_definition:
-            comp_name = comp_def[0]
-            comp_dim = comp_def[1]
-            comp_body = comp_def[4] if len(comp_def) > 4 else None
-            comp_body_sid = getattr(comp_body, "spice_id", None)
-
-            # Position
-            # target  -> +H,  observer  -> −H
-            if state_allowed["position"][2].match(comp_name):
-                if comp_body_sid == target_sid:
-                    row_ra.extend(H_pos[0].tolist())
-                    row_dec.extend(H_pos[1].tolist())
-                elif comp_body_sid == observer_sid:
-                    row_ra.extend((-H_pos[0]).tolist())
-                    row_dec.extend((-H_pos[1]).tolist())
-                else:
-                    row_ra.extend([0.0] * comp_dim)
-                    row_dec.extend([0.0] * comp_dim)
-
-            #  Velocity
-            elif state_allowed["velocity"][2].match(comp_name):
-                row_ra.extend([0.0] * comp_dim)
-                row_dec.extend([0.0] * comp_dim)
-
-            #  Angular bias [b_ra, b_dec]
-            # Global (dim=2): [[1,0],[0,1]]
-            # Stacked per-image (dim=2*N): indicator at slot [2*img, 2*img+1]
-            elif "angular_bias" in state_allowed and state_allowed["angular_bias"][
-                2
-            ].match(comp_name):
-                if comp_body_sid == observer_sid:
-                    if self._epoch_to_image_index is not None and comp_dim > 2:
-                        _cur = self._epoch_to_image_index.get(float(epoch.times.values))
-                        ind_ra = [0.0] * comp_dim
-                        ind_dec = [0.0] * comp_dim
-                        if _cur is not None and 2 * _cur + 1 < comp_dim:
-                            ind_ra[2 * _cur] = 1.0
-                            ind_dec[2 * _cur + 1] = 1.0
-                        row_ra.extend(ind_ra)
-                        row_dec.extend(ind_dec)
-                    elif comp_dim > 2:
-                        raise AngularIdeal.MissingImageIndexError(
-                            f"State component '{comp_name}' has dimension {comp_dim}, so "
-                            "it holds one (b_ra, b_dec) bias per image, but no "
-                            "epoch-to-image mapping is set and the partial for this "
-                            "epoch is undefined. Call set_image_epochs() (or pass "
-                            "image_epochs= to observed_measurements/"
-                            "computed_measurements) before computing partials."
-                        )
-                    else:
-                        row_ra.extend([1.0, 0.0])  # global (dim=2)
-                        row_dec.extend([0.0, 1.0])
-                else:
-                    row_ra.extend([0.0] * comp_dim)
-                    row_dec.extend([0.0] * comp_dim)
-
-            #  Station geometry, when this model observes from a surface
-            #  station: RA/DEC is a topocentric direction, so moving the
-            #  station moves it.
-            elif self._is_station_parameter(comp_name):
-                block = self._compute_h_tilde_station(
-                    comp_def, epoch.times.values, frame, H_pos, H_vel)
-                row_ra.extend(block[0].tolist())
-                row_dec.extend(block[1].tolist())
-
-            #  Unknown / unhandled components: zeros
-            else:
-                row_ra.extend([0.0] * comp_dim)
-                row_dec.extend([0.0] * comp_dim)
-
-        return [row_ra, row_dec]
+    # endregion Methods #
+    # ----------------#

@@ -25,7 +25,7 @@ PathLike = Union[str, Path]
 # Generate common units and frames
 spc_pos_units, spc_time_units, spc_angle_units = Units.get_units(["km", "sec", "rad"])
 meter = Units.get_units(["m"])
-nanosec, microsec = Units.get_units(["nsec", "microsec"])
+microsec, Hz, GHz = Units.get_units(["microsec", "Hz", "GHz"])
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 
@@ -146,6 +146,11 @@ class MediaCorrections(Measurement):
     .. [1] Ho, C. M. (2010). 106, Rev. B, Solar Corona and Solar Wind
         Effects. DSN Telecommunications Link Design Handbook, Eq. (1).
     """
+
+    # Rows of each media table per (site, wet/dry) query, keyed on the id of
+    # the table and holding the table itself so the id cannot be reused (see
+    # _media_table_rows)
+    _media_table_rows_cache: Dict[int, tuple] = {}
 
     # ---------------------#
     # region   Exceptions #
@@ -1015,6 +1020,62 @@ class MediaCorrections(Measurement):
         utc_str = f"{yyyy} {MONTH_ABBR[mm-1]} {dd:02d} {time} UTC"
         return SpiceManager.str2et(utc_str)
 
+    @staticmethod
+    def _media_table_rows(
+        dict_input: dict, site_query: str, wetdry_query: Optional[str]
+    ) -> tuple:
+        """
+        Indices of the rows of a media table that belong to one site and mode.
+
+        :meth:`get_media_data_for_et` runs up to five times per observation, and
+        scanning every row of the table for the site was most of its cost. The
+        rows are found once per table and query, and kept against the table
+        object, which :meth:`_load_media_file` shares between calls. A table
+        whose row count changes is indexed again.
+
+        Parameters
+        ----------
+        dict_input : dict
+            Table-like dictionary with row-aligned lists, holding ``'dsn'`` and,
+            when *wetdry_query* is given, ``'wet_or_dry'``.
+        site_query : str
+            DSN site code to keep (e.g., "C40").
+        wetdry_query : str or None
+            Mode to keep ("WET"/"DRY"), compared case-insensitively. ``None``
+            keeps every row of the site.
+
+        Returns
+        -------
+        tuple of int
+            Indices of the kept rows, in table order.
+        """
+        dsn_col = dict_input["dsn"]
+        num_rows = len(dsn_col)
+
+        cache = MediaCorrections._media_table_rows_cache
+        entry = cache.get(id(dict_input))
+        if entry is None or entry[0] is not dict_input or entry[1] != num_rows:
+            entry = (dict_input, num_rows, {})
+            cache[id(dict_input)] = entry
+
+        rows = entry[2]
+        wetdry_up = None if wetdry_query is None else str(wetdry_query).upper()
+        key = (site_query, wetdry_up)
+        if key not in rows:
+            if wetdry_up is None:
+                rows[key] = tuple(
+                    i for i in range(num_rows) if dsn_col[i] == site_query
+                )
+            else:
+                wetdry_col = dict_input["wet_or_dry"]
+                rows[key] = tuple(
+                    i
+                    for i in range(num_rows)
+                    if dsn_col[i] == site_query
+                    and str(wetdry_col[i]).upper() == wetdry_up
+                )
+        return rows[key]
+
     def get_media_data_for_et(
         dict_input: dict, site_query: str, wetdry_query: Optional[str], query_et: float
     ) -> Optional[dict]:
@@ -1054,18 +1115,10 @@ class MediaCorrections(Measurement):
 
         have_wetdry = ("wet_or_dry" in dict_input) and (wetdry_query is not None)
 
-        # ---- Row selection indices ----
-        dsn_col = dict_input["dsn"]
-        if have_wetdry:
-            wetdry_col = dict_input["wet_or_dry"]
-            wetdry_up = str(wetdry_query).upper()
-            keep_idx = [
-                i
-                for i in range(num_rows)
-                if dsn_col[i] == site_query and str(wetdry_col[i]).upper() == wetdry_up
-            ]
-        else:
-            keep_idx = [i for i in range(num_rows) if dsn_col[i] == site_query]
+        # ---- Row selection indices, found once per table and query ----
+        keep_idx = MediaCorrections._media_table_rows(
+            dict_input, site_query, wetdry_query if have_wetdry else None
+        )
 
         if not keep_idx:
             return None
@@ -1104,10 +1157,8 @@ class MediaCorrections(Measurement):
         The delays produced by this class are in metres, while the rest of the
         measurement pipeline works in km, so every use has to cross that
         boundary. Doing it here, once, keeps the factor out of the measurement
-        models and lets the unit system verify it: ``ArrayWUnits`` division does
-        not reconcile prefixes, so dividing a value in metres by ``c`` in km/sec
-        silently yields a result 1000x too large, labelled ``sec``. The explicit
-        ``convert_to`` below is what prevents that.
+        models and lets the unit system carry it instead of a hand-written
+        1000.
 
         Parameters
         ----------
@@ -1128,12 +1179,9 @@ class MediaCorrections(Measurement):
         # returns without unwrapping it first, and a bare number still works.
         delay = delay_m if isinstance(delay_m, ArrayWUnits) else ArrayWUnits(delay_m, meter)
 
-        # Convert explicitly before dividing. ArrayWUnits multiplication and
-        # division combine raw values and compose the unit labels separately
-        # (see ArrayWUnits.__mul__), so they do not apply the scale factor
-        # between prefixes: metres divided by c in km/sec yields a result 1000x
-        # too large that is still labelled sec. Addition catches a mismatch like
-        # this and raises; multiplication and division do not.
+        # Put the delay in the pipeline's position units first. Dividing metres
+        # by c in km/sec directly would give the same light time (ArrayWUnits
+        # keeps the scale of a dimension that cancels), labelled msec.
         delay = delay.convert_to(spc_pos_units)
 
         # km / (km/sec) -> sec, then read the value back out in the units this
@@ -1580,10 +1628,7 @@ class MediaCorrections(Measurement):
             )  # Total STEC on one-way path between GS-to-SC or SC-to_GS (according to sun_to_gs_tx input)
             # Convert STEC to group delay, [1] Eq. (1), which takes the
             # frequency in GHz and gives the delay in microseconds.
-            # GHz is cycles per nanosecond. (Units parses "GHz" with the prefix
-            # on the second, 1/(1e9 s), so converting Hz to GHz directly is
-            # wrong by 1e18.)
-            f_GHz = frequency * float(ArrayWUnits(1.0, nanosec).convert_to(spc_time_units).values)
+            f_GHz = frequency * float(ArrayWUnits(1.0, Hz).convert_to(GHz).values)
             if coefficient is None:
                 coefficient = MediaCorrections.SOLAR_CORONA_DELAY_COEFF
             dt_SC_us = ArrayWUnits(coefficient / f_GHz**2 * STEC_tot, microsec)

@@ -13,12 +13,8 @@ from scarabaeus import (
     SpiceManager,
     Measurement,
     MeasurementSpec,
-    RangeIdeal,
-    RangeRateIdeal,
-    DopplerIdeal,
-    DiffOneWayRangeIdeal,
-    CentroidingIdeal,
-    AngularIdeal,
+    MeasurementRegistry,
+    MeasurementType,
 )
 import scarabaeus.utils.NumpyWrapper as np
 from scarabaeus.utils.Serialization import format_suffix
@@ -33,7 +29,7 @@ import warnings
 # ------------------#
 #  Generate Units  #
 # ------------------#
-km, sec, rad, deg, Hz = Units.get_units(["km", "sec", "rad", "deg", "Hz"])
+sec, deg = Units.get_units(["sec", "deg"])
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 
@@ -88,12 +84,13 @@ class MeasurementScheduler:
     The measurement type is the name of the model class that is built:
     ``"RangeIdeal"``, ``"RangeRateIdeal"``, ``"DopplerIdeal"``,
     ``"DiffOneWayRangeIdeal"`` (radiometric, from a ground station),
-    ``"CentroidingIdeal"`` (from a camera) or ``"AngularIdeal"`` (from a
-    spacecraft or station). Case and separators do not matter
-    (``"doppler_ideal"`` works) and the class itself can be passed. The short
-    spellings ``"range"``, ``"range_rate"``, ``"doppler"``, ``"dor"``,
-    ``"opnav"``, ``"angular"``, ... (:attr:`MEASUREMENT_TYPE_ALIASES`) always
-    mean the ideal model. The real TRK-2-34 models (``"DopplerReal"``,
+    ``"CentroidingIdeal"`` (from a camera), ``"AngularIdeal"`` (from a
+    spacecraft or station) or ``"CustomMeasurement"`` (from any observer,
+    with its ``observable`` passed as a model keyword). The class itself can
+    be passed instead. The types are those of
+    :class:`~scarabaeus.MeasurementRegistry`, the table
+    :meth:`~scarabaeus.MeasurementSpec.build` reads too, so a name means the
+    same model in both. The real TRK-2-34 models (``"DopplerReal"``,
     ``"SequentialRangingReal"``) raise
     :class:`MeasurementScheduler.RealModelNotSupportedError`: their observable
     is computed from per-epoch tracking data (ramp tables, count times,
@@ -220,8 +217,8 @@ class MeasurementScheduler:
         # Everything a filter needs
         measurements = scb.MeasurementSpec.many(range_dss14, doppler_dss63, opnav)
         range_dss14.model                                  # the RangeIdeal object
-        scheduler.scheduled["DSS-14 RangeIdeal"].epochs    # the visible epochs
-        scheduler.scheduled["DSS-14 RangeIdeal"].window    # its start / end / cadence / grid
+        scheduler.scheduled["DSS-14 Range"].epochs         # the visible epochs
+        scheduler.scheduled["DSS-14 Range"].window         # its start / end / cadence / grid
     """
 
     WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -239,8 +236,9 @@ class MeasurementScheduler:
     # ---------------------#
     # region   Exceptions #
     # ---------------------#
-    class UnknownMeasurementTypeError(ValueError):
-        """Raised when the measurement type string is not one the scheduler knows."""
+    # The registry's own errors, so one except clause catches both tools.
+    UnknownMeasurementTypeError = MeasurementRegistry.UnknownMeasurementTypeError
+    DuplicateDatasetError = MeasurementRegistry.DuplicateDatasetError
 
     class RealModelNotSupportedError(NotImplementedError):
         """Raised when a real (TRK-2-34) model is requested: its tracking data cannot be synthesised yet."""
@@ -259,9 +257,6 @@ class MeasurementScheduler:
 
     class MissingTargetError(ValueError):
         """Raised when neither the request nor the scheduler names a target."""
-
-    class DuplicateDatasetError(ValueError):
-        """Raised when an explicit ``dataset_name`` is already scheduled."""
 
     # The measurement models' own error, so one except clause catches both.
     MissingSigmaError = Measurement.MissingSigmaError
@@ -518,6 +513,9 @@ class MeasurementScheduler:
             ``epochs`` grouped into tracking passes.
         file_path : str
             Measurement file on disk.
+        outliers : dict or None
+            Outlier truth returned by :meth:`~scarabaeus.Measurement.add_outliers`
+            when the request injected outliers, otherwise ``None``.
         """
 
         spec: MeasurementSpec
@@ -531,6 +529,7 @@ class MeasurementScheduler:
         visibility_mask: np.ndarray
         passes: list
         file_path: str
+        outliers: dict = None
 
         @property
         def dataset_name(self) -> str:
@@ -562,67 +561,46 @@ class MeasurementScheduler:
     # -------------------------#
     # region   Type registry  #
     # -------------------------#
-    # model class name (the canonical measurement type) -> model class
-    MODEL_CLASSES = {
-        model_cls.__name__: model_cls
-        for model_cls in (
-            RangeIdeal,
-            RangeRateIdeal,
-            DopplerIdeal,
-            DiffOneWayRangeIdeal,
-            CentroidingIdeal,
-            AngularIdeal,
+    # Nothing is tabulated here: the types, their units and observers
+    # all live in MeasurementRegistry. These are views of it, read on access so
+    # that a type registered later is seen.
+    class _RegistryView:
+        """Class attribute computed from :class:`~scarabaeus.MeasurementRegistry` on each access."""
+
+        def __init__(self, read):
+            self._read = read
+            self.__doc__ = read.__doc__
+
+        def __get__(self, instance, owner):
+            return self._read()
+
+    @staticmethod
+    def _simulated_types() -> dict:
+        """Registered name -> :class:`~scarabaeus.MeasurementType` of the simulated models, the ones that can be scheduled."""
+        return {
+            name: entry
+            for name, entry in MeasurementRegistry.all().items()
+            if not entry.real
+        }
+
+    MODEL_CLASSES = _RegistryView(
+        lambda: {n: e.model_class for n, e in MeasurementScheduler._simulated_types().items()}
+    )
+    OBSERVATION_UNITS = _RegistryView(
+        lambda: {n: e.units for n, e in MeasurementScheduler._simulated_types().items()}
+    )
+    RADIOMETRIC_TYPES = _RegistryView(
+        lambda: frozenset(
+            n for n, e in MeasurementScheduler._simulated_types().items()
+            if e.observer == "station"
         )
-    }
-
-    # short spelling (lower case, separators dropped) -> model class name; always an ideal model
-    MEASUREMENT_TYPE_ALIASES = {
-        "range": "RangeIdeal",
-        "rng": "RangeIdeal",
-        "rangerate": "RangeRateIdeal",
-        "rr": "RangeRateIdeal",
-        "doppler": "DopplerIdeal",
-        "dor": "DiffOneWayRangeIdeal",
-        "diffonewayrange": "DiffOneWayRangeIdeal",
-        "deltador": "DiffOneWayRangeIdeal",
-        "centroiding": "CentroidingIdeal",
-        "centroid": "CentroidingIdeal",
-        "opnav": "CentroidingIdeal",
-        "optical": "CentroidingIdeal",
-        "angular": "AngularIdeal",
-        "angles": "AngularIdeal",
-        "radec": "AngularIdeal",
-    }
-
-    # Real TRK-2-34 models -> the ideal model to schedule instead. They are recognised
-    # only to fail clearly: their observable needs per-epoch aux data (ramp table spanning
-    # at most two days, Tc, M2, delays) that nothing synthesises yet (MR 261).
-    REAL_MODEL_SUBSTITUTES = {
-        "DopplerReal": "DopplerIdeal",
-        "SequentialRangingReal": "RangeIdeal",
-    }
-    # short spelling -> real model class name
-    REAL_MODEL_ALIASES = {
-        "seqrange": "SequentialRangingReal",
-        "seqranging": "SequentialRangingReal",
-        "sequentialranging": "SequentialRangingReal",
-    }
-
-    # model class name -> units the file is read back with
-    OBSERVATION_UNITS = {
-        "RangeIdeal": km,
-        "RangeRateIdeal": km / sec,
-        "DopplerIdeal": Hz,
-        "DiffOneWayRangeIdeal": sec,
-        "CentroidingIdeal": None,
-        "AngularIdeal": rad,
-    }
-
-
-    # types whose observer is a ground station
-    RADIOMETRIC_TYPES = frozenset({"RangeIdeal", "RangeRateIdeal", "DopplerIdeal", "DiffOneWayRangeIdeal"})
-    # types whose observer is a camera or a body carrying one
-    OPTICAL_TYPES = frozenset({"CentroidingIdeal", "AngularIdeal"})
+    )
+    OPTICAL_TYPES = _RegistryView(
+        lambda: frozenset(
+            n for n, e in MeasurementScheduler._simulated_types().items()
+            if e.observer in ("camera", "body")
+        )
+    )
 
     # endregion
 
@@ -1477,25 +1455,24 @@ class MeasurementScheduler:
         return EpochArray(et_values[et_values < end_et - tol], sys="TDB")
 
     @classmethod
-    def resolve_measurement_type(cls, measurement_type: str | type) -> str:
-        """Map a measurement type to the class name of the model it builds.
+    def resolve_measurement_type(cls, measurement_type) -> MeasurementType:
+        """Return the registry entry of the model a measurement type builds.
 
-        The explicit form is the model class name (``"RangeIdeal"``,
-        ``"DopplerIdeal"``, ...) or the class itself. The short aliases of
-        :attr:`MEASUREMENT_TYPE_ALIASES` (``"range"``, ``"doppler"``,
-        ``"opnav"``, ...) always mean the Ideal model. Case, spaces, ``-`` and
-        ``_`` are ignored.
+        :meth:`~scarabaeus.MeasurementRegistry.resolve`, which
+        :meth:`~scarabaeus.MeasurementSpec.build` uses too, restricted to
+        what can be simulated. A name therefore names the same model in both.
 
         Parameters
         ----------
-        measurement_type : str or type
-            E.g. ``"DopplerIdeal"``, ``DopplerIdeal``, ``"range"``,
-            ``"Range-Rate"``, ``"opnav"``, ``"RA_DEC"``.
+        measurement_type : str, type or MeasurementType
+            The model class name (``"DopplerIdeal"``), the class
+            (``DopplerIdeal``) or a registry entry.
 
         Returns
         -------
-        str
-            One of :attr:`MODEL_CLASSES`' keys.
+        MeasurementType
+            The entry; ``entry.name`` is the model class name and
+            ``entry.model_class`` the class.
 
         Raises
         ------
@@ -1503,30 +1480,20 @@ class MeasurementScheduler:
             If the type names a Real model (``"DopplerReal"``,
             ``"SequentialRangingReal"``).
         MeasurementScheduler.UnknownMeasurementTypeError
-            If the spelling is not registered.
+            If no model of that name is registered.
         """
-        label = measurement_type.__name__ if isinstance(measurement_type, type) else str(measurement_type)
-        key = re.sub(r"[^a-z0-9]", "", label.strip().lower())
-        class_names = {name.lower(): name for name in cls.MODEL_CLASSES}
-        canonical = class_names.get(key) or cls.MEASUREMENT_TYPE_ALIASES.get(key)
-        if canonical is not None:
-            return canonical
-
-        real_names = {name.lower(): name for name in cls.REAL_MODEL_SUBSTITUTES}
-        real_name = real_names.get(key) or cls.REAL_MODEL_ALIASES.get(key)
-        if real_name is not None:
+        entry = MeasurementRegistry.resolve(measurement_type)
+        if entry.real:
+            # Recognised only to fail clearly: the observable needs per-epoch aux
+            # data that nothing synthesises yet (MR 261).
             raise MeasurementScheduler.RealModelNotSupportedError(
-                f"{real_name} is a Real model, which the scheduler cannot "
+                f"{entry.name} is a Real model, which the scheduler cannot "
                 "simulate yet: its per-epoch TRK-2-34 data (uplink ramp "
                 "table spanning at most 2 days, count time Tc, M2 ratio, station "
-                "delays) are not synthesised. Schedule "
-                f"'{cls.REAL_MODEL_SUBSTITUTES[real_name]}' for simulated data."
+                "delays) are not synthesised. Schedule one of the simulated "
+                f"types instead: {sorted(cls._simulated_types())}."
             )
-        raise MeasurementScheduler.UnknownMeasurementTypeError(
-            f"Unknown measurement type '{label}'. Known types: "
-            f"{sorted(cls.MODEL_CLASSES)} (aliases of the Ideal models: "
-            f"{sorted(cls.MEASUREMENT_TYPE_ALIASES)})."
-        )
+        return entry
 
     @staticmethod
     def resolve_observer(observer: str | GroundStation | Camera | Spacecraft):
@@ -1560,13 +1527,14 @@ class MeasurementScheduler:
         Parameters
         ----------
         measurement_type : str or type
-            Model class name, class or alias accepted by
-            :meth:`resolve_measurement_type`.
+            Model class name or class, as
+            :meth:`resolve_measurement_type` takes it.
         observer : str, GroundStation, Camera or Spacecraft
             Station name or observer object.
         name : str, optional
-            Model name. Defaults to ``"<observer> <class name>"``, e.g.
-            ``"DSS-14 RangeIdeal"``.
+            Model name. Defaults to ``"<observer> <label>"``, e.g.
+            ``"DSS-14 Range"``, the naming rule of
+            :meth:`~scarabaeus.MeasurementRegistry.dataset_name`.
         sigma : ArrayWUnits, optional
             Measurement standard deviation passed to the model.
         **model_kwargs
@@ -1592,23 +1560,23 @@ class MeasurementScheduler:
         MeasurementScheduler.UnsupportedModelArgumentError
             If a keyword in ``model_kwargs`` is not accepted by the class.
         """
-        canonical = cls.resolve_measurement_type(measurement_type)
+        entry = cls.resolve_measurement_type(measurement_type)
         observer = cls.resolve_observer(observer)
-        model_cls = cls.MODEL_CLASSES[canonical]
+        canonical, model_cls = entry.name, entry.model_class
 
-        if canonical in cls.RADIOMETRIC_TYPES and not isinstance(observer, GroundStation):
+        if entry.observer == "station" and not isinstance(observer, GroundStation):
             raise MeasurementScheduler.ObserverTypeError(
                 f"'{canonical}' needs a GroundStation observer (or a station "
                 f"name), got {type(observer).__name__}."
             )
-        if canonical == "CentroidingIdeal" and not isinstance(observer, Camera):
+        if entry.observer == "camera" and not isinstance(observer, Camera):
             raise MeasurementScheduler.ObserverTypeError(
                 f"'{canonical}' needs a Camera observer, got "
                 f"{type(observer).__name__}."
             )
-        if canonical == "AngularIdeal" and isinstance(observer, Camera):
+        if entry.observer == "body" and isinstance(observer, Camera):
             raise MeasurementScheduler.ObserverTypeError(
-                "'AngularIdeal' takes the observing Spacecraft or GroundStation "
+                f"'{canonical}' takes the observing Spacecraft or GroundStation "
                 "as observer, not the Camera; pass the body carrying the camera."
             )
 
@@ -1621,7 +1589,7 @@ class MeasurementScheduler:
             )
 
         if name is None:
-            name = f"{cls._observer_label(observer)} {canonical}"
+            name = entry.dataset_base_name(observer)
 
         # Every ideal model takes (name, <observer>) positionally.
         return model_cls(name, observer, sigma=sigma, **model_kwargs)
@@ -1967,6 +1935,8 @@ class MeasurementScheduler:
         pass_cadence: ArrayWUnits = None,
         pass_duration: ArrayWUnits = None,
         pass_offset: ArrayWUnits = None,
+        outliers=None,
+        outlier_seed: int = None,
         **model_kwargs,
     ) -> MeasurementSpec:
         """Build one measurement model and generate its observations.
@@ -1980,11 +1950,10 @@ class MeasurementScheduler:
         measurement_type : str or type
             Class name of the model to build: ``"RangeIdeal"``,
             ``"RangeRateIdeal"``, ``"DopplerIdeal"``,
-            ``"DiffOneWayRangeIdeal"``, ``"CentroidingIdeal"`` or
-            ``"AngularIdeal"`` (or the class itself). The short aliases of
-            :attr:`MEASUREMENT_TYPE_ALIASES` (``"range"``, ``"doppler"``,
-            ``"opnav"``, ...) always mean the Ideal model. Real models
-            (``"DopplerReal"``, ``"SequentialRangingReal"``) are refused.
+            ``"DiffOneWayRangeIdeal"``, ``"CentroidingIdeal"``,
+            ``"AngularIdeal"`` or ``"CustomMeasurement"``, or the class
+            itself. Real models (``"DopplerReal"``,
+            ``"SequentialRangingReal"``) are refused.
         sigma : ArrayWUnits, optional
             Measurement standard deviation handed to the model.
         start, end : str, float or EpochArray, optional
@@ -1997,20 +1966,26 @@ class MeasurementScheduler:
             Minimum elevation for this request only, an ``ArrayWUnits`` angle
             or a bare number of degrees.
         target : Spacecraft or Body, optional
-            Overrides the scheduler target (the imaged body for OpNav).
+            Overrides the scheduler target (the imaged body for OpNav). An
+            ``observed_target`` in ``model_kwargs`` is the imaged body of an
+            ``"AngularIdeal"`` or ``"CentroidingIdeal"`` and takes the place
+            of both.
         name : str, optional
-            Model name. Defaults to ``"<observer> <class name>"``, e.g.
-            ``"DSS-14 RangeIdeal"``.
+            Model name. Defaults to ``"<observer> <label>"``, e.g.
+            ``"DSS-14 Range"``.
         dataset_name : str, optional
             Dataset label on the returned spec and key in :attr:`scheduled`.
-            Defaults to the model name.
+            Defaults to the model name, with a counter (``"DSS-14 Range 2"``)
+            when that is already scheduled: the naming rule
+            :meth:`~scarabaeus.MeasurementSpec.build` applies to real
+            streams, :meth:`~scarabaeus.MeasurementRegistry.dataset_name`.
         file_name : str, optional
             Measurement file name without extension. Defaults to a slug of
             the dataset name; optical types get an ``opnav_`` prefix so the
             model files them under ``data/measurements/optical``.
         units : Units, optional
-            Units the file is read back with. Defaults to
-            :attr:`OBSERVATION_UNITS` for the type.
+            Units the file is read back with. Defaults to the units of the
+            type in :class:`~scarabaeus.MeasurementRegistry`.
         noisy : bool, optional
             Overrides the scheduler's ``noisy`` flag for this request.
         per_pass_bias : bool, optional
@@ -2042,6 +2017,13 @@ class MeasurementScheduler:
             ``pass_duration`` is one cadence or less).
         pass_offset : ArrayWUnits, optional
             Delay of the first slot after ``start``. Defaults to ``0``.
+        outliers : MeasurementOutliers, dict or iterable of them, optional
+            Outlier populations injected into the file before it is read back
+            (see :meth:`~scarabaeus.Measurement.add_outliers`); they need a
+            ``sigma``. The truth file is written next to the measurement file
+            and kept on the record in :attr:`scheduled`. Defaults to ``None``.
+        outlier_seed : int, optional
+            Seed of the outlier draws. Ignored without ``outliers``.
         **model_kwargs
             Extra constructor arguments of the model class (``meas_bias``,
             ``antenna_name``, ``doppler_transmit_frequency``,
@@ -2058,7 +2040,7 @@ class MeasurementScheduler:
         ------
         MeasurementScheduler.DuplicateDatasetError
             If ``dataset_name`` is given and already in :attr:`scheduled`
-            (a default name is suffixed ``(2)``, ``(3)``, ... instead).
+            (a default name is followed by ``2``, ``3``, ... instead).
         MeasurementScheduler.RealModelNotSupportedError
             If ``measurement_type`` names a Real model.
         MeasurementScheduler.UnknownMeasurementTypeError
@@ -2071,15 +2053,21 @@ class MeasurementScheduler:
         MeasurementScheduler.MissingTargetError
             If the request has no target.
         MeasurementScheduler.MissingSigmaError
-            If noisy observations are requested without a ``sigma``.
+            If noisy observations or outliers are requested without a
+            ``sigma``.
         MeasurementScheduler.NoVisibleEpochsError
             If the observer never sees the target over the window.
         MeasurementScheduler.MeasurementFileNotWrittenError
             If the model wrote no file.
         """
-        canonical = MeasurementScheduler.resolve_measurement_type(measurement_type)
+        entry = MeasurementScheduler.resolve_measurement_type(measurement_type)
+        canonical = entry.name
         observer = MeasurementScheduler.resolve_observer(observer)
-        target = self._resolve_target(target)
+        # An optical model images its observed_target whatever target it is
+        # handed, so that body is the request's target: the visibility and
+        # the record then describe what the model observes.
+        observed_target = model_kwargs.get("observed_target")
+        target = self._resolve_target(target if observed_target is None else observed_target)
         window = self.resolve_window(
             start, end, cadence, pass_gap, weekdays=weekdays, hours=hours,
             passes_per_day=passes_per_day, pass_cadence=pass_cadence,
@@ -2092,7 +2080,7 @@ class MeasurementScheduler:
         )
 
         model = MeasurementScheduler.build_model(
-            canonical, observer, name=name, sigma=sigma, **model_kwargs
+            entry, observer, name=name, sigma=sigma, **model_kwargs
         )
         if noisy and sigma is None:
             raise MeasurementScheduler.MissingSigmaError(
@@ -2100,20 +2088,20 @@ class MeasurementScheduler:
                 "(ArrayWUnits) to draw the noise from; pass sigma=... or schedule "
                 "with noisy=False."
             )
-        if dataset_name is None:
-            # Same sensor scheduled again (another window / cadence): keep both records
-            dataset_name = model.name
-            k = 2
-            while dataset_name in self._scheduled:
-                dataset_name = f"{model.name} ({k})"
-                k += 1
-        elif dataset_name in self._scheduled:
-            raise MeasurementScheduler.DuplicateDatasetError(
-                f"'{dataset_name}' is already scheduled; pick another dataset_name."
+        if outliers is not None and sigma is None:
+            raise MeasurementScheduler.MissingSigmaError(
+                f"'{model.name}': outliers are sized in multiples of the "
+                "measurement 'sigma' (ArrayWUnits); pass sigma=... or schedule "
+                "without outliers."
             )
+        # Same sensor scheduled again (another window / cadence): both records
+        # are kept, the second under a counter. A name given twice is refused.
+        dataset_name = MeasurementRegistry.dataset_name(
+            model.name, self._scheduled, dataset_name
+        )
         if file_name is None:
             file_name = MeasurementScheduler._slug(dataset_name)
-            if canonical in MeasurementScheduler.OPTICAL_TYPES and not any(
+            if entry.observer in ("camera", "body") and not any(
                 kw in file_name for kw in ("opnav", "optical", "centroiding")
             ):
                 file_name = f"opnav_{file_name}"
@@ -2156,10 +2144,17 @@ class MeasurementScheduler:
                 f"'{dataset_name}': {type(model).__name__} wrote no file at "
                 f"'{file_path}'."
             )
+        # Injected into the one file written, in the units the model writes;
+        # the truth is kept on the record
+        outlier_truth = None
+        if outliers is not None:
+            outlier_truth = model.add_outliers(
+                file_path, outliers, meas_name=entry.meas_name, seed=outlier_seed
+            )
         if units is None:
-            units = MeasurementScheduler.OBSERVATION_UNITS[canonical]
+            units = entry.units
         observed = model.observed_measurements(
-            file_name=file_path, meas_name="meas_sim", units=units, frame=self._frame
+            file_name=file_path, meas_name=entry.meas_name, units=units, frame=self._frame
         )
 
         spec = MeasurementSpec(
@@ -2180,6 +2175,7 @@ class MeasurementScheduler:
             visibility_mask=mask,
             passes=passes,
             file_path=file_path,
+            outliers=outlier_truth,
         )
         return spec
 
@@ -2258,7 +2254,7 @@ class MeasurementScheduler:
         observer : str, GroundStation, Camera or Spacecraft
             Station name or observer object.
         measurement_type : str or type
-            Model class name (``"RangeIdeal"``, ...), class or alias (see
+            Model class name (``"RangeIdeal"``, ...) or class (see
             :meth:`schedule`).
         start, end : str, float or EpochArray
             Window bounds (see the class docstring).

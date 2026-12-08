@@ -81,21 +81,25 @@ class nPlateModel:
       in the configuration.
     * ``sref coeffs``: an array of numbers defining the specular reflection coefficient of each plate
       in the configuration.
-    * ``normal vectors``: an array of numerical 3-element arrays defining the components of the normal
-      vector (u vector) for each plate in the configuration. For CK frames, the array defines the
-      normal vector to be rotated by the quaternion derived from its respective C-kernel.
+    * ``normal vectors``: an array of 3-element arrays, the outward normal of each plate: the
+      direction its lit face looks out along. The components are constant and are written in
+      the plate's own frame, which its ``types`` and ``frames`` entries set (see "Frame of each
+      normal" below); they are never inertial. The length does not matter, the normal is
+      normalized before use.
     * ``types``: an array of strings where
 
       * ``"Fixed"`` defines a plate whose normal is constant in the frame given by ``frames``,
         by default the spacecraft body frame. That frame is oriented by the Spacecraft
         ``attitudeMode``; it is not an inertial frame.
-      * ``"CK"`` defines a time-variant plate with associated reference frame defined by a
-        SPICE C-matrix kernel.
+      * ``"CK"`` defines a plate that turns relative to the bus (e.g. an articulated solar
+        array): its frame is oriented at each epoch by its own SPICE C-kernel.
 
     * ``ids``: an array of integers and/or nulls, where
 
       * a null defines a Fixed plate — it has no NAIF integer code.
-      * an integer defines the NAIF ID of a CK plate.
+      * an integer is the CK ID of a CK plate: the ID its C-kernel segments are stored under
+        (what ``ckobj`` or ``ckbrief`` lists), i.e. the ``CLASS_ID`` of the CK frame in the
+        frame kernel.
 
     * ``frames`` (optional): an array of strings, integers and/or nulls giving the frame a Fixed
       plate's normal is constant in, where
@@ -114,6 +118,36 @@ class nPlateModel:
 
     .. note:: The two faces of a double-sided plate share its coefficients. A back face with
        different optical properties is a second, single-sided plate with the opposite normal.
+
+    **Frame of each normal.** Each ``normal vectors`` entry is written in one of three frames:
+
+    * A ``"Fixed"`` plate with a null ``frames`` entry: the spacecraft body (bus) frame, the frame
+      the Spacecraft ``attitudeMode`` turns into the inertial frame. Which frame that is depends
+      on the mode:
+
+      * ``"CK"``: the frame of the spacecraft C-kernel with CK ID ``spice_id * 1000`` (the bus
+        frame of the mission frame kernel, e.g. ``ORX_SPACECRAFT``, -64000, for OSIRIS-REx).
+        Write the normals in the axes that frame kernel defines.
+      * ``"inertialFixedAttitude"``: the frame ``fixedInertialAttitude`` rotates out of; the
+        inertial normal is ``fixedInertialAttitude @ normal``.
+      * ``"nadirPointingSun"``: the axes of that attitude, :math:`-X` toward the Sun, :math:`+Z`
+        along the heliocentric orbit normal and :math:`+Y` completing the triad. A Sun-facing
+        plate has normal ``[-1, 0, 0]``.
+
+    * A ``"Fixed"`` plate with a ``frames`` entry: that SPICE frame. The bus attitude is not used.
+    * A ``"CK"`` plate: the frame its C-kernel orients, the CK frame of its ``ids`` entry (e.g. a
+      solar-array gimbal frame), not the bus frame. The C-kernel may be given relative to the bus
+      frame rather than an inertial one; SPICE then chains through the bus C-kernel, which must
+      be loaded as well.
+
+    A ``"CK"`` plate still needs a normal because the C-kernel gives the orientation of the plate
+    frame, a rotation of all three of its axes, not a single direction. Which direction in that
+    frame the plate face looks along is a convention of the mission frame kernel (the cell side
+    of an array may be :math:`+X` of its frame on one mission and :math:`+Z` on another), so the
+    normal states it. At each epoch the configured normal is rotated out of the plate frame by
+    the transpose of the C-matrix, so ``[1, 0, 0]`` means the face looks along the :math:`+X` axis
+    of the CK frame, whichever way the C-kernel has turned it. The same holds for a ``frames``
+    entry: SPICE orients the frame, the normal picks the direction in it.
 
     .. dropdown:: Following this format, an example plate configuration file looks like:
         :open:
@@ -321,7 +355,11 @@ class nPlateModel:
     @property
     def normals(self) -> list[np.ndarray]:
         """
-        The normal vectors of each plate in the N-plate model.
+        The configured outward normal of each plate in the N-plate model, in
+        the plate's own frame: the spacecraft body frame for a Fixed plate
+        with no ``frames`` entry, that SPICE frame for a Fixed plate with one,
+        and the CK frame of its ``ids`` entry for a CK plate (see the class
+        Notes). :meth:`get_all_normals` returns them at an epoch.
         """
         return self._normals
 
@@ -340,9 +378,10 @@ class nPlateModel:
         """
         The type of each plate in the N-plate model. Either:
 
-        * ``'Fixed'``, representing a static plate.
-        * ``'CK'``, representing a time-variant plate, with reference frame
-          defined by a SPICE C-matrix kernel.
+        * ``'Fixed'``, a plate whose normal is constant in the spacecraft
+          body frame, or in the SPICE frame of its ``frames`` entry.
+        * ``'CK'``, a plate whose normal is constant in its own CK frame,
+          which its SPICE C-kernel turns relative to the bus.
         """
         return self._plate_types
 
@@ -367,7 +406,8 @@ class nPlateModel:
         """
         The NAIF integer code for each plate in the N-plate model. Fixed type plates have no
         associated ID, therefore all plate ID's of the respective type are ``None``. All
-        CK type plate ID's are given as ``int``.
+        CK type plate ID's are given as ``int``: the CK ID the plate's C-kernel segments are
+        stored under, whose frame the plate's normal is written in.
         """
         return self._ck_ids
 

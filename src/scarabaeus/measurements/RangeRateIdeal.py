@@ -10,7 +10,6 @@ from scarabaeus import (
     EpochArray,
     Spacecraft,
     Instrument,
-    Noise,
     StateDefinition,
 )
 
@@ -137,6 +136,9 @@ class RangeRateIdeal(Measurement):
             observed_meas=obs_quantities_rangerate,
         )
     """
+
+    # Units of the computed range rate and of the files the model writes
+    _MEAS_UNITS = km / sec
 
     # --------------------#
     # region Constructor #
@@ -309,10 +311,9 @@ class RangeRateIdeal(Measurement):
 
             # Add noise if requested
             if noisy:
-                range_rate_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma.values,
-                    units=self.sigma.units,
+                range_rate_meas += ArrayWUnits(
+                    self._measurement_noise(range_rate_meas.units),
+                    range_rate_meas.units,
                 )
             meas_list.append(range_rate_meas)  # list of AWU measurements
 

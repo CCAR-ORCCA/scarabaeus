@@ -29,6 +29,7 @@ from scipy.integrate import solve_ivp
 
 from tqdm import tqdm
 
+from scarabaeus.utils.SCBPolynomial import SCBPolynomial
 from scarabaeus.utils.Serialization import (
     owner_to_dict,
     owner_from_dict,
@@ -41,6 +42,8 @@ from scarabaeus.utils.Serialization import (
 # ----------------------------#
 
 kg, km, sec, unitless = Units.get_units(["kg", "km", "sec", "unitless"])
+
+
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 
@@ -98,6 +101,19 @@ class Propagator:
         Frame in which dynamics are evaluated. Defaults to J2000 if ``None``.
     atol, rtol : float, optional
         Absolute/relative tolerances for the numerical integrator.
+    max_step : float, optional
+        Longest step, in seconds, that ``"DOP853"`` may take. Defaults to
+        ``None``: no limit, so the integrator picks its steps from the
+        tolerances alone.
+
+        Output epochs are interpolated from the dense output of the steps that
+        cover them, and those steps depend on where the propagation ends. So
+        the same initial state can give slightly different states at the same
+        epoch for different spans (e.g. a fraction of a mm to ~1 cm over a
+        week of interplanetary cruise at the default tolerances). Capping the
+        step at about the output spacing keeps those differences at the
+        integrator's local error, at the cost of more steps. Not supported
+        with ``integrator="IAS15"``.
     integrator : str, optional
         Integration scheme identifier (e.g. ``"DOP853"``).
     n_densifier : int, optional
@@ -145,6 +161,42 @@ class Propagator:
         If True, displays integration progress bar in the terminal. Defaults to ``True``.
     copy_force_models : bool, optional
         If True, creates deep copies of the provided force models to avoid side effects.
+    backward : bool, optional
+        If True, integrate backward in time. Defaults to ``False``.
+    integration_centers : dict, optional
+        Bodies to integrate relative to another propagated body, as
+        ``{body: center}``; bodies or SPICE IDs are accepted on both sides.
+        Both must have their position and velocity propagated, in the same
+        units, and a center may itself be integrated relative to a third body.
+        Defaults to ``None``: every body is integrated relative to the
+        propagation origin.
+
+        The state, its history and the STM stay referred to the propagation
+        origin; only the coordinates handed to the integrator change. An
+        orbiter a thousand km from a body a few AU from the origin carries a
+        heliocentric position whose last bit is a few cm, about
+        :math:`10^{-10}` of the orbit, and the forces of the nearby body inherit
+        that rounding as noise. At tight tolerances the step-size control then
+        chases the noise instead of the dynamics. Integrated relative to the
+        nearby body, the orbit keeps its full precision: the relative position
+        is carried as the integration variable, and the force models get the
+        digits the heliocentric position cannot hold through a position
+        residual in their state (see
+        :meth:`~scarabaeus.DynamicModel._relative_position`).
+
+        The STM is integrated in the same coordinates, rows and columns, and
+        :attr:`integrated_STM` returns it as integrated. Its coupling block,
+        the relative orbit's sensitivity to the center's initial state, is
+        then a variable of the integration, driven by the tidal gradient of
+        the distant bodies across the relative orbit, which the dynamics
+        matrix evaluates without summing the center's attraction against its
+        negative. Referred to the origin, as :attr:`STM` returns it, that block
+        is the difference of two sensitivities that agree to a part in
+        :math:`10^{12}`, so only :attr:`integrated_STM` keeps its digits.
+        Likewise :attr:`integrated_state` returns the states as integrated,
+        and an arc continuing another in the same coordinates starts from
+        that arc's last state and STM through :attr:`integrated_state0` and
+        :attr:`integrated_STM0`, without the round trip through the origin.
 
     See Also
     --------
@@ -195,8 +247,19 @@ class Propagator:
 
     class MissingScaleFactorModelError(ValueError):
         """Raised when the state holds a force-model scale factor
-        (``eta_srp``, ``eta_thermal``, ``eta_antenna``) but no force model
-        applies it, so it would be estimated with a zero partial."""
+        (``eta_srp``, ``eta_thermal``, ``eta_antenna``, numbered or not) but
+        no force model applies it, so it would be estimated with a zero
+        partial."""
+
+    class IntegrationCenterError(ValueError):
+        """Raised when ``integration_centers`` names a body, or a center,
+        whose position and velocity are not both propagated, or closes a
+        cycle."""
+
+    class DuplicateNumberedParameterError(ValueError):
+        """Raised when the state holds two active numbered versions of one
+        force-model parameter for the same owner (``eta_srp1`` and
+        ``eta_srp2``): the force model reads a single one."""
 
     #: Scale factors in the state and the force-model modes that apply them.
     _SCALE_FACTOR_MODELS = {
@@ -224,9 +287,14 @@ class Propagator:
         display_progress: bool = True,
         copy_force_models: bool = True,
         backward: bool = False,
+        integration_centers: Optional[dict] = None,
+        max_step: Optional[float] = None,
     ):
         # store base objects / copies
         self._primary_body = primary_body
+        self._integration_centers = self._normalize_integration_centers(
+            integration_centers
+        )
         self._prop_origin = state_vector.origin
 
         self._full_state_vector_original_frames = copy.deepcopy(state_vector)
@@ -285,6 +353,7 @@ class Propagator:
         # Numerics
         self._atol = atol
         self._rtol = rtol
+        self._max_step = self._validate_max_step(max_step)
         self._integrator = integrator
         # Whether the caller named a value, as opposed to taking the default.
         # An impossible combination is an error when it was asked for and a
@@ -299,9 +368,18 @@ class Propagator:
         # property is documented as returning None otherwise, so it has to
         # exist either way.
         self._STM = None
+        self._integrated_STM = None
+        self._integrated_state = None
+        # (W0, T) from the integrated_STM0 setter: the initial STM in the
+        # integrated coordinates and the transform T those were.
+        self._integrated_STM0 = None
+        # (z0, T) from the integrated_state0 setter, likewise for the state.
+        self._integrated_state0 = None
 
-        # (name, spice_id) of state components carried through this arc without
-        # acting on it; see reinitialize(dormant_parameters=...).
+        # (name, spice_id) of state components carried through this arc, as
+        # given to reinitialize(dormant_parameters=...), and those of them that
+        # do not act on it (see _dormant_among).
+        self._carried_parameters = frozenset()
         self._dormant_parameters = frozenset()
 
         # Force models: normalize to list and initialize all
@@ -370,7 +448,6 @@ class Propagator:
             (init_size, self._reduced_state_vector.size + self._STM0.size)
         )
         self._As = np.zeros((0, n_state, n_state))
-        self._As_list = []
         self._times = np.zeros((init_size, 1))
 
         # initial condition (state + STM)
@@ -382,6 +459,7 @@ class Propagator:
         self._state_units, self._state_frames = (
             self._accumulate_and_save_units_and_frames()
         )
+        self._fm_aliases = self._numbered_aliases()
         self._STM_units = self._accumulate_and_save_stm_units()
         self._STM_frame = self._accumulate_and_save_frame_ratios()
 
@@ -457,9 +535,8 @@ class Propagator:
             ``eta_thermal`` needs ``"ThermalRadiation"`` and ``eta_antenna`` needs
             ``"AntennaRadiationPressure"``.
         ValueError
-            If a force model enables ``"ThreeBodyGravity"`` with an empty
-            ``third_bodies`` list, or with the propagation origin among its third
-            bodies.
+            If a force model enables ``"ThreeBodyGravity"`` with the propagation
+            origin among its third bodies.
         TypeError
             If mass is modeled as dynamic but ``primary_body`` is not a
             :class:`~scarabaeus.Spacecraft`.
@@ -482,17 +559,18 @@ class Propagator:
             for mode in getattr(fm, "dynamics_mode_list", [])
         }
         for param, modes in self._SCALE_FACTOR_MODELS.items():
-            in_state = any(
-                entry[0] == param
+            in_state = [
+                entry[0]
+                for entry in components
+                if StateDefinition.numbered_base_name(entry[0]) == param
                 and (entry[0], getattr(entry[-1], "spice_id", None))
                 not in self._dormant_parameters
-                for entry in components
-            )
+            ]
             if in_state and not active_modes.intersection(modes):
                 raise self.MissingScaleFactorModelError(
-                    f"Invalid configuration: '{param}' is present in the state "
-                    f"vector, but no model applying it is enabled (expected "
-                    f"{' or '.join(repr(m) for m in modes)})."
+                    f"Invalid configuration: '{in_state[0]}' is present in the "
+                    f"state vector, but no model applying it is enabled "
+                    f"(expected {' or '.join(repr(m) for m in modes)})."
                 )
 
         # Time span: tspan[0] must match state epoch
@@ -527,7 +605,9 @@ class Propagator:
         #    "must be equal to the epoch of the initial state."
         # )
 
-        # Third-body: require point masses & exclude origin
+        # Third-body: exclude origin. The third_bodies list may be empty: the
+        # model is also enabled for the celestial bodies integrated in the
+        # state, which attract without being listed.
         origin_name = getattr(self._prop_origin, "name", None)
         origin_name_low = origin_name.lower() if origin_name else None
 
@@ -535,12 +615,6 @@ class Propagator:
             modes = getattr(fm, "dynamics_mode_list", [])
             if "ThreeBodyGravity" in modes:
                 third_bodies = getattr(fm, "third_bodies", []) or []
-
-                if not third_bodies:
-                    raise ValueError(
-                        "Invalid configuration: 'ThreeBodyGravity' is enabled in a ForceModel "
-                        "but its 'third_bodies' list is empty."
-                    )
 
                 if origin_name_low is not None:
                     pm_names_low = []
@@ -566,26 +640,31 @@ class Propagator:
 
     def _convert_to_base_frame(self):
         """
-        Converts all components of the state vector to the base frame before propagation.
-        Stores the original frames for restoring later.
+        Converts the position and velocity components of the state vector to the
+        base frame and to km and km/s before propagation, each body's pair
+        together
+        (:meth:`~scarabaeus.StateArray.convert_components_frames`).
+        The dynamics work on the raw values in km and km/s, so a state given in
+        other units (m and m/s, say) is converted here rather than read as km.
+        Stores every component's original frame and units for restoring later.
         """
-        self._original_frames = {}  # Dictionary to store original frames
-        converted_state = []  # New state vector after frame conversion
+        components = list(self._full_state_vector.state)
 
-        for i, param in enumerate(self._full_state_vector.state):
-            name, size, est_type, dyn_type, body, awf = param  # Unpack state component
+        # Store the original frames and units, for restoring later
+        self._original_frames = {i: c[5].frame for i, c in enumerate(components)}
+        self._original_units = {i: c[5].quantity.units for i, c in enumerate(components)}
 
-            # Store the original frame
-            self._original_frames[i] = awf.frame
-
-            # Convert only if the frame is different from base_frame
-            if name == "position" or name == "velocity":
-                if awf.frame:
-                    if awf.frame.name != self._base_frame.name:
-                        awf.convert_to(self._base_frame, self._t0)
-
-            # Append the converted state component to the new list
-            converted_state.append((name, size, est_type, dyn_type, body, awf))
+        # Position and velocity go to the base frame together, so a state given in
+        # a rotating frame keeps the frame-rotation term in its velocity
+        converted_state = StateArray.convert_components_frames(
+            components,
+            [self._base_frame] * len(components),
+            self._t0,
+            self._full_state_vector.origin,
+        )
+        converted_state = Propagator._pos_vel_in_units(
+            converted_state, lambda i, name: km if name == "position" else km / sec
+        )
 
         # Reinitialize the state vector with the converted components
         self._full_state_vector = StateArray(
@@ -593,6 +672,10 @@ class Propagator:
             origin=self._full_state_vector.origin,
             state=StateDefinition.from_components(converted_state),
         )
+
+    def _original_units_of(self, i, name):
+        """The units component ``i`` was given in, or ``None`` if not recorded."""
+        return getattr(self, "_original_units", {}).get(i)
 
     def _accumulate_and_save_units_and_frames(self):
         """
@@ -675,12 +758,17 @@ class Propagator:
             pass
 
         for owner in (body, self._primary_body):
-            spans = getattr(owner, "_mass_profiles_tspan", None)
-            if not spans:
+            history = getattr(owner, "mass_history", None)
+            if not history:
                 continue
-            span = np.asarray(spans[-1], dtype=float).ravel()
+            (t_start, t_end), _ = history[-1]
+            t_mid = 0.5 * (t_start + t_end)
+            if not np.isfinite(t_mid):
+                # a profile recorded without a span covers every epoch, so the
+                # first query already had a mass to work with
+                continue
             try:
-                return _query(0.5 * (float(span[0]) + float(span[-1])))
+                return _query(t_mid)
             except Exception:
                 continue
 
@@ -795,7 +883,8 @@ class Propagator:
                 if (param[0], param_sid) in self._dormant_parameters:
                     continue
                 partial_name = (
-                    f"{name_dot}@{dot_sid}_by_{param[0]}@{param_sid}"
+                    f"{self._force_model_name(name_dot, dot_sid)}@{dot_sid}_by_"
+                    f"{self._force_model_name(param[0], param_sid)}@{param_sid}"
                 )
 
                 partial = self._probe_partial_units(
@@ -1178,6 +1267,40 @@ class Propagator:
     def rtol(self, value: float) -> None:
         self._rtol = float(value)
 
+    @property
+    def max_step(self) -> float | None:
+        """
+        Longest integration step in seconds, or ``None`` for no limit. Settable.
+
+        :base: Propagator
+        :type: float or None
+        """
+        return self._max_step
+
+    @max_step.setter
+    def max_step(self, value: float | None) -> None:
+        # Like the tolerances, only read by the integrator call.
+        self._max_step = self._validate_max_step(value)
+
+    @staticmethod
+    def _validate_max_step(value) -> float | None:
+        if value is None:
+            return None
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise TypeError(
+                f"max_step must be a number of seconds or None, got {value!r}"
+            ) from None
+        if not value > 0:
+            raise ValueError(f"max_step must be positive, got {value}")
+        return value
+
+    @property
+    def _solve_ivp_max_step(self) -> float:
+        # solve_ivp's own default is no limit
+        return numpy.inf if self._max_step is None else self._max_step
+
     @classmethod
     def _validate_densifier(cls, n_densifier) -> int:
         """Check ``n_densifier`` is a whole number of at least 1 and return it."""
@@ -1342,11 +1465,18 @@ class Propagator:
     @property
     def As(self) -> numpy.ndarray:
         """
-        Dynamic Matrices of the propagated state.
+        Dynamics matrices :math:`A(t_k) = \\partial \\dot{x} / \\partial x` of the
+        full state, one per output epoch, shape ``(n_epochs, n, n)``.
+
+        Evaluated on first access from the propagated trajectory, so the
+        propagation itself stores no matrices. Empty unless the STM was
+        propagated.
 
         :base: Propagator
         :type: np.ndarray
         """
+        if self._As is None:
+            self._As = self._dynamics_matrices()
         return self._As
 
     @property
@@ -1378,6 +1508,204 @@ class Propagator:
         :type: np.ndarray
         """
         return self._STM
+
+    @property
+    def integrated_STM(self) -> ArrayWFrame | None:
+        """
+        State Transition Matrix in the coordinates it was integrated in.
+
+        With ``integration_centers`` the integrator carries
+        :math:`W = T \\Phi T^{-1}`, the STM of the state with each body in
+        ``integration_centers`` referred to its center, rows and columns (see
+        the ``integration_centers`` argument). Its coupling block, a relative
+        orbit's sensitivity to its center's initial state, holds digits that
+        :attr:`STM`, the same matrix referred to the origin, cannot: there it
+        is the difference of two sensitivities that agree to a part in
+        :math:`10^{12}`. Without ``integration_centers`` this is :attr:`STM`.
+        Its first row is :attr:`integrated_STM0`.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        return self._integrated_STM
+
+    @property
+    def integrated_state(self) -> ArrayWFrame | None:
+        """
+        State array in the coordinates it was integrated in, laid out as
+        :attr:`state`.
+
+        With ``integration_centers`` the integrator carries :math:`z = T y`,
+        each body in ``integration_centers`` referred to its center (see
+        :meth:`integration_transform`). A relative orbit keeps digits there
+        that :attr:`state`, the same states referred to the origin, rounds
+        away: referred to the origin, an orbiter's position is its offset
+        from the center plus the center's distance from the origin, held to
+        the precision of that distance. Static entries are those of
+        :attr:`state`. Without ``integration_centers`` this is :attr:`state`.
+        Its first row is :attr:`integrated_state0`.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        return self._integrated_state
+
+    @property
+    def integrated_STM0(self) -> numpy.ndarray:
+        """
+        The initial STM in the integrated coordinates, flattened like
+        :attr:`STM0`.
+
+        With ``integration_centers`` this is :math:`W_0 = T \\Phi_0 T^{-1}`
+        (see :meth:`integration_transform`); without, it is :attr:`STM0`.
+        Setting it starts the integration from :math:`W_0` as given and sets
+        :attr:`STM0` to :math:`T^{-1} W_0 T`. Formed from :attr:`STM0`
+        instead, :math:`W_0` would lack the digits :attr:`STM0` cannot hold
+        (see :attr:`integrated_STM`), so an arc that continues another in the
+        same coordinates starts from that arc's last :attr:`integrated_STM`
+        through this setter. The value set holds until :attr:`STM0` is set
+        again (:meth:`reinitialize` or its setter) or the integrated
+        coordinates change; :attr:`STM0` then rules. ``None`` sets the
+        identity.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        W0 = self._integrated_STM0_seed()
+        if W0 is not None:
+            return W0.reshape(-1).copy()
+        n = self._full_state_vector.size
+        W0 = self._STM0.reshape(n, n).copy()
+        return self._center_columns(self._center_rows(W0, True)).reshape(-1)
+
+    @integrated_STM0.setter
+    def integrated_STM0(self, value: numpy.ndarray | None) -> None:
+        """Flattened or square; ``None`` sets the identity."""
+        n = self._full_state_vector.size
+        if value is None:
+            W0 = np.identity(n)
+        else:
+            W0 = np.array(value, dtype=float).reshape(n, n)
+        self._integrated_STM0 = (W0, self.integration_transform())
+        Phi0 = self._uncenter_columns(self._uncenter_rows(W0.copy(), True))
+        self._STM0 = Phi0.reshape(n**2)
+        self._reset_integration_state()
+
+    @property
+    def integrated_state0(self) -> numpy.ndarray:
+        """
+        The initial state in the integrated coordinates, laid out as the full
+        state.
+
+        With ``integration_centers`` this is :math:`z_0 = T y_0`, from the
+        initial state :math:`y_0` of :attr:`full_state_vector` (see
+        :meth:`integration_transform`); without, it is :math:`y_0`. Setting
+        it starts the integration from :math:`z_0` as given. Formed from
+        :math:`y_0` instead, :math:`z_0` would lack the digits :math:`y_0`
+        cannot hold (see :attr:`integrated_state`), so an arc that continues
+        another in the same coordinates starts from that arc's last
+        :attr:`integrated_state` through this setter. :attr:`full_state_vector`
+        is left as it is, holding the same state referred to the origin to
+        the precision that allows; the first row of :attr:`state` is then
+        :math:`T^{-1} z_0`. Only the dynamic entries are integrated: static
+        ones keep the values of :attr:`full_state_vector`. The value set
+        holds until a new initial state is given (:meth:`reinitialize` with
+        ``state_vector``) or the integrated coordinates change; ``None``
+        clears it.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        z0 = self._integrated_state0_seed()
+        if z0 is not None:
+            return z0.copy()
+        y0 = numpy.array(self._full_state_vector.values0.values, dtype=float)
+        return self._center_rows(y0.reshape(-1), True)
+
+    @integrated_state0.setter
+    def integrated_state0(self, value: numpy.ndarray | None) -> None:
+        """Laid out as the full state; ``None`` clears it."""
+        if value is None:
+            self._integrated_state0 = None
+            return
+        z0 = numpy.array(value, dtype=float).reshape(-1)
+        if z0.size != self._full_state_vector.size:
+            raise ValueError(
+                f"integrated_state0 has {z0.size} entries; the full state has "
+                f"{self._full_state_vector.size}."
+            )
+        self._integrated_state0 = (z0, self.integration_transform())
+
+    def integration_transform(self, inverse: bool = False) -> numpy.ndarray:
+        """
+        The matrix :math:`T` taking the full state referred to the origin to
+        the integrated coordinates, :math:`z = T y`.
+
+        Its entries are 0 and :math:`\\pm 1`: each body in
+        ``integration_centers`` has its center's position and velocity
+        subtracted. Without ``integration_centers`` it is the identity.
+
+        Parameters
+        ----------
+        inverse : bool, optional
+            Return :math:`T^{-1}` instead. Default False.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(n, n)``, with ``n`` the full state size; a new array.
+        """
+        eye = np.identity(self._full_state_vector.size)
+        if inverse:
+            return self._uncenter_rows(eye, True)
+        return self._center_rows(eye, True)
+
+    def _integrated_STM0_seed(self) -> numpy.ndarray | None:
+        """
+        The ``(n, n)`` matrix last given to :attr:`integrated_STM0`, while
+        the integrated coordinates are still the ones it was given in;
+        otherwise None.
+        """
+        if self._integrated_STM0 is None:
+            return None
+        W0, T = self._integrated_STM0
+        if not np.array_equal(T, self.integration_transform()):
+            return None
+        return W0
+
+    def _integrated_state0_seed(self) -> numpy.ndarray | None:
+        """
+        The full-layout vector last given to :attr:`integrated_state0`, while
+        the integrated coordinates are still the ones it was given in;
+        otherwise None.
+        """
+        if self._integrated_state0 is None:
+            return None
+        z0, T = self._integrated_state0
+        if not np.array_equal(T, self.integration_transform()):
+            return None
+        return z0
+
+    @property
+    def integration_centers(self) -> dict:
+        """
+        Bodies integrated relative to another propagated body.
+
+        ``{spice_id: center_spice_id}``, a copy, empty when every body is
+        integrated relative to the propagation origin. It is accepted back by
+        the ``integration_centers`` argument, so a propagator rebuilt from this
+        one's settings integrates in the same coordinates.
+
+        :base: Propagator
+        :type: dict
+        """
+        return dict(self._integration_centers)
+
+    @integration_centers.setter
+    def integration_centers(self, value: dict | None) -> None:
+        """Shorthand for ``reinitialize(integration_centers=value)``; ``None``
+        clears the centers, as at construction."""
+        self.reinitialize(integration_centers={} if value is None else value)
 
     @property
     def propagated_state_array(self) -> StateArray:
@@ -1438,7 +1766,8 @@ class Propagator:
 
     def _convert_to_original_frames(self, propagated_state):
         """
-        Converts the propagated state back to the original frames.
+        Converts the position and velocity components of the propagated state back
+        to their original frames and units, each body's pair together.
 
         Parameters
         ----------
@@ -1450,19 +1779,14 @@ class Propagator:
         StateArray
             A new state array with components converted back to their original frames.
         """
-        restored_state = []
-        for i, param in enumerate(propagated_state.state):
-            name, size, est_type, dyn_type, body, awf = param
-
-            # Get the original frame
-            original_frame = self._original_frames.get(i, self._base_frame)
-
-            # Convert back only if needed
-            if name == "position" or name == "velocity":
-                if awf.frame != original_frame:
-                    awf.convert_to(original_frame, self._t0)
-
-            restored_state.append((name, size, est_type, dyn_type, body, awf))
+        components = list(propagated_state.state)
+        restored_state = StateArray.convert_components_frames(
+            components,
+            [self._original_frames.get(i, self._base_frame) for i in range(len(components))],
+            propagated_state.epoch,
+            self._prop_origin,
+        )
+        restored_state = Propagator._pos_vel_in_units(restored_state, self._original_units_of)
 
         # Reinitialize a new state vector with restored components
         return StateArray(
@@ -1614,7 +1938,17 @@ class Propagator:
                 )
             else:
                 self._dyn_plan.append(
-                    ("param", s, e, pos_s, pos_e, pos_unit, fm, body, name)
+                    (
+                        "param",
+                        s,
+                        e,
+                        pos_s,
+                        pos_e,
+                        pos_unit,
+                        fm,
+                        body,
+                        self._force_model_name(name, sid),
+                    )
                 )
 
         # STM plan — one row-block entry per dynamic state_dot of the full state.
@@ -1644,7 +1978,10 @@ class Propagator:
                     continue
                 col_s, col_e = indices_map.get((var_name, var_sid), (None, None))
                 if None not in (col_s, col_e):
-                    pname = f"{dot_name}@{dot_sid}_by_{var_name}@{var_sid}"
+                    pname = (
+                        f"{self._force_model_name(dot_name, dot_sid)}@{dot_sid}_by_"
+                        f"{self._force_model_name(var_name, var_sid)}@{var_sid}"
+                    )
                     col_entries.append((pname, col_s, col_e))
             self._stm_plan.append(
                 (row_s, row_e, pos_s, pos_e, pos_unit, fm, dot_body, col_entries)
@@ -1656,6 +1993,354 @@ class Propagator:
         # Cache env-var flag so ode() doesn't hit os.environ every step
         self._check_partials = os.environ.get("check_force_model_partials") == "TRUE"
 
+        # Partials-check plan — each force model is checked at the position of
+        # the body it propagates: (fm, pos_s, pos_e, pos_unit, body).
+        self._check_plan = [
+            (entry[6], entry[3], entry[4], entry[5], entry[7])
+            for entry in self._dyn_plan
+            if entry[0] == "acceleration" and entry[6] is not None
+        ]
+
+        # Bodies integrated relative to another propagated body
+        self._center_plan = self._build_center_plan(reduced_indices_map, indices_map)
+        self._translation_plan = self._build_translation_plan(
+            reduced_indices_map, indices_map, indices_dot_map
+        )
+
+    def _dormant_among(self, carried: frozenset) -> frozenset:
+        """
+        The carried parameters that do not act on this arc.
+
+        A carried parameter is dormant, with one exception. A force that acts
+        on this arc is scaled by its scale factor whether or not the arc
+        declares it, so a carried ``eta_srp``, ``eta_thermal`` or
+        ``eta_antenna`` whose model is enabled for its spacecraft is not
+        dormant: holding it constant while the force ran at another value
+        would propagate an arc inconsistent with the estimate on either side.
+
+        The scale factor stays dormant when the arc declares one of its own
+        for the same spacecraft (``eta_srp2`` on an arc ``eta_srp1`` is carried
+        through), or when several carried ones share the base name, since the
+        model reads a single value.
+
+        Parameters
+        ----------
+        carried : frozenset
+            ``(name, spice_id)`` of the components carried through this arc.
+
+        Returns
+        -------
+        frozenset
+            The ``(name, spice_id)`` of the dormant ones.
+        """
+        if not carried:
+            return frozenset()
+
+        modes_of = {}
+        for fm in self._force_models:
+            primary = getattr(fm, "primary_body", None) or getattr(
+                fm, "main_spacecraft", None
+            )
+            modes_of.setdefault(getattr(primary, "spice_id", None), set()).update(
+                getattr(fm, "dynamics_mode_list", [])
+            )
+
+        # Scale factors in the state, per (base name, owner): those the arc
+        # declares and those carried through it.
+        declared = set()
+        candidates = {}
+        for entry in self._full_state_vector.state_definition:
+            name = entry[0]
+            sid = getattr(entry[-1], "spice_id", None)
+            base = StateDefinition.numbered_base_name(name)
+            if base not in self._SCALE_FACTOR_MODELS:
+                continue
+            if (name, sid) in carried:
+                candidates.setdefault((base, sid), []).append((name, sid))
+            else:
+                declared.add((base, sid))
+
+        acting = {
+            keys[0]
+            for (base, sid), keys in candidates.items()
+            if len(keys) == 1
+            and (base, sid) not in declared
+            and modes_of.get(sid, set()).intersection(self._SCALE_FACTOR_MODELS[base])
+        }
+        return frozenset(carried) - acting
+
+    @classmethod
+    def _normalize_integration_centers(cls, integration_centers) -> dict:
+        """
+        ``integration_centers`` keyed and valued by SPICE ID.
+
+        Parameters
+        ----------
+        integration_centers : dict or None
+            ``{body: center}``, bodies or SPICE IDs on either side.
+
+        Returns
+        -------
+        dict
+            ``{spice_id: center_spice_id}``; empty for ``None``.
+        """
+        if integration_centers is None:
+            return {}
+        if not isinstance(integration_centers, dict):
+            raise cls.IntegrationCenterError(
+                "integration_centers must be a dict {body: center}, got "
+                f"{type(integration_centers).__name__}."
+            )
+        return {
+            getattr(body, "spice_id", body): getattr(center, "spice_id", center)
+            for body, center in integration_centers.items()
+        }
+
+    def _build_center_plan(self, reduced_indices_map, indices_map) -> list:
+        """
+        Rows to difference for the bodies integrated relative to a center.
+
+        The integrator works on :math:`z = T y`, where :math:`y` is the state
+        referred to the propagation origin and :math:`T` replaces the position
+        and velocity of each body in ``integration_centers`` by their values
+        relative to its center. :math:`T` is unit lower triangular once the
+        bodies are ordered by their depth in the chain of centers, so both it
+        and its inverse are applied exactly as row differences and sums.
+
+        Parameters
+        ----------
+        reduced_indices_map, indices_map : dict
+            ``(name, spice_id) -> (start, end)`` in the reduced and the full
+            state.
+
+        Returns
+        -------
+        list of tuple
+            ``(spice_id, center_spice_id, reduced_pairs, full_pairs)``, centers
+            before the bodies integrated relative to them. Each ``pairs`` is
+            ``((position_body, position_center), (velocity_body,
+            velocity_center))`` as slices.
+        """
+        centers = self._integration_centers
+        if not centers:
+            return []
+
+        plan = []
+        for sid, center_sid in centers.items():
+            # Depth in the chain of centers, which has to end at a body
+            # integrated relative to the propagation origin.
+            chain = [sid]
+            while chain[-1] in centers:
+                if centers[chain[-1]] in chain:
+                    raise self.IntegrationCenterError(
+                        f"integration_centers closes a cycle through {chain}: a "
+                        "body cannot be integrated relative to itself or to a "
+                        "body integrated relative to it."
+                    )
+                chain.append(centers[chain[-1]])
+
+            reduced_pairs, full_pairs = [], []
+            for name in ("position", "velocity"):
+                for key in ((name, sid), (name, center_sid)):
+                    if key not in reduced_indices_map or key not in indices_map:
+                        raise self.IntegrationCenterError(
+                            f"integration_centers pairs {sid} with {center_sid}, "
+                            f"but the {name} of {key[1]} is not propagated."
+                        )
+                reduced_pairs.append(tuple(
+                    slice(*reduced_indices_map[(name, s_id)]) for s_id in (sid, center_sid)
+                ))
+                full_pairs.append(tuple(
+                    slice(*indices_map[(name, s_id)]) for s_id in (sid, center_sid)
+                ))
+            plan.append((len(chain), sid, center_sid, tuple(reduced_pairs), tuple(full_pairs)))
+
+        plan.sort(key=lambda entry: entry[0])
+        return [entry[1:] for entry in plan]
+
+    def _build_translation_plan(
+        self, reduced_indices_map, indices_map, indices_dot_map
+    ) -> list:
+        """
+        Blocks of :math:`A T^{-1}` that :meth:`ode` evaluates in one piece.
+
+        A column of :math:`A T^{-1}` belonging to the position of a center
+        :math:`k` is the sum of the columns of :math:`A` belonging to the
+        positions of :math:`k` and of every body integrated relative to it,
+        directly or down a chain of centers: the sensitivity to a common
+        translation of the lot. In the acceleration rows of those same bodies
+        the sum cancels the attraction of every body that moves along, so it
+        is evaluated as the translation partial of the force model
+        (:meth:`~scarabaeus.ForceModelTranslation._compute_total_acceleration_partial_by_translation`),
+        in which those terms are left out, instead of being summed. Summed,
+        the center's gradient at a close orbiter would cancel against its
+        negative and leave only a few correct digits of the distant bodies'
+        tidal gradient, which drives the coupling block of :math:`W`.
+
+        Parameters
+        ----------
+        reduced_indices_map, indices_map, indices_dot_map : dict
+            ``(name, spice_id) -> (start, end)`` in the reduced state, the
+            full state and the full state derivative.
+
+        Returns
+        -------
+        list of tuple
+            ``(acceleration_rows, center_position_columns, position, unit, fm,
+            body, translated)`` per center and per body translated with it
+            whose acceleration is integrated: the block's slices in the full
+            state derivative and the full state, the body's position slice in
+            the reduced state and its unit, its force model and the body, and
+            the SPICE IDs of the bodies translated together.
+        """
+        centers = self._integration_centers
+        if not centers:
+            return []
+
+        def passes_through(sid, center_sid):
+            while sid in centers:
+                sid = centers[sid]
+                if sid == center_sid:
+                    return True
+            return False
+
+        accelerated = {
+            getattr(body, "spice_id", None): body
+            for name, _, _, dynamics_type, body
+            in self._full_state_vector.state_dot_definition
+            if name == "acceleration" and dynamics_type == "dynamic"
+        }
+
+        plan = []
+        for center_sid in sorted(set(centers.values())):
+            translated = frozenset(
+                [center_sid] + [sid for sid in centers if passes_through(sid, center_sid)]
+            )
+            for sid in sorted(translated):
+                fm = self._fm_cache.get(sid)
+                if sid not in accelerated or fm is None:
+                    continue
+                plan.append((
+                    slice(*indices_dot_map[("acceleration", sid)]),
+                    slice(*indices_map[("position", center_sid)]),
+                    slice(*reduced_indices_map[("position", sid)]),
+                    self._pos_unit_cache[sid],
+                    fm,
+                    accelerated[sid],
+                    translated,
+                ))
+        return plan
+
+    def _center_rows(self, X, full: bool):
+        """
+        :math:`T X` in place, on the leading axis of ``X``.
+
+        Parameters
+        ----------
+        X : numpy.ndarray
+            Rows laid out as the reduced state (``full=False``) or the full
+            state (``full=True``).
+        full : bool
+            Which layout ``X`` has.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``X``, modified.
+        """
+        k = 3 if full else 2
+        # Deepest first, so each center row still holds its own coordinates
+        for entry in reversed(self._center_plan):
+            for rows, center_rows in entry[k]:
+                X[rows] -= X[center_rows]
+        return X
+
+    def _uncenter_rows(self, X, full: bool):
+        """
+        :math:`T^{-1} X` in place, on the leading axis of ``X``; the inverse
+        of :meth:`_center_rows`.
+        """
+        k = 3 if full else 2
+        # Centers first, so each center row is already back in its own coordinates
+        for entry in self._center_plan:
+            for rows, center_rows in entry[k]:
+                X[rows] += X[center_rows]
+        return X
+
+    def _center_columns(self, X):
+        """
+        :math:`X T^{-1}` in place, on the second axis of ``X``, laid out as
+        the full state: the columns of an STM taken from derivatives with
+        respect to the initial state referred to the origin to derivatives
+        with respect to the initial integrated coordinates.
+
+        Parameters
+        ----------
+        X : numpy.ndarray
+            ``(n_full, n_full, ...)`` array.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``X``, modified.
+        """
+        # T^-1 is the product of the row sums of _uncenter_rows; applied from
+        # the right, they act on the center columns, deepest pair first.
+        for entry in reversed(self._center_plan):
+            for cols, center_cols in entry[3]:
+                X[:, center_cols] += X[:, cols]
+        return X
+
+    def _uncenter_columns(self, X):
+        """
+        :math:`X T` in place, on the second axis of ``X``; the inverse of
+        :meth:`_center_columns`.
+        """
+        for entry in self._center_plan:
+            for cols, center_cols in entry[3]:
+                X[:, center_cols] -= X[:, cols]
+        return X
+
+    def _uncenter_state(self, z):
+        """
+        Reduced state from the integrated one, with the position residuals.
+
+        The position of a body integrated relative to a center is the rounded
+        sum of the two; the rounding error of that sum is recovered exactly by
+        the TwoSum algorithm (Knuth, TAOCP vol. 2, 4.2.2) and handed to the
+        force models as the body's position residual, so that
+        ``position + residual`` is the exact sum.
+
+        Parameters
+        ----------
+        z : numpy.ndarray
+            ``(n_red,)`` integrated reduced state.
+
+        Returns
+        -------
+        y : numpy.ndarray
+            ``(n_red,)`` reduced state referred to the propagation origin.
+        residuals : dict
+            ``("position_residual", spice_id) -> (3,)`` residual, in the
+            position's units, for each body in ``integration_centers``.
+        """
+        y = numpy.array(z, dtype=float)
+        residual = {}
+        for sid, center_sid, ((pos, pos_c), (vel, vel_c)), _ in self._center_plan:
+            a, b = y[pos_c], y[pos]
+            total = a + b
+            b_virtual = total - a
+            error = (a - (total - b_virtual)) + (b - b_virtual)
+            center_residual = residual.get(center_sid)
+            residual[sid] = (
+                error if center_residual is None else error + center_residual
+            )
+            y[pos] = total
+            y[vel] += y[vel_c]
+        return y, {
+            ("position_residual", sid): value for sid, value in residual.items()
+        }
+
     def _force_model_state(self, y_full: np.ndarray) -> dict:
         """
         Direct representation of the full state, as the force models see it.
@@ -1663,7 +2348,9 @@ class Propagator:
         Dormant parameters are left out. Force models resolve numbered burn
         parameters by their base name (``k_thrust1`` answers a lookup of
         ``k_thrust``), so a thrust group merely carried through another burn arc
-        would otherwise drive that arc's thrust.
+        would otherwise drive that arc's thrust. The other numbered parameters
+        go in under their base name (``eta_srp2`` as ``eta_srp``), the only
+        one their models read.
 
         Parameters
         ----------
@@ -1678,7 +2365,68 @@ class Propagator:
         state = self._full_state_vector._make_direct_representation(y_full)
         for key in self._dormant_parameters:
             state.pop(key, None)
+        for key, base_key in self._fm_aliases.items():
+            state[base_key] = state.pop(key)
         return state
+
+    def _numbered_aliases(self) -> dict:
+        """
+        Base-name keys of the numbered force-model parameters.
+
+        A numbered parameter (``eta_srp2``, ``a_pfogm2``, ...) is a parameter
+        of its own, with its own a priori, but its model still reads the base
+        name (:attr:`StateDefinition.NUMBERED_PARAMETER_PATTERN`).
+
+        Returns
+        -------
+        dict
+            Mapping ``(name, spice_id)`` to ``(base_name, spice_id)`` for each
+            numbered, non-dormant component of the full state.
+
+        Raises
+        ------
+        DuplicateNumberedParameterError
+            If two active components of the state share a base name and owner.
+        """
+        aliases = {}
+        seen = {}
+        for entry in self._full_state_vector.state_definition:
+            name = entry[0]
+            base = StateDefinition.numbered_base_name(name)
+            sid = getattr(entry[-1], "spice_id", None)
+            if base is None or (name, sid) in self._dormant_parameters:
+                continue
+            if (base, sid) in seen:
+                raise self.DuplicateNumberedParameterError(
+                    f"The state holds both '{seen[(base, sid)]}' and '{name}' "
+                    f"for body {sid}, but the force model reads only one "
+                    f"'{base}'. Declare one of them per segment."
+                )
+            seen[(base, sid)] = name
+            if name != base:
+                aliases[(name, sid)] = (base, sid)
+        return aliases
+
+    def _force_model_name(self, name: str, spice_id) -> str:
+        """
+        Name a state or state-derivative component goes by in the force models.
+
+        Parameters
+        ----------
+        name : str
+            Component name, e.g. ``"eta_srp2"`` or ``"a_pfogm2_dot"``.
+        spice_id : int or None
+            SPICE ID of the component's owner.
+
+        Returns
+        -------
+        str
+            The base name for a numbered force-model parameter
+            (``"a_pfogm_dot"`` for ``"a_pfogm2_dot"``), otherwise ``name``.
+        """
+        stem = name[: -len("_dot")] if name.endswith("_dot") else name
+        alias = self._fm_aliases.get((stem, spice_id))
+        return name if alias is None else alias[0] + name[len(stem) :]
 
     def list_forces(self) -> dict:
         """
@@ -1769,6 +2517,13 @@ class Propagator:
 
         Y layout: [y_reduced, vec(Phi_full)].
         All static loop structure is precomputed in _precompute_ode_cache().
+
+        With ``integration_centers``, ``Y`` holds the integrated coordinates
+        :math:`z = T y` and :math:`W = T \\Phi T^{-1}` (see
+        :meth:`_build_center_plan`) and so does the returned derivative,
+        :math:`\\dot{W} = T A T^{-1} W` with :math:`T A T^{-1}` assembled as
+        in :meth:`_build_translation_plan`; the force models still see the
+        state referred to the propagation origin.
         """
         Y = np.asarray(Y)
         Y_dot = np.zeros_like(Y)
@@ -1776,7 +2531,10 @@ class Propagator:
         n_full = self._n_full
         n_red = self._n_red
 
-        y_state = Y[:n_red]
+        if self._center_plan:
+            y_state, position_residuals = self._uncenter_state(Y[:n_red])
+        else:
+            y_state = Y[:n_red]
         stm_flat = Y[n_red:]
 
         # Expand reduced → full state using precomputed slice list
@@ -1784,12 +2542,12 @@ class Propagator:
         for i0r, i1r, i0f, i1f in self._red_to_full_slices:
             y_full[i0f:i1f] = y_state[i0r:i1r]
         full_state = self._force_model_state(y_full)
+        if self._center_plan:
+            full_state.update(position_residuals)
 
         # ============================================================
         # 1) Dynamics of reduced state  (plan built once in __init__)
         # ============================================================
-        position = None  # kept for the optional partials check below
-        body = None
         for entry in self._dyn_plan:
             kind = entry[0]
             s, e = entry[1], entry[2]
@@ -1894,18 +2652,76 @@ class Propagator:
                 self._stm_plan = pruned_plan
                 self._stm_plan_pruned = True
 
-            # dPhi/dt = A * Phi
+            # dPhi/dt = A Phi, and dW/dt = B W with B = T A T^-1. The blocks
+            # of A T^-1 that sum a center's gradient with its negative are
+            # replaced by translation partials (see _build_translation_plan).
+            if self._center_plan:
+                B = self._center_columns(STM_dot)
+                for (
+                    rows, cols, pos, pos_unit, fm, body, translated
+                ) in self._translation_plan:
+                    B[rows, cols] = fm._compute_total_acceleration_partial_by_translation(
+                        ArrayWUnits.from_trusted(y_state[pos], pos_unit),
+                        full_state,
+                        epoch,
+                        body,
+                        translated,
+                    ).values
+                self._center_rows(B, True)
+                STM_dot = B
             Y_dot[n_red:] = (STM_dot @ STM_current).ravel()
-
-            # accumulate A-matrix into a list (converted to array at end of propagate)
-            self._As_list.append(STM_dot)
 
         # Optional partial-derivative checking (flag cached; no env lookup per step)
         if self._check_partials:
-            for fm in self._force_models:
+            for fm, pos_s, pos_e, pos_unit, body in self._check_plan:
+                position = ArrayWUnits.from_trusted(y_state[pos_s:pos_e], pos_unit)
                 fm._check_all_partials(position, full_state, epoch, body)
 
+        if self._center_plan:
+            self._center_rows(Y_dot[:n_red], False)
+            # The relative position moves with the integrated relative
+            # velocity, exactly rather than through the difference of the two
+            # velocities referred to the origin.
+            for _, _, ((pos, _), (vel, _)), _ in self._center_plan:
+                Y_dot[pos] = Y[vel]
+
         return Y_dot
+
+    def _dynamics_matrices(self) -> numpy.ndarray:
+        """
+        Evaluate the dynamics matrix along the propagated trajectory.
+
+        At each output epoch, :meth:`ode` is called on the propagated state
+        with an identity STM, so its STM derivative
+        :math:`\\dot{\\Phi} = A \\Phi` is :math:`A` itself, assembled by the
+        same force-model calls as during the integration. With
+        ``integration_centers`` it is :math:`T A T^{-1}` instead (see
+        :meth:`ode`), taken back to :math:`A`.
+
+        Returns
+        -------
+        numpy.ndarray
+            Array of shape ``(n_epochs, n, n)``, with ``n`` the full state
+            size; empty when the STM was not propagated.
+        """
+        n_full, n_red = self._n_full, self._n_red
+        if not self._propagate_STM:
+            return numpy.zeros((0, n_full, n_full))
+
+        # ode() takes and returns the integrated coordinates; with
+        # integration_centers, W = I makes its STM derivative T A T^-1.
+        identity = numpy.identity(n_full).ravel()
+        y_red = numpy.empty(n_red)
+        As = numpy.empty((self._times.size, n_full, n_full))
+        for k, (epoch, y_full) in enumerate(zip(self._times.et, self._ys[:, :n_full])):
+            for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+                y_red[i0r:i1r] = y_full[i0f:i1f]
+            self._center_rows(y_red, False)
+            Y_dot = self.ode(epoch, numpy.concatenate((y_red, identity)))
+            As[k] = self._uncenter_columns(
+                self._uncenter_rows(Y_dot[n_red:].reshape(n_full, n_full), True)
+            )
+        return As
 
     def propagate(self, display_progress: bool | None = None) -> None:
         """
@@ -1927,9 +2743,6 @@ class Propagator:
             print("=" * 80)
             print("Starting propagation...".center(80))
             print("=" * 80)
-
-        # Reset A-matrix accumulation list for this run
-        self._As_list = []
 
         # Restore the [reduced state | STM] row the integrator expects; a
         # previous run leaves the full state there instead.
@@ -1953,6 +2766,11 @@ class Propagator:
                     float(self.tspan[1].et),
                 )
 
+        # The state and STM as integrated, when they differ from the ones
+        # referred to the origin; see integrated_state and integrated_STM
+        integrated_red = None
+        integrated_stm = None
+
         # Integrate the ODE
         match self.integrator:
             case "IAS15":
@@ -1966,6 +2784,13 @@ class Propagator:
                         "resample between them. Set n_densifier=1, or integrate "
                         'with integrator="DOP853", whose dense output the extra '
                         "epochs are drawn from."
+                    )
+
+                if self._max_step is not None:
+                    raise ValueError(
+                        f"max_step is {self._max_step}, but IAS15 chooses its "
+                        "own steps and takes no step limit. Set max_step=None, "
+                        'or integrate with integrator="DOP853".'
                     )
 
                 # IAS15 is handed the state alone (no flattened STM appended),
@@ -2090,8 +2915,26 @@ class Propagator:
                         reverse=self._backward,
                     )
 
-                    # Integrate arc by arc
-                    y_current = self.ys[0]
+                    # Integrate arc by arc, in the integrated coordinates
+                    # (z = T y, W = T Phi T^-1 with integration_centers)
+                    y_current = self.ys[0].copy()
+                    z0 = self._integrated_state0_seed()
+                    if z0 is None:
+                        self._center_rows(y_current[: self._n_red], False)
+                    else:
+                        # Given in these coordinates: start from it, not
+                        # from the initial state centered again
+                        for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+                            y_current[i0r:i1r] = z0[i0f:i1f]
+                    if self._propagate_STM:
+                        W = y_current[self._n_red :].reshape(self._n_full, self._n_full)
+                        W0 = self._integrated_STM0_seed()
+                        if W0 is None:
+                            self._center_columns(self._center_rows(W, True))
+                        else:
+                            # Given in these coordinates: start from it, not
+                            # from STM0 centered again
+                            W[...] = W0
                     all_t = []
                     all_y = []
 
@@ -2162,6 +3005,7 @@ class Propagator:
                                 method=self.integrator,
                                 rtol=self.rtol,
                                 atol=self.atol,
+                                max_step=self._solve_ivp_max_step,
                                 dense_output=True,
                                 events=progress_monitor,
                             )
@@ -2187,6 +3031,7 @@ class Propagator:
                             t_eval=t_arc_eval,
                             rtol=self.rtol,
                             atol=self.atol,
+                            max_step=self._solve_ivp_max_step,
                             dense_output=True,
                             events=progress_monitor,
                         )
@@ -2276,6 +3121,7 @@ class Propagator:
                         t_eval=resume_eval,
                         rtol=self.rtol,
                         atol=self.atol,
+                        max_step=self._solve_ivp_max_step,
                         # Only built when something is going to resample it.
                         dense_output=resume_eval is None and self._n_densifier > 1,
                     )
@@ -2308,7 +3154,18 @@ class Propagator:
                 if self._backward:
                     self._ode_sol.t = self._ode_sol.t[::-1]
                     self._ode_sol.y = self._ode_sol.y[:, ::-1]
-                    self._As_list = self._As_list[::-1]
+
+                # Back from the integrated coordinates to the origin
+                if self._center_plan:
+                    n_red, n_full = self._n_red, self._n_full
+                    self._ode_sol.y = numpy.array(self._ode_sol.y)
+                    integrated_red = self._ode_sol.y[:n_red].T.copy()
+                    if self._propagate_STM:
+                        integrated_stm = self._ode_sol.y[n_red:].T.copy()
+                    self._uncenter_rows(self._ode_sol.y[:n_red], False)
+                    if self._propagate_STM:
+                        W = self._ode_sol.y[n_red:].reshape(n_full, n_full, -1)
+                        self._uncenter_columns(self._uncenter_rows(W, True))
 
                 # Extract propagated dynamic state and STM
                 dynamic_dims = [
@@ -2326,12 +3183,18 @@ class Propagator:
                     "Expected IAS15 or DOP853."
                 )
 
-        # Convert A-matrix list to array once (avoids O(N²) copy inside ode())
-        self._As = (
-            numpy.stack(self._As_list)
-            if self._As_list
-            else numpy.zeros((0, self._n_full, self._n_full))
-        )
+        # Raw integration output (states + flattened STM rows) and the epoch
+        # array (TDB seconds) each row corresponds to, exposed via the
+        # integrationYs/integrationEts properties.
+        if self.integrator == "IAS15":
+            self._integrationYs = numpy.array(ys)
+            self._integrationEts = numpy.array(ts)
+        else:
+            self._integrationYs = self._ode_sol.y.T
+            self._integrationEts = self._ode_sol.t
+
+        # Dynamics matrices are evaluated on demand by the As property
+        self._As = None
 
         # Allocate the full state array
         full_state = np.zeros(
@@ -2384,9 +3247,25 @@ class Propagator:
         self._state = ArrayWFrame(
             ArrayWUnits(full_state, self._state_units), self.base_frame
         )
+        if integrated_red is None:
+            self._integrated_state = self._state
+        else:
+            integrated_full = numpy.array(full_state, dtype=float)
+            for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+                integrated_full[:, i0f:i1f] = integrated_red[:, i0r:i1r]
+            self._integrated_state = ArrayWFrame(
+                ArrayWUnits(integrated_full, self._state_units), self.base_frame
+            )
         if self.propagate_STM:
             self._STM = ArrayWFrame(
                 ArrayWUnits(propagated_stm, self._STM_units), self.base_frame
+            )
+            self._integrated_STM = (
+                self._STM
+                if integrated_stm is None
+                else ArrayWFrame(
+                    ArrayWUnits(integrated_stm, self._STM_units), self.base_frame
+                )
             )
 
         # Create the propagated state array
@@ -2475,21 +3354,31 @@ class Propagator:
 
                     original_frame = original_frames[idx]
 
-                    # Wrap with ArrayWFrame
+                    # Position and velocity are in the base frame until converted
+                    # back below; nothing else was converted, so it keeps its own
+                    # frame (the base frame when it had none, as before)
+                    if name in ("position", "velocity") or original_frame is None:
+                        component_frame = self.base_frame
+                    else:
+                        component_frame = original_frame
                     component_AWF = ArrayWFrame(
                         component_values,
                         value_template.quantity.units,
-                        original_frame if original_frame else self.base_frame,
+                        component_frame,
                     )
-
-                    # Convert component back to original frame if necessary
-                    if original_frame:
-                        if self.base_frame.name != original_frame.name:
-                            component_AWF.convert_to(original_frame, epochs_array[i])
 
                     state_components.append(
                         (name, size, est_type, dyn_type, body, component_AWF)
                     )
+
+                # Back to the original frames and units, position and velocity together
+                state_components = StateArray.convert_components_frames(
+                    state_components,
+                    [original_frames[idx] for idx in range(len(state_components))],
+                    epochs_array[i],
+                    self._prop_origin,
+                )
+                state_components = Propagator._pos_vel_in_units(state_components, self._original_units_of)
 
                 # Create final StateArray with converted components
                 propagated_states_original[i] = StateArray(
@@ -2523,9 +3412,27 @@ class Propagator:
                 """
                 Detects entry into the Earth's Sphere of Influence (SOI).
                 """
-                # Retrieve position indices dynamically from the state vector
-                position_indices = self.full_state_vector.find_indices(
-                    "position", self.origin, flag_dot=False
+                # full_state_vector is a deep copy of the constructor's state
+                # vector, so its body objects are never identity-equal to
+                # primary_body; resolve the matching clone by spice_id first
+                # (the same convention used elsewhere in this class), then
+                # look up its position indices.
+                primary_sid = getattr(self.primary_body, "spice_id", None)
+                primary_body_in_state = next(
+                    (
+                        body
+                        for name, _, _, _, body, _ in self.full_state_vector.state
+                        if name == "position"
+                        and getattr(body, "spice_id", None) == primary_sid
+                    ),
+                    None,
+                )
+                position_indices = (
+                    self.full_state_vector.find_indices(
+                        "position", primary_body_in_state, flag_dot=False
+                    )
+                    if primary_body_in_state is not None
+                    else None
                 )
                 if position_indices is None:
                     raise ValueError(
@@ -2543,20 +3450,19 @@ class Propagator:
 
                 # Calculate the distance from Earth:
                 # Earth distance = distance_from_origin + distance of the origin from Earth
-                if self.origin["spice_name"] == "EARTH":
+                if self.prop_origin.name.upper() == "EARTH":
                     origin_to_earth = 0  # Distance is zero if origin is Earth
                 else:
                     # Get the state vector of the origin with respect to Earth
-                    state, _ = SpiceManager.get_state(
-                        target=self.origin["spice_name"],
-                        et=t,  # Current epoch in ephemeris time
-                        ref=self.ref_frame,  # Reference frame
-                        abcorr="NONE",  # No light-time corrections
-                        obs="EARTH",  # Observer is Earth
+                    state = SpiceManager.get_state(
+                        self.prop_origin.name,  # Target body
+                        t,  # Current epoch in ephemeris time
+                        self.base_frame.name,  # Reference frame
+                        "EARTH",  # Observer is Earth
                     )
-                origin_to_earth = np.linalg.norm(
-                    state[:3]
-                )  # Use only the position components
+                    origin_to_earth = np.linalg.norm(
+                        state.values[:3]
+                    )  # Use only the position components
                 total_distance_to_earth = distance_from_origin + origin_to_earth
 
                 # Get SOI parameters for Earth
@@ -2565,7 +3471,7 @@ class Propagator:
                 # earth_sun_distance = Constants.SUN["average_distances"]["Earth"].values  # Average Earth-Sun distance
                 # NOTE: this constant doesn't exist? setting to 1 AU for now
                 AU = Units.get_units("AU")
-                earth_sun_distance = ArrayWUnits(1, AU).convert_to(km)
+                earth_sun_distance = ArrayWUnits(1, AU).convert_to(km).values
 
                 # Calculate Sphere of Influence (SOI) radius
                 soi_radius = earth_sun_distance * (earth_mass / sun_mass) ** (2 / 5)
@@ -2602,6 +3508,9 @@ class Propagator:
         force_models: Optional[Union[ForceModel, Sequence[ForceModel]]] = None,
         backward: bool | None = None,
         dormant_parameters: Iterable[tuple[str, int]] | None = None,
+        integration_centers: dict | None = None,
+        max_step: float | None = None,
+        clear_max_step: bool = False,
     ) -> "Propagator":
         """
         Reconfigure the propagator with updated inputs and rebuild its internal state.
@@ -2614,6 +3523,7 @@ class Propagator:
             Updated primary propagated object.
         state_vector : StateArray, optional
             Updated initial state. If provided, internal copies and t0 are updated.
+            Replaces any :attr:`integrated_state0` set before.
         tspan : EpochArray, optional
             Updated propagation timespan. Converted to TDB internally if needed.
         atol, rtol : float, optional
@@ -2627,6 +3537,7 @@ class Propagator:
             ``integrator="IAS15"`` (see :class:`Propagator.IAS15STMError`).
         STM0 : np.ndarray, optional
             Updated initial STM (flattened or matrix); reshaped internally.
+            Replaces any :attr:`integrated_STM0` set before.
         look_event : str, optional
             Updated event specification (WIP hook).
         base_frame : Frame, optional
@@ -2642,11 +3553,24 @@ class Propagator:
             Whether to integrate backward in time.
         dormant_parameters : iterable of (str, int), optional
             ``(name, spice_id)`` of static state components carried through
-            this arc without acting on it. They keep their value and an
-            identity STM block, and the force models never see them. Used by
-            :class:`~scarabaeus.ScenarioSetup` to keep one parameter across the
-            arcs that do not model it (e.g. a thrust group resumed after a
-            coast). An empty iterable clears the set.
+            this arc without being declared on it. They keep their value and
+            an identity STM block, and the force models never see them. Used
+            by :class:`~scarabaeus.ScenarioSetup` to keep one parameter across
+            the arcs that do not model it (e.g. a thrust group resumed after a
+            coast). The exception is a scale factor (``eta_srp``,
+            ``eta_thermal``, ``eta_antenna``) whose force acts on this arc: the
+            force is scaled by the carried value and the parameter gets its
+            partials, as if it had been declared here (see
+            :meth:`_dormant_among`). An empty iterable clears the set.
+        integration_centers : dict, optional
+            Updated ``{body: center}`` pairs integrated relative to each other
+            (see :class:`Propagator`). An empty dict integrates every body
+            relative to the propagation origin.
+        max_step : float, optional
+            Updated longest integration step in seconds.
+        clear_max_step : bool, optional
+            If True, remove the step limit (``None`` already means "leave
+            unchanged" here). Cannot be combined with ``max_step``.
 
         Returns
         -------
@@ -2664,6 +3588,8 @@ class Propagator:
             self._full_state_vector = copy.deepcopy(state_vector)
             self._prop_origin = state_vector.origin
             self._t0 = state_vector.epoch
+            # A new initial state replaces any integrated_state0 set before
+            self._integrated_state0 = None
 
         # Update tspan. Track the force-model rebind times (fm_t0/fm_tf); they are
         # left as None when tspan is not updated this call so that they fall back
@@ -2734,6 +3660,12 @@ class Propagator:
             self._atol = atol
         if rtol is not None:
             self._rtol = rtol
+        if max_step is not None and clear_max_step:
+            raise ValueError("Pass either max_step or clear_max_step, not both.")
+        if max_step is not None:
+            self._max_step = self._validate_max_step(max_step)
+        elif clear_max_step:
+            self._max_step = None
         if integrator is not None:
             self._integrator = integrator
         if n_densifier is not None:
@@ -2748,13 +3680,19 @@ class Propagator:
         if convert_to_original_frame is not None:
             self._convert_to_original_frame = convert_to_original_frame
         if dormant_parameters is not None:
-            self._dormant_parameters = frozenset(dormant_parameters)
+            self._carried_parameters = frozenset(dormant_parameters)
+        previous_centers = self._integration_centers
+        if integration_centers is not None:
+            self._integration_centers = self._normalize_integration_centers(
+                integration_centers
+            )
 
-        # Update STM0
+        # Update STM0; it replaces any integrated_STM0 set before
         if STM0 is not None:
             STM0 = np.array(STM0)
             n_state = self._full_state_vector.size
             self._STM0 = STM0.reshape(n_state**2)
+            self._integrated_STM0 = None
 
         # Replace force models if requested
         if force_models is not None:
@@ -2792,6 +3730,10 @@ class Propagator:
                                        t0           = fm_t0,
                                        tf           = fm_tf)
 
+        # The carried parameters that stay dormant depend on the forces of
+        # this arc, so they are settled once the force models are in place.
+        self._dormant_parameters = self._dormant_among(self._carried_parameters)
+
         # Internal frame work & consistency checks
         self._convert_to_base_frame()
         self._validate_configuration()
@@ -2817,7 +3759,6 @@ class Propagator:
             (init_size, self._reduced_state_vector.size + self._STM0.size)
         )
         self._As = np.zeros((0, n_state, n_state))
-        self._As_list = []
         self._times = np.zeros((init_size, 1))
 
         # Initial condition: reduced state at t0 + STM0
@@ -2829,10 +3770,20 @@ class Propagator:
         self._state_units, self._state_frames = (
             self._accumulate_and_save_units_and_frames()
         )
+        self._fm_aliases = self._numbered_aliases()
         self._STM_units = self._accumulate_and_save_stm_units()
         self._STM_frame = self._accumulate_and_save_frame_ratios()
 
-        self._precompute_ode_cache()
+        try:
+            self._precompute_ode_cache()
+        except self.IntegrationCenterError:
+            # Pairs are checked against the state only here. Rejected, they
+            # must not stay set: the caches would describe the previous ones.
+            if self._integration_centers is previous_centers:
+                raise
+            self._integration_centers = previous_centers
+            self._precompute_ode_cache()
+            raise
 
         return self
 
@@ -2849,10 +3800,16 @@ class Propagator:
         """
         force_models_data = []
         for fm in getattr(self, "_force_models", []):
+            # The body each model acts on: from_dict needs it to rebuild the
+            # model of a propagated body other than the primary one.
+            body = getattr(fm, "primary_body", None)
             force_models_data.append(
                 {
                     "class": fm.__class__.__name__,
                     "config": fm.to_dict() if hasattr(fm, "to_dict") else None,
+                    "primary_body": (
+                        owner_to_dict(body) if body is not None else None
+                    ),
                 }
             )
 
@@ -2868,6 +3825,7 @@ class Propagator:
             "tspan": self._tspan_to_dict(),
             "atol": self._atol,
             "rtol": self._rtol,
+            "max_step": self._max_step,
             "integrator": self._integrator,
             # None when left at the default, so from_dict does not turn the
             # default into an explicit request (that one is checked against
@@ -2883,6 +3841,10 @@ class Propagator:
             "mass_is_variable": self._mass_is_variable,
             "display_progress": self._display_progress,
             "backward": getattr(self, "_backward", False),
+            "integration_centers": [
+                [sid, center_sid]
+                for sid, center_sid in self._integration_centers.items()
+            ],
             "force_models": force_models_data,
         }
 
@@ -2934,18 +3896,35 @@ class Propagator:
         )
         tspan = cls._tspan_from_dict(data["tspan"])
 
+        # Owners of the rebuilt state, so that each force model acts on the
+        # same instance its state components belong to.
+        state_owners = {
+            getattr(owner, "spice_id", None): owner
+            for *_, owner, _ in state_vector.state
+        }
+
         # --- Rebuild force models (primary_body / t0 re-supplied here) ---
         force_models = []
         for fm_info in data.get("force_models", []):
             cls_name = fm_info.get("class")
             cfg = fm_info.get("config", None)
 
+            # Files written before the body was recorded hold the primary
+            # body's models only.
+            body_info = fm_info.get("primary_body")
+            if body_info is None:
+                fm_body = primary_body
+            else:
+                fm_body = state_owners.get(body_info.get("spice_id"))
+                if fm_body is None:
+                    fm_body = owner_from_dict(body_info)
+
             if cls_name == "ForceModelTranslation":
                 if cfg is None:
                     raise ValueError(
                         "ForceModelTranslation config missing in serialized data."
                     )
-                fm = ForceModelTranslation.from_dict(cfg, primary_body=primary_body)
+                fm = ForceModelTranslation.from_dict(cfg, primary_body=fm_body)
             elif cls_name == "ForceModelRotation":
                 fm = ForceModelRotation()
             else:
@@ -2975,6 +3954,7 @@ class Propagator:
             atol=data.get("atol", 2.220446049250313e-14),
             rtol=data.get("rtol", 2.220446049250313e-14),
             integrator=data.get("integrator", "DOP853"),
+            max_step=data.get("max_step"),
             n_densifier=data.get("n_densifier"),
             propagate_STM=data.get("propagate_STM", True),
             STM0=STM0,
@@ -2983,6 +3963,9 @@ class Propagator:
             mass_is_variable=data.get("mass_is_variable", False),
             display_progress=data.get("display_progress", True),
             backward=data.get("backward", False),
+            integration_centers=dict(
+                map(tuple, data.get("integration_centers") or [])
+            ),
         )
 
     def save(self, filepath, fmt: str = None) -> "Path":
@@ -3046,7 +4029,8 @@ class Propagator:
         a constant, but wrong the moment a previous propagation has turned it
         into a polynomial, since the copy's profiles then cover the wrong span.
 
-        The profile lists are shared rather than copied, so later legs appending
+        The profile lists are shared rather than copied
+        (:meth:`~scarabaeus.Body.share_mass_history`), so later legs appending
         to the primary body stay visible to the sub-models: one spacecraft, one
         mass history.
         """
@@ -3067,24 +4051,34 @@ class Propagator:
                 if getattr(spacecraft, "spice_id", None) != primary_id:
                     continue
 
-                spacecraft._mass_profile = primary._mass_profile
-                spacecraft._mass_units = primary._mass_units
-                spacecraft._mass_profiles = primary._mass_profiles
-                spacecraft._mass_profiles_tspan = primary._mass_profiles_tspan
+                spacecraft.share_mass_history(primary)
 
     def _initialize_mass_profile(self):
         """
         Initialize or update the mass profile of the primary spacecraft.
 
         If the associated force model defines a maneuver (finite burn with
-        prescribed mass flow), integrate m(t) over the propagation timespan.
-        Otherwise, assume constant mass over [t0, tf] and fit a trivial profile.
+        prescribed mass flow), integrate m(t) over the propagation timespan and
+        fit the samples with a polynomial one degree higher than the mass flow
+        polynomial (a constant rate gives a linear mass profile, a cubic rate a
+        quartic one), so the fitted profile reproduces the integral exactly.
+        Otherwise, record the mass as a constant over [t0, tf]: a degree-0
+        profile that :meth:`~scarabaeus.Body.mass` returns without evaluating
+        it, at every step of the integrator.
 
         The constant is the mass the spacecraft has when this leg starts: the
-        previously stored profile is sampled at ``t0`` (clamped into the span it
-        was fitted over), so a coast leg following a burn carries the burn's
-        propellant consumption forward instead of resetting to the pre-burn mass.
+        stored mass history is sampled at ``t0`` as a burn leg samples it, so a
+        coast leg following a burn carries the burn's propellant consumption
+        forward instead of resetting to the pre-burn mass, and a leg
+        re-propagated from an earlier epoch starts from the mass held then. When
+        ``t0`` lies outside every stored span, the mass at the nearest stored
+        epoch is held.
+
+        A primary body without mass gets no profile: no force model on it can
+        need one.
         """
+        if self._primary_body.mass_profile is None:
+            return
 
         # Short-hands for times (raw ET, rep-independent)
         match self._tspan:
@@ -3125,8 +4119,9 @@ class Propagator:
 
             # Maneuver stores mass_flow coefficients highest degree first (the
             # constant rate is the last entry), the same ordering FiniteBurn
-            # evaluates thrust with. Reversing them turns a constant rate into
-            # the t^6 coefficient of an absolute-ET polynomial.
+            # evaluates thrust with and np.polyval expects, so they are used
+            # as stored. Reversing them would turn a constant rate into the t^6
+            # coefficient of an absolute-ET polynomial.
             mass_flow_coeffs = np.asarray(maneuver.mass_flow.values, dtype=float)
 
             def mass_dynamics(t, m):
@@ -3146,6 +4141,7 @@ class Propagator:
                 method=self._integrator,
                 rtol=self._rtol,
                 atol=self._atol,
+                max_step=self._solve_ivp_max_step,
                 dense_output=False,
             )
 
@@ -3154,49 +4150,102 @@ class Propagator:
                     f"Mass integration failed during maneuver-driven profile: {sol.message}"
                 )
 
+            # The mass is the integral of the mass flow, so it is one degree
+            # higher: a constant rate gives a linear mass, a cubic rate a
+            # quartic one. Capped by the number of samples available.
+            flow = np.atleast_1d(mass_flow_coeffs)
+            nonzero = np.flatnonzero(flow)
+            mass_flow_deg = (flow.size - 1 - nonzero[0]) if nonzero.size else 0
+            mass_deg = min(mass_flow_deg + 1, len(sol.t) - 1)
+
             # Fit/update spacecraft mass profile from integrated samples
             self._primary_body.fit_mass_profile_from_data(
                 t_array=sol.t,
                 m_array=sol.y[0],
                 domain=(t0, tf),
                 units=m0.units,
+                deg=mass_deg,
             )
             self._mass_profile = self._primary_body.mass_profile
             self._sync_fm_spacecraft_mass_profile()
 
         # Case 2: no maneuver -> constant mass profile over [t0, tf]
         else:
-            t_array_span = np.linspace(t0, tf, 60)
-
             # Get mass directly from stored profile to avoid range check
             mass_profile = self._primary_body.mass_profile
+            m_units = self._primary_body.mass_units
             if isinstance(mass_profile, ArrayWUnits):
                 # constant mass stored directly
                 m_val = float(np.asarray(mass_profile.values).ravel()[0])
-                m_units = mass_profile.units
             else:
-                # polynomial — sample it at THIS leg's start, clamped into the
-                # span the stored profile was fitted over. Reading the span's
-                # first sample instead would rewind the mass to what it was when
-                # the previous leg began, throwing away the propellant a
-                # preceding burn consumed.
-                t_span_prev = np.asarray(
-                    self._primary_body._mass_profiles_tspan[-1], dtype=float
-                ).ravel()
-                t_lo = float(min(t_span_prev[0], t_span_prev[-1]))
-                t_hi = float(max(t_span_prev[0], t_span_prev[-1]))
-                t_valid = float(np.clip(t0, t_lo, t_hi))
-                poly = self._primary_body._mass_profiles[-1]
-                m_val = float(poly(t_valid))
-                m_units = self._primary_body._mass_units
+                # polynomial — sample the stored history at THIS leg's start,
+                # as a burn leg does. Reading the last profile's first sample
+                # instead would rewind the mass to what it was when the previous
+                # leg began, throwing away the propellant a preceding burn
+                # consumed; reading the last profile when an earlier one covers
+                # t0 would start a re-propagated leg from a later mass.
+                try:
+                    m_val = float(
+                        np.asarray(self._primary_body.mass(t0).values).ravel()[0]
+                    )
+                except ValueError:
+                    # t0 lies outside every stored span (a gap between legs, or
+                    # before or after the whole history): hold the mass at the
+                    # stored epoch nearest to t0
+                    stored_ends = [
+                        (abs(t0 - t_end), poly, t_end)
+                        for span, poly in self._primary_body.mass_history
+                        for t_end in span
+                        if np.isfinite(t_end)
+                    ]
+                    if not stored_ends:
+                        # nothing on record to hold: the current profile
+                        # simply does not cover t0
+                        raise
+                    _, poly, t_near = min(stored_ends, key=lambda end: end[0])
+                    m_val = float(poly(t_near))
 
-            m_array = np.full_like(t_array_span, m_val, dtype=float)
-
-            self._primary_body.fit_mass_profile_from_data(
-                t_array=t_array_span,
-                m_array=m_array,
-                domain=(t0, tf),
+            # An exact constant rather than a polynomial fitted to constant
+            # samples: a fit in absolute TDB seconds leaves a slope of rounding
+            # error, which forces a polynomial evaluation at every step.
+            self._primary_body.set_mass_profile(
+                SCBPolynomial([m_val], domain=(t0, tf)),
                 units=m_units,
+                span=(t0, tf),
             )
             self._mass_profile = self._primary_body.mass_profile
             self._sync_fm_spacecraft_mass_profile()
+
+    # region Helpers
+    @staticmethod
+    def _pos_vel_in_units(components, units):
+        """
+        Position and velocity components expressed in new units.
+
+        Parameters
+        ----------
+        components : list of tuple
+            ``(name, dim, estimation, dynamics, owner, value)`` with
+            :class:`~scarabaeus.ArrayWFrame` values.
+        units : callable
+            ``units(i, name)``: the units to express component ``i`` in, or
+            ``None`` to leave it as it is. Only position and velocity are asked.
+
+        Returns
+        -------
+        list of tuple
+            The components, with position and velocity values converted; the others
+            are the same objects.
+        """
+        out = list(components)
+        for i, (name, dim, est, dyn, owner, awf) in enumerate(components):
+            if name not in ("position", "velocity"):
+                continue
+            target = units(i, name)
+            if target is None:
+                continue
+            values = numpy.asarray(awf.quantity.convert_to(target).values, dtype=float)
+            out[i] = (name, dim, est, dyn, owner,
+                      ArrayWFrame(ArrayWUnits(values, target), awf.frame, origin=awf.origin))
+        return out
+    # endregion Helpers

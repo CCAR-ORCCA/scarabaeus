@@ -1,33 +1,30 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 from scarabaeus import (
-    Measurement,
     MissionSequence,
     Units,
     Frame,
     ArrayWUnits,
-    ArrayWFrame,
     EpochArray,
     Body,
-    Spacecraft,
     Camera,
-    Noise,
     SpiceManager,
-    StateDefinition,
 )
+from scarabaeus.measurements.OpticalMeasurement import OpticalMeasurement
 from scarabaeus.measurements.OpNavManager import OpNavManager
+from scarabaeus.utils.Utils import Utils
 
 import scarabaeus.utils.NumpyWrapper as np
 
 # Units & frames
-km, sec = Units.get_units(["km", "sec"])
+km, sec, rad = Units.get_units(["km", "sec", "rad"])
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 
 # --------------------#
 #  Class Definition  #
 # --------------------#
-class CentroidingIdeal(Measurement):
+class CentroidingIdeal(OpticalMeasurement):
     """ Models the optical ideal centroiding measurement model.
 
     Simulates centroiding measurements via a line-of-sight unit vector
@@ -47,7 +44,43 @@ class CentroidingIdeal(Measurement):
 
     where :math:`f` is the focal length, :math:`\\mathbf{R}` is the camera
     rotation matrix, and :math:`\\hat{\\boldsymbol{\\ell}}` is the unit
-    line-of-sight vector.
+    line-of-sight vector. A ``cam_attitude`` entry of the camera in the state
+    turns the camera frame from its nominal attitude by the rotation vector
+    :math:`\\boldsymbol{\\theta}`, so :math:`\\mathbf{R}` becomes
+    :math:`\\exp(-[\\boldsymbol{\\theta}\\times])\\,\\mathbf{R}`.
+
+    What a row images is set by ``mode``:
+
+    * ``"body"`` -- the centre of the target passed to
+      :meth:`computed_measurements` (or ``observed_target``): an asteroid, or
+      another spacecraft.
+    * ``"landmark"`` -- a surface landmark of ``landmark_catalogue``, at
+      :math:`\\mathbf{r}_{body} + R_{bf \\to in}\\,s\\,\\boldsymbol{\\ell}_i`.
+      The landmark positions and their common scale :math:`s` are read from
+      the state when it holds them, as ``landmark_<id>`` and
+      ``landmark_scale`` parameters owned by the body (see
+      :class:`~scarabaeus.LandmarkCatalogue`), so they can be estimated;
+      :math:`R_{bf \\to in}` follows the body's ``pole_ra``, ``pole_dec``,
+      ``pole_pm`` and ``pole_w0`` entries when the state holds them.
+    * ``"celestial"`` -- an entry of ``celestial_catalogue``: a star along its
+      astrometric direction (:meth:`CelestialCatalogue.astrometric_direction`),
+      deflected by ``deflecting_bodies`` and aberrated by the barycentric
+      velocity of the camera's host (:meth:`OpNavManager.aberrate`), or a
+      planet, moon or asteroid centre imaged as in ``"body"`` mode. A body
+      entry whose position and velocity are in the state is estimated with
+      them.
+
+    A body centre or landmark is imaged where its light left it, aberrated by
+    the observer's velocity, when ``light_time`` is set, and
+    ``deflecting_bodies`` bend the line of sight and delay the light;
+    ``occlusion`` and ``illumination`` drop the rows whose object is hidden
+    or in shadow. See :class:`~scarabaeus.OpticalMeasurement`.
+
+    In the two catalogue modes each row observes one catalogue entry, named
+    by :attr:`object_ids`, so an image with several landmarks or celestial
+    objects is several rows at the same epoch. :meth:`expand_image_epochs`
+    builds them from image epochs, and the ids are written to and read from
+    the ``object_id`` column of the measurement file.
 
     Parameters
     ----------
@@ -63,17 +96,74 @@ class CentroidingIdeal(Measurement):
     sequence_definition : MissionSequence, optional
         Mission sequence whose per-leg state definitions replace
         *state_definition*. Defaults to ``None``.
+    mode : {"body", "landmark", "celestial"}, optional
+        What each row images. Defaults to ``"body"``.
+    landmark_catalogue : LandmarkCatalogue, optional
+        Landmarks imaged in ``"landmark"`` mode. Defaults to ``None``.
+    celestial_catalogue : CelestialCatalogue, optional
+        Stars and ephemeris bodies imaged in ``"celestial"`` mode. Defaults to
+        ``None``.
+    light_time : bool, optional
+        Image body centres and landmarks at the light-time-corrected emission
+        epoch, aberrated by the observer's velocity. Defaults to ``False``.
+    light_time_settings : dict, optional
+        ``"tolerance"`` [s] and ``"max_iterations"`` of the light-time
+        iteration. Defaults to ``None``.
+    deflecting_bodies : sequence of Body, optional
+        Bodies whose gravity deflects the line of sight; each needs a
+        ``grav_param``. Defaults to ``()``.
+    occlusion : bool, optional
+        Drop the rows whose object is hidden behind ``occulting_bodies`` or,
+        for a landmark, faces away from the camera. Defaults to ``False``.
+    illumination : bool, optional
+        Drop the rows whose body centre or landmark is in shadow. Defaults to
+        ``False``.
+    occulting_bodies : sequence of Body, optional
+        Bodies tested by ``occlusion`` and ``illumination``, as spheres of
+        their ``mean_radius``. Defaults to ``()``.
+    observed_target : Body, optional
+        Body imaged in ``"body"`` mode, in place of the target passed to every
+        call (:meth:`computed_measurements`, :meth:`compute_partials`,
+        :meth:`write_observed_measurements`, the filter's
+        :meth:`generate_measurement_dataset` and its predictions, which pass
+        the estimated spacecraft). Defaults to ``None``, which images the
+        target passed.
 
     Raises
     ------
     RuntimeError
         If the units extracted from the measurements are not consistent.
     ValueError
-        If neither an EpochArray nor start/end Epochs are provided.
+        If neither an EpochArray nor start/end Epochs are provided, the mode is
+        unknown, or its catalogue is missing.
+    Measurement.LightTimeSettingsError
+        If ``light_time_settings`` has an unknown key or a value out of range.
+
+    Notes
+    -----
+    The light time is Newtonian plus the Shapiro delay of the deflecting
+    bodies, solved in the barycentric J2000 frame, and comes with the
+    aberration by the observer's velocity; the deflection is the
+    post-Newtonian one of point masses, each deflector taken where it is when
+    the light passes it. Light time applies to body centres and landmarks; a
+    star is placed by its astrometric direction, deflected and aberrated, at
+    the observation epoch. The partials cover the observer's position and,
+    through the aberration, velocity, the imaged body and the deflecting
+    bodies in the state, the landmarks and their scale, the body pole,
+    ``gamma_rel``, the centroid bias and the camera focal length, principal
+    point and attitude. A position read at another epoch than the
+    observation's -- the imaged body at the emission epoch, a deflector at
+    the passage -- is mapped by the trajectory STMs, which then must be
+    attached with :meth:`Measurement.set_trajectory`. :meth:`expand_image_epochs` keeps only the rows whose object
+    projects inside the sensor and passes the visibility checks, and rows
+    whose object lies behind the camera come out NaN and are flagged as
+    uncomputable.
 
     See Also
     --------
-    scarabaeus.Measurement : Abstract base class for all measurement models.
+    scarabaeus.OpticalMeasurement : Shared base of the optical models.
+    scarabaeus.LandmarkCatalogue : Landmarks of the ``"landmark"`` mode.
+    scarabaeus.CelestialCatalogue : Objects of the ``"celestial"`` mode.
 
     References
     ----------
@@ -87,7 +177,7 @@ class CentroidingIdeal(Measurement):
     # Custom exceptions: named on the model and raised on the
     # line that detects the failure, so tracebacks point at the real cause
     # rather than a generic Exception/RuntimeError.
-    class MissingImageIndexError(Exception):
+    class MissingImageIndexError(OpticalMeasurement.MissingImageIndexError):
         """A stacked per-image centroid bias has no epoch-to-image mapping.
 
         Raised by the forward model and the partials when the state carries
@@ -99,6 +189,12 @@ class CentroidingIdeal(Measurement):
     # endregion Errors #
     # ------------------#
 
+    # Pixel bias [bu, bv]; pixels carry no units.
+    _BIAS_COMPONENT = "centroid_bias"
+    _BIAS_PAIR = "(bu, bv)"
+    _BIAS_LABEL = "centroid"
+    _MEAS_UNITS = None
+
     # --------------------#
     # region Constructor #
     # --------------------#
@@ -109,29 +205,47 @@ class CentroidingIdeal(Measurement):
         sigma: ArrayWUnits = None,
         state_definition: list = None,
         sequence_definition: MissionSequence = None,
+        mode: str = "body",
+        landmark_catalogue=None,
+        celestial_catalogue=None,
+        light_time: bool = False,
+        light_time_settings: dict | None = None,
+        deflecting_bodies=(),
+        occlusion: bool = False,
+        illumination: bool = False,
+        occulting_bodies=(),
+        observed_target: Body = None,
     ):
-        super().__init__(name, camera)
+        super().__init__(
+            name,
+            camera,
+            sigma,
+            state_definition,
+            sequence_definition,
+            mode,
+            landmark_catalogue,
+            celestial_catalogue,
+            light_time=light_time,
+            light_time_settings=light_time_settings,
+            deflecting_bodies=deflecting_bodies,
+            occlusion=occlusion,
+            illumination=illumination,
+            occulting_bodies=occulting_bodies,
+            observed_target=observed_target,
+        )
 
         # Initialize attributes
         self._name = name
         self._camera = camera
-        self._sigma = sigma
-        self._state_definition = state_definition
-        self._sequence_definition = sequence_definition
         self._measurement_type = "CentroidingIdeal"
         self._component_labels = ("sample", "line")
-        self._epoch_to_image_index: dict | None = None
+
+    # endregion Constructor #
+    # --------------------#
 
     # ----------------------#
     # region    Properties #
     # ----------------------#
-    @property
-    def name(self) -> str:
-        """
-        The name of the Centroiding model.
-        """
-        return self._name
-
     @property
     def camera(self) -> Camera:
         """
@@ -139,58 +253,237 @@ class CentroidingIdeal(Measurement):
         """
         return self._camera
 
-    @property
-    def state_definition(self) -> list:
-        """
-        The state vector definition.
-        """
-        return self._state_definition
-
-    @property
-    def sequence_definition(self) -> MissionSequence:
-        """
-        The sequence definition
-        """
-        return self._sequence_definition
-
     # endregion Properties #
     # ----------------------#
 
     # ----------------#
-    # region Methods #
+    # region   Hooks #
+    # ----------------#
+    def _centre_vector(self, body: Body, epoch: EpochArray, frame: Frame) -> np.ndarray:
+        """
+        Camera-to-centre vector of a body, in the camera frame; ``frame`` is
+        unused.
+        """
+        C = self._attitude_matrix(self._attitude_offset()[0])
+        return C @ np.asarray(np.ravel(self._get_rel_cam_pos(body, epoch).values), dtype=float)
+
+    def _inertial_rotation(self, epoch: EpochArray, frame: Frame) -> np.ndarray:
+        """
+        Rotation :math:`R_{ci}` from J2000 to the camera frame.
+        """
+        C = self._attitude_matrix(self._attitude_offset()[0])
+        return C @ np.asarray(self.camera.get_rotation_to_camera(epoch.times.values), dtype=float)
+
+    def _state_rotation(self, epoch: EpochArray, frame: Frame) -> np.ndarray:
+        """
+        Rotation :math:`R_{ci} P` from the state's ``frame`` to the camera
+        frame, :math:`P` the rotation from ``frame`` to J2000: the pixels are
+        formed in J2000 whatever the state's frame, so a state position
+        reaches them through :math:`P`.
+        """
+        rotation = self._inertial_rotation(epoch, frame)
+        name = getattr(frame, "name", frame)
+        if name == "J2000":
+            return rotation
+        # P: the state's frame to J2000, where the line of sight is formed
+        to_j2000 = SpiceManager.get_xfrm(name, "J2000", float(np.ravel(epoch.times.values)[0]))
+        return rotation @ np.asarray(to_j2000, dtype=float)
+
+    def _direction_jacobian(self, p: np.ndarray) -> np.ndarray:
+        """
+        Pixel partials with respect to the camera-frame vector.
+        """
+        return self._compute_H_cam(ArrayWUnits(p, km))
+
+    def _observe(self, p: np.ndarray, catalogue_row: bool):
+        """
+        Pixel coordinates of a camera-frame vector.
+
+        A catalogue object behind the camera has no image point. A target on
+        the image plane (``z == 0``) keeps the legacy ``(0, 0)``.
+        """
+        if catalogue_row:
+            return tuple(OpNavManager.project(self.camera, p)[0]) if p[2] > 0 else None
+        if p[2] == 0:
+            return (0.0, 0.0)
+        return tuple(OpNavManager.project(self.camera, p)[0])
+
+    def _measurement_frame(self, frame: Frame):
+        """
+        Pixels are in the camera frame.
+        """
+        return self.camera.camera_frame_object
+
+    def _to_camera_axes(self, p: np.ndarray, epoch: EpochArray) -> np.ndarray:
+        """
+        The observation axes are the camera frame already.
+        """
+        return p
+
+    def _axes_state_jacobian(self, p: np.ndarray, epoch: EpochArray, frame: Frame):
+        r"""
+        Derivative of the camera-frame vector by the camera's spacecraft state
+        through its pointing.
+
+        :math:`C\,\partial(R_{ci}\mathbf{u})/\partial[\mathbf{r};\ \mathbf{v}]`
+        at the J2000 line of sight :math:`\mathbf{u} = (C R_{ci})^T\mathbf{p}`,
+        :math:`C` the estimated attitude offset
+        (:meth:`Measurement._camera_pointing_jacobian
+        <scarabaeus.Measurement._camera_pointing_jacobian>`): shape ``(3, 6)``,
+        or None unless the camera has a mounting rotation on a
+        ``"nadirPointingSun"`` spacecraft.
+        """
+        epoch_time = float(np.ravel(epoch.times.values)[0])
+        # Back to the J2000 line of sight: p = C R_ci u, both orthonormal
+        u = self._inertial_rotation(epoch, frame).T @ np.asarray(p, dtype=float)
+        jacobian = self._camera_pointing_jacobian(self.camera, epoch_time, u, frame)
+        # The estimated attitude offset turns the camera frame last
+        return None if jacobian is None else self._attitude_matrix(self._attitude_offset()[0]) @ jacobian
+
+    def _extra_partial(
+        self,
+        Hrow: np.ndarray,
+        comp_name: str,
+        comp_dim: int,
+        comp_body,
+        start: int,
+        comp_def,
+        epoch: EpochArray,
+        frame: Frame,
+        p: np.ndarray,
+        H_pos_obs: np.ndarray,
+        H_vel_obs: np.ndarray | None,
+    ):
+        """
+        Columns of the camera intrinsics and attitude, for this camera's
+        components.
+
+        Notes
+        -----
+        The camera-frame vector is :math:`\\mathbf{p} =
+        \\exp(-[\\boldsymbol{\\theta}\\times])\\,\\mathbf{p}_0`, so
+        ``cam_attitude`` gets :math:`H\\,[\\mathbf{p}\\times]\\,
+        J_l(-\\boldsymbol{\\theta})`, :math:`J_l` the left Jacobian of
+        :meth:`_left_jacobian`, times one state unit in rad.
+        """
+        if getattr(comp_body, "spice_id", None) != getattr(self._camera, "spice_id", None):
+            return
+        x_c, y_c, z_c = p
+
+        # Camera focal length [fx, fy] (K[0,0] and K[1,1])
+        # u = fx*x_c/z_c + cx,  v = fy*y_c/z_c + cy
+        if self._component_matches("cam_focal_length", comp_name):
+            if z_c != 0:
+                Hrow[0, start] = x_c / z_c  # du/dfx
+                Hrow[1, start + 1] = y_c / z_c  # dv/dfy
+
+        # Camera principal point offset [cx, cy] (K[0,2] and K[1,2])
+        # u = fx*x_c/z_c + cx → du/dcx = 1, du/dcy = 0
+        elif self._component_matches("cam_pp_offset", comp_name):
+            Hrow[0, start] = 1.0
+            Hrow[1, start + 1] = 1.0
+
+        # Camera attitude θ: p = exp(-[θ×]) p0 → dp/dθ = [p×] J_l(-θ)
+        elif self._component_matches("cam_attitude", comp_name):
+            theta, scale = self._attitude_offset()
+            dp_dtheta = Utils.skew(p) @ self._left_jacobian(-theta)
+            Hrow[:, start : start + 3] = (self._direction_jacobian(p) @ dp_dtheta) * scale
+
+    # endregion Hooks #
     # ----------------#
 
-    # image-index helpers ---
-
-    def set_image_epochs(self, image_epochs: list | None):
+    # ----------------#
+    # region Methods #
+    # ----------------#
+    def _attitude_offset(self) -> tuple:
         """
-        Enable per-image centroid biases.
+        Rotation vector of the camera frame from its nominal attitude, read
+        from the state.
+
+        Returns
+        -------
+        theta : numpy.ndarray
+            ``(3,)`` rotation vector, rad; zeros when the state holds no
+            ``cam_attitude`` entry of this camera or declares it without a
+            value.
+        scale : numpy.ndarray
+            ``(3,)`` one state unit of each element in rad: the factor turning
+            a partial per rad into one per state unit.
+        """
+        camera_sid = getattr(self._camera, "spice_id", None)
+        for entry in self._state_entries():
+            if not self._component_matches("cam_attitude", entry[0]):
+                continue
+            if getattr(entry[4], "spice_id", None) != camera_sid:
+                continue
+            value = entry[5] if len(entry) > 5 else None
+            quantity = getattr(value, "quantity", value)
+            if quantity is None:
+                break
+            if getattr(quantity, "units", None) is None:
+                theta = np.asarray(np.ravel(getattr(quantity, "values", quantity)), dtype=float)
+                return theta, np.ones(3)
+            theta = np.ravel(ArrayWUnits.values_in(quantity, rad))
+            scale = np.ravel(ArrayWUnits.values_in(ArrayWUnits(np.ones(3), quantity.units), rad))
+            return theta, scale
+        return np.zeros(3), np.ones(3)
+
+    @staticmethod
+    def _attitude_matrix(theta: np.ndarray) -> np.ndarray:
+        """
+        Rotation :math:`\\exp(-[\\boldsymbol{\\theta}\\times])` taking
+        nominal camera-frame coordinates to those of the frame turned by
+        :math:`\\boldsymbol{\\theta}`.
 
         Parameters
         ----------
-        image_epochs : list[float] | None
-            Ordered list of observation epoch values, one per image.
-            Image index equals the position in the list.
-            Pass ``None`` to revert to global-bias mode.
-        """
-        if image_epochs is None:
-            self._epoch_to_image_index = None
-        else:
-            self._epoch_to_image_index = {
-                float(t): i for i, t in enumerate(image_epochs)
-            }
+        theta : numpy.ndarray
+            ``(3,)`` rotation vector, rad.
 
-    def set_image_index(self, mapping: dict | None):
-        """Set the epoch-to-image mapping directly.
+        Returns
+        -------
+        numpy.ndarray
+            ``(3, 3)`` rotation, by Rodrigues' formula
+            :math:`I - \\sin\\phi\\,[\\mathbf{k}\\times] + (1 - \\cos\\phi)
+            [\\mathbf{k}\\times]^2` with :math:`\\phi = |\\boldsymbol{\\theta}|`
+            and :math:`\\mathbf{k} = \\boldsymbol{\\theta} / \\phi`; the
+            identity at :math:`\\phi = 0`.
+        """
+        phi = float(np.linalg.norm(theta))
+        if phi == 0.0:
+            return np.eye(3)
+        K = Utils.skew(theta / phi)
+        return np.eye(3) - np.sin(phi) * K + (1.0 - np.cos(phi)) * (K @ K)
+
+    @staticmethod
+    def _left_jacobian(phi_vector: np.ndarray) -> np.ndarray:
+        """
+        Left Jacobian of SO(3), :math:`J_l(\\boldsymbol{\\phi})`, with
+        :math:`\\exp([(\\boldsymbol{\\phi} + \\delta\\boldsymbol{\\phi})\\times])
+        = \\exp([J_l\\,\\delta\\boldsymbol{\\phi}\\times])\\,
+        \\exp([\\boldsymbol{\\phi}\\times])` to first order.
 
         Parameters
         ----------
-        mapping : dict or None
-            ``{epoch_value: image_index}`` mapping used to pick the per-image slot
-            of a stacked ``centroid_bias``, or ``None`` to clear it. Use
-            :meth:`set_image_epochs` to build it from an ordered list of epochs.
+        phi_vector : numpy.ndarray
+            ``(3,)`` rotation vector, rad.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(3, 3)`` matrix :math:`I + (2\\sin^2(\\phi/2)/\\phi)
+            [\\mathbf{k}\\times] + (1 - \\sin\\phi/\\phi)[\\mathbf{k}\\times]^2`;
+            the identity at :math:`\\phi = 0`.
         """
-        self._epoch_to_image_index = mapping
+        phi = float(np.linalg.norm(phi_vector))
+        if phi == 0.0:
+            return np.eye(3)
+        K = Utils.skew(phi_vector / phi)
+        return (
+            np.eye(3)
+            + (2.0 * np.sin(phi / 2.0) ** 2 / phi) * K
+            + (1.0 - np.sin(phi) / phi) * (K @ K)
+        )
 
     def _get_rel_cam_pos(self, target: Body, epoch: EpochArray) -> ArrayWUnits:
         """
@@ -210,229 +503,17 @@ class CentroidingIdeal(Measurement):
 
         Notes
         -----
-        The SPICE camera frame is tried first. When SPICE cannot resolve it, the
-        inertial position relative to the camera's host body is rotated with
-        :meth:`Camera.get_rotation_to_camera`.
+        The J2000 position relative to the camera's host body
+        (:meth:`Measurement._relative_state`) is rotated with
+        :meth:`Camera.get_rotation_to_camera`, the observer and rotation of
+        :meth:`_inertial_rotation` and :meth:`_state_rotation`, so the forward
+        model and the partials share one geometry.
         """
-        try:
-            return SpiceManager.get_state(
-                trgt_bdy=target.name,
-                epoch_time=epoch.times.values,
-                reference_frame=self.camera.camera_frame,
-                obsvr_bdy=self.camera.name,
-            )[0:3]
-        except Exception:
-            rel_inertial = SpiceManager.get_state(
-                trgt_bdy=target.name,
-                epoch_time=epoch.times.values,
-                reference_frame="J2000",
-                # spkezr takes the body as a string; a bare int SPICE ID is
-                # passed through as blank and resolves to nothing.
-                obsvr_bdy=str(self.camera.associated_body_spice_id),
-            )[0:3]
-            R_ci = self.camera.get_rotation_to_camera(epoch.times.values)
-            r_cam = R_ci @ rel_inertial.values
-            return ArrayWUnits(r_cam, rel_inertial.units)
-
-    def observed_measurements(
-        self,
-        file_name,
-        meas_name: str = "meas_sim",
-        units=None,
-        frame: Frame = J2000,
-        image_epochs: list | None = None,
-    ):
-        """
-        Load centroiding measurements from a .json file.
-
-        Parameters
-        ----------
-        file_name : str
-            Name of the .json file holding the measurements.
-        meas_name : str, optional
-            Key of the measurement block to read. Defaults to ``'meas_sim'``.
-        units : Units, optional
-            Units to interpret the stored values in. Defaults to ``None``.
-        frame : Frame, optional
-            Reference frame the loaded measurements are expressed in. Defaults
-            to ``J2000``.
-        image_epochs : list of float, optional
-            Ordered list of observation epoch values, one per image. Must be
-            provided when the state vector contains a stacked
-            ``centroid_bias_<suffix>`` entry (dimension > 2). Defaults to ``None``.
-
-        Returns
-        -------
-        ObsData
-            The observation tuple returned by
-            :meth:`Measurement.observed_measurements`.
-        """
-        result = super().observed_measurements(file_name, meas_name, units, frame)
-        if image_epochs is not None:
-            self.set_image_epochs(image_epochs)
-        return result
-
-    def computed_measurements(
-        self,
-        target: Body,
-        epoch_array: EpochArray = None,
-        epoch_start: EpochArray = None,
-        epoch_end: EpochArray = None,
-        tstep: float = 1.0,
-        frame: Frame = J2000,
-        noisy: bool = False,
-        image_epochs: list | None = None,
-    ) -> ArrayWFrame:
-        """
-        Compute the pixel centroid of a target at each epoch.
-
-        Parameters
-        ----------
-        target : Body
-            The target body to image.
-        epoch_array : EpochArray, optional
-            Array of epochs at which to compute the measurement. Defaults to
-            ``None``.
-        epoch_start : EpochArray, optional
-            Start epoch when building the array internally. Defaults to ``None``.
-        epoch_end : EpochArray, optional
-            End epoch when building the array internally. Defaults to ``None``.
-        tstep : float, optional
-            Time step [s] when building the array internally. Defaults to ``1``.
-        frame : Frame, optional
-            Reference frame for the computation. Defaults to ``J2000``.
-        noisy : bool, optional
-            When ``True``, adds Gaussian noise scaled by ``sigma``. Defaults to
-            ``False``.
-        image_epochs : list of float, optional
-            Ordered list of observation epoch values, one per image, passed to
-            :meth:`set_image_epochs` first. Needed when the state holds a stacked
-            ``centroid_bias``. Defaults to ``None``.
-
-        Returns
-        -------
-        t1, t2, t3, meas : tuple
-            Four values, per the contract in
-            :meth:`~scarabaeus.Measurement.computed_measurements`.
-
-            This observable is **single-epoch** -- unlike a two-way radiometric
-            measurement it is not spread across a light-time path with distinct
-            transmit, reflect and receive times -- so ``t1``, ``t2`` and ``t3``
-            are all the observation epoch. They are returned, rather than a bare
-            measurement, because the estimator reads ``t1`` when detrending
-            residuals and matches measurements on ``t2``; collapsing them here
-            is a correct statement about this observable, not padding.
-
-            ``meas`` is the computed observable as an ``ArrayWFrame``.
-
-        Raises
-        ------
-        MissingImageIndexError
-            If the state holds one ``(bu, bv)`` bias per image (more than
-            two elements) and no epoch-to-image mapping is set.
-        """
-        if image_epochs is not None:
-            self.set_image_epochs(image_epochs)
-
-        ## Input check
-        epoch_array = Measurement._resolve_epoch_array(
-            epoch_array, epoch_start, epoch_end, tstep
-        )
-
-        # Extract full bias vector once (dim=2 global, dim=2*n_images stacked per-image).
-        _bias_full = self._extract_bias("centroid_bias", None)
-        if (
-            _bias_full is not None
-            and _bias_full.values.size > 2
-            and self._epoch_to_image_index is None
-        ):
-            raise CentroidingIdeal.MissingImageIndexError(
-                f"The centroid bias has {_bias_full.values.size} elements, so it "
-                "holds one (bu, bv) bias per image, but no epoch-to-image "
-                "mapping is set and the bias of each epoch is undefined. Call "
-                "set_image_epochs() (or pass image_epochs=) first."
-            )
-
-        meas_list = []
-
-        for epoch in epoch_array:
-            # A single (bu, bv) pair is global: it applies to every image.
-            if (
-                self._epoch_to_image_index is not None
-                and _bias_full is not None
-                and _bias_full.values.size > 2
-            ):
-                _iidx = self._epoch_to_image_index.get(float(epoch.times.values))
-                _bvals = _bias_full.values.ravel()
-                if _iidx is not None and 2 * _iidx + 1 < len(_bvals):
-                    bias_awu = ArrayWUnits(
-                        _bvals[2 * _iidx : 2 * (_iidx + 1)], _bias_full.units
-                    )
-                else:
-                    bias_awu = None
-            else:
-                bias_awu = _bias_full
-
-            rel_cam_pos = self._get_rel_cam_pos(target, epoch)
-
-            r_cam = rel_cam_pos.values  # (3,)
-            if r_cam[2] == 0:
-                u = 0.0
-                v = 0.0
-            else:
-                u, v = OpNavManager.project(self.camera, r_cam)[0]
-
-            # Apply pixel bias [bu, bv]
-            if bias_awu is not None:
-                b = bias_awu.values.ravel()
-                u = u + b[0]
-                v = v + b[1]
-
-            u_meas = ArrayWUnits(u, None)
-            v_meas = ArrayWUnits(v, None)
-
-            # Noise (independent on u, v)
-            if noisy and self._sigma is not None:
-                if self._sigma.size == 2:
-                    sig_u, sig_v = self._sigma[0], self._sigma[1]
-                else:
-                    sig_u = sig_v = self._sigma
-
-                u_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0, sigma=sig_u.values, units=sig_u.units
-                )
-                v_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0, sigma=sig_v.values, units=sig_v.units
-                )
-
-            meas_list.append((u_meas, v_meas))
-
-        # Pack into ArrayWFrame
-        values_u = np.array([m[0].values for m in meas_list])
-        values_v = np.array([m[1].values for m in meas_list])
-        units_u = meas_list[0][0].units
-        units_v = meas_list[0][1].units
-
-        # Ensure consistent units (ideal model usually unitless / pixel)
-        if units_u != units_v:
-            raise RuntimeError("multiple units are extracted from the measurements.")
-
-        meas_AWF = ArrayWFrame(
-            np.column_stack((values_u, values_v)),
-            units_u,
-            self.camera.camera_frame_object,
-        )
-
-        # Single-epoch observable: there is no light-time path with distinct
-        # transmit / reflect / receive times to distinguish, so all three
-        # collapse to the observation epoch. Returned because the estimator
-        # detrends on t1 and matches measurements on t2 -- see
-        # Measurement.computed_measurements for the contract.
-        t1 = epoch_array
-        t2 = epoch_array
-        t3 = epoch_array
-
-        return t1, t2, t3, meas_AWF
+        rel = np.asarray(
+            np.ravel(self._relative_state(target, epoch, "J2000").values), dtype=float
+        )[0:3]
+        R_ci = np.asarray(self.camera.get_rotation_to_camera(epoch.times.values), dtype=float)
+        return ArrayWUnits(R_ci @ rel, km)
 
     # -----------------------------#
     #   Analytic Partial Derivs    #
@@ -503,140 +584,5 @@ class CentroidingIdeal(Measurement):
         """
         return np.zeros((2, 3), dtype=float)
 
-    # -----------------------------#
-    #   Public Partials Interface  #
-    # -----------------------------#
-    def _partials(
-        self,
-        target: Spacecraft,
-        epoch: EpochArray,
-        frame: Frame = J2000,
-    ) -> list:
-        """
-        Assemble the ``u`` and ``v`` rows of the global H-tilde.
-
-        Parameters
-        ----------
-        target : Spacecraft
-            The body being imaged.
-        epoch : EpochArray
-            Single epoch at which the partials are evaluated.
-        frame : Frame, optional
-            Reference frame of the state. Defaults to ``J2000``.
-
-        Returns
-        -------
-        h_tilde : list
-            ``[row_u, row_v]``, each a list of floats as long as the state.
-            Without a ``state_definition`` each row holds the target position and
-            velocity partials only.
-
-        Raises
-        ------
-        MissingImageIndexError
-            If the state holds a stacked per-image ``centroid_bias`` (dimension
-            > 2) and no epoch-to-image mapping is set.
-
-        Notes
-        -----
-        The imaged body's position enters with :math:`+H_{pos}` and the camera's
-        host body with :math:`-H_{pos}`, since the camera-frame position is
-        :math:`R_{ci} (\\mathbf{r}_{target} - \\mathbf{r}_{camera})`. Velocity
-        columns are zero. Components of the camera body get the identity for a
-        global ``centroid_bias`` (or ones in the current image's two columns when
-        it is stacked), :math:`x_c / z_c` and :math:`y_c / z_c` for the focal
-        lengths :math:`f_x, f_y`, and ones for the principal-point offsets
-        :math:`c_x, c_y`. Every other component gets zeros.
-        """
-        # Target position in camera frame (needed for Jacobian)
-        rel_cam_pos = self._get_rel_cam_pos(target, epoch)
-
-        # Rotation from inertial (frame) to camera frame — needed for H_pos_inertial
-        R_ci = self.camera.get_rotation_to_camera(epoch.times.values)
-
-        # 2×3 Jacobians in inertial frame
-        H_pos_inertial = self._compute_H_pos_inertial(rel_cam_pos, R_ci)  # 2×3
-        H_vel = self._compute_H_vel_target()  # 2×3
-
-        # Camera-frame coordinates for intrinsic _partials
-        x_c, y_c, z_c = rel_cam_pos.values
-
-        # Allowed state patterns
-        state_allowed = StateDefinition._generate_allowed_state_dictionary()
-        target_sid = getattr(target, "spice_id", None)
-        cam_sid = getattr(self._camera, "spice_id", None)
-
-        # If no state_definition: assume only target pos+vel (legacy behavior)
-        if self._state_definition is None:
-            row_u = list(H_pos_inertial[0]) + list(H_vel[0])
-            row_v = list(H_pos_inertial[1]) + list(H_vel[1])
-            return [row_u, row_v]
-
-        # Column layout of the estimated state, so each component writes into
-        # its own slice instead of the row being assembled by appending.
-        n_state, components = self._state_layout()
-        H = np.zeros((2, n_state))
-
-        for comp_name, comp_dim, comp_body, start in components:
-            comp_body_sid = getattr(comp_body, "spice_id", None)
-
-            # Position (inertial frame) ---
-            # r_cam = R_ci @ (r_target − r_camera_body), and H_pos_inertial is
-            # d(u, v)/d(r_target − r_camera_body), so
-            # imaged body (target):        dmeas/dr_target = +H
-            # spacecraft  (camera body):   dmeas/dr_sc     = −H
-            # Both may be estimated at once, so every position block is visited
-            # rather than resolving a single one.
-            if state_allowed["position"][2].match(comp_name):
-                if comp_body_sid == target_sid:
-                    H[:, start : start + 3] = H_pos_inertial
-                elif comp_body_sid == cam_sid:
-                    H[:, start : start + 3] = -H_pos_inertial
-
-            # Velocity is left at zero: the instantaneous model has no velocity
-            # dependence for either body.
-            elif state_allowed["velocity"][2].match(comp_name):
-                continue
-
-            elif comp_body_sid != cam_sid:
-                # The remaining components are all camera intrinsics/biases.
-                continue
-
-            # Centroid pixel bias ---
-            # Global (dim=2): du/d[bu,bv] = [1,0], dv/d[bu,bv] = [0,1].
-            # Stacked per-image (dim=2*N): indicator at slot [2*img, 2*img+1].
-            if state_allowed["centroid_bias"][2].match(comp_name):
-                if self._epoch_to_image_index is not None and comp_dim > 2:
-                    _cur = self._epoch_to_image_index.get(float(epoch.times.values))
-                    if _cur is not None and 2 * _cur + 1 < comp_dim:
-                        H[0, start + 2 * _cur] = 1.0
-                        H[1, start + 2 * _cur + 1] = 1.0
-                elif comp_dim > 2:
-                    raise CentroidingIdeal.MissingImageIndexError(
-                        f"State component '{comp_name}' has dimension {comp_dim}, so it "
-                        "holds one (bu, bv) bias per image, but no epoch-to-image "
-                        "mapping is set and the partial for this epoch is undefined. "
-                        "Call set_image_epochs() (or pass image_epochs= to "
-                        "observed_measurements/computed_measurements) before computing "
-                        "partials."
-                    )
-                else:
-                    H[0, start] = 1.0  # global mode (dim=2)
-                    H[1, start + 1] = 1.0
-
-            # Camera focal length [fx, fy] (K[0,0] and K[1,1])
-            # u = fx*x_c/z_c + cx,  v = fy*y_c/z_c + cy
-            elif state_allowed["cam_focal_length"][2].match(comp_name):
-                if z_c != 0:
-                    H[0, start] = x_c / z_c  # du/dfx
-                    H[1, start + 1] = y_c / z_c  # dv/dfy
-
-            # Camera principal point offset [cx, cy] (K[0,2] and K[1,2])
-            # u = fx*x_c/z_c + cx → du/dcx = 1, du/dcy = 0
-            elif state_allowed["cam_pp_offset"][2].match(comp_name):
-                H[0, start] = 1.0
-                H[1, start + 1] = 1.0
-
-            # Any other component leaves its columns at zero.
-
-        return [H[0].tolist(), H[1].tolist()]
+    # endregion Methods #
+    # ----------------#

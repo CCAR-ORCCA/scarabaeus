@@ -17,6 +17,7 @@ from scarabaeus import (
     ImpulsiveBurn,
     SmoothedImpulsiveBurn,
     YarkovskyEffect,
+    RelativisticAcceleration,
     ThermalRadiation,
     AntennaRadiationPressure,
     FirstOrderGaussMarkov,
@@ -25,28 +26,31 @@ from scarabaeus import (
     PiecewisePolynomialAcceleration,
     Frame,
     Maneuver,
+    DynamicalUtils,
+    StateDefinition,
 )
 
 import numpy as np
 import re
-import os
 import warnings
 from autograd import jacobian
 from autograd.numpy.numpy_boxes import ArrayBox
-import copy
 from pathlib import Path
 
+import scarabaeus.utils.NumpyWrapper as NumpyWrapper
 from scarabaeus.timeAndFrame.EpochArray import EpochArray
 from scarabaeus.utils.Serialization import (
     owner_to_dict,
     owner_from_dict,
+    awu_to_dict,
+    awu_from_dict,
     scalar_to_dict,
     scalar_from_dict,
     dump as _dump_serialized,
     load as _load_serialized,
 )
 
-kg, km, sec, N = Units.get_units(["kg", "km", "sec", "N"])
+km, sec, unitless = Units.get_units(["km", "sec", "unitless"])
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 # Recurring partial-derivative units, precomputed once. Building these via
@@ -84,70 +88,6 @@ _EMISSION_SCALE_FACTORS = {
 _SPH_MODE = "SphericalHarmonicsGravity"
 
 
-def _sph_mode_key(index: int, body_name: str) -> str:
-    """Build the mode-list key of one spherical-harmonics field.
-
-    Parameters
-    ----------
-    index : int
-        0-based position of the field among the model's harmonics fields.
-    body_name : str
-        Name of the body carrying the field.
-
-    Returns
-    -------
-    str
-        ``"SphericalHarmonicsGravity"`` for the first field, otherwise
-        ``"SphericalHarmonicsGravity[<BODY>]"`` with the body name upper-cased.
-    """
-    return _SPH_MODE if index == 0 else f"{_SPH_MODE}[{str(body_name).upper()}]"
-
-
-def _is_sph_mode(mode: str) -> bool:
-    """Check whether a mode-list entry names a spherical-harmonics field.
-
-    Parameters
-    ----------
-    mode : str
-        Mode-list entry.
-
-    Returns
-    -------
-    bool
-        ``True`` for ``"SphericalHarmonicsGravity"`` and for any
-        ``"SphericalHarmonicsGravity[<BODY>]"`` key.
-    """
-    return mode == _SPH_MODE or mode.startswith(f"{_SPH_MODE}[")
-
-
-def _beta_to_dict(beta):
-    """
-    Convert a Gauss-Markov inverse correlation time to a JSON-friendly value.
-
-    ``beta`` is stored as whatever the caller passed (a scalar or a 3-vector,
-    array or list), but a raw ``ndarray`` would come back as a list from JSON
-    and as an array from pickle, so a saved dict would not compare equal to the
-    one it was written from. Everything array-like is flattened to a list here,
-    which is also what :class:`FirstOrderGaussMarkov` re-coerces on the way in.
-
-    Parameters
-    ----------
-    beta : float or array_like or None
-        Inverse correlation time, in 1/s.
-
-    Returns
-    -------
-    float or list of float or None
-        ``None`` unchanged, a scalar as a ``float``, anything else as a flat
-        list of floats.
-    """
-    if beta is None:
-        return None
-    if np.isscalar(beta):
-        return float(beta)
-    return np.asarray(beta, dtype=float).ravel().tolist()
-
-
 class ForceModelTranslation(ForceModel):
     """High-level translational dynamics force model.
 
@@ -168,6 +108,7 @@ class ForceModelTranslation(ForceModel):
             + \\mathbf{a}_\\text{SRP}
             + \\mathbf{a}_\\text{thrust}
             + \\mathbf{a}_\\text{Yark}
+            + \\mathbf{a}_\\text{rel}
             + \\mathbf{a}_\\text{FOGM}
             + \\cdots
 
@@ -203,6 +144,10 @@ class ForceModelTranslation(ForceModel):
     nplate_SRP : bool, optional
         Enable a multi-facet (n-plate) SRP model. Takes precedence over
         ``cannonball_SRP``.
+    eta_srp : float, optional
+        SRP scale factor applied when the state holds no ``eta_srp`` entry
+        for the spacecraft, i.e. when it is neither estimated nor considered.
+        A state entry takes precedence. Unitless, default ``1.0``.
     polyhedral_gravity : bool, optional
         Enable constant-density polyhedral (shape-model) gravity for the
         propagation origin. Replaces the default point mass, since a shape
@@ -262,11 +207,27 @@ class ForceModelTranslation(ForceModel):
         Enable continuous-thrust (finite burn) modeling.
     maneuver : Maneuver, optional
         Maneuver definition object for finite-burn or impulsive dynamics.
+    finite_burn_frame : str, optional
+        Thrust frame the finite-burn direction and its RA/DEC biases are given
+        in: ``"inertial"`` (the propagation frame, the default) or ``"CVN"``
+        (Y along the velocity, Z along the orbit normal); see
+        :class:`~scarabaeus.FiniteBurn`.
     yarkovsky_effect : bool, optional
         Enable Yarkovsky effect modeling.
+    relativistic_acceleration : RelativisticAcceleration, optional
+        Post-Newtonian correction about the propagation origin, with its
+        Schwarzschild, de Sitter and Lense-Thirring terms switched on
+        separately; see :class:`~scarabaeus.RelativisticAcceleration`. A
+        ``gamma_rel`` or ``beta_rel`` entry in the state is read in place of
+        the configured value and estimated. Defaults to ``None`` (off).
     thermal_radiation : bool, optional
         Enable the recoil of the heat the spacecraft radiates, scaled by the
         estimable ``eta_thermal``. Requires ``thermal_model``.
+    eta_thermal : float, optional
+        Thermal-radiation scale factor applied when the state holds no
+        ``eta_thermal`` entry for the spacecraft, i.e. when it is neither
+        estimated nor considered. A state entry takes precedence. Unitless,
+        default ``1.0``.
     thermal_model : dict or str, optional
         Temperature tables and radiating surfaces, or the path of a JSON file
         holding them; see :class:`~scarabaeus.ThermalRadiation`.
@@ -276,6 +237,37 @@ class ForceModelTranslation(ForceModel):
         ``antenna_emitters``.
     antenna_emitters : list of dict, optional
         The emitters; see :class:`~scarabaeus.AntennaRadiationPressure`.
+    eta_antenna : float, optional
+        Antenna-recoil scale factor applied when the state holds no
+        ``eta_antenna`` entry for the spacecraft, i.e. when it is neither
+        estimated nor considered. A state entry takes precedence. Unitless,
+        default ``1.0``.
+    first_order_gauss_markov : bool, optional
+        Enable a first-order Gauss-Markov empirical acceleration, estimated
+        through a dynamic ``a_fogm`` state entry; see
+        :class:`~scarabaeus.FirstOrderGaussMarkov`.
+    fogm_beta : ArrayWUnits, optional
+        Decay rates of the first-order Gauss-Markov acceleration, of dimension
+        1/time, one for every axis or one per axis. Required when
+        ``first_order_gauss_markov`` is on and the state carries no
+        ``beta_fogm`` entry, which otherwise takes precedence.
+    piecewise_first_order_gauss_markov : bool, optional
+        Enable a piecewise first-order Gauss-Markov empirical acceleration over
+        a fixed grid of batches anchored at ``t0``, estimated through a dynamic
+        ``a_pfogm`` state entry; see
+        :class:`~scarabaeus.PiecewiseFirstOrderGaussMarkov`. Cannot be combined
+        with ``first_order_gauss_markov``.
+    pfogm_beta : ArrayWUnits, optional
+        Decay rates of the piecewise Gauss-Markov batches, of dimension 1/time:
+        one for every axis and batch, one per axis, or one per axis and batch
+        in the stacked order of ``a_pfogm``. The active batch decays at these
+        rates. Required when ``piecewise_first_order_gauss_markov`` is on and
+        the state carries no ``beta_pfogm`` entry, which otherwise takes
+        precedence.
+    pfogm_batch_length : ArrayWUnits, optional
+        Duration of each piecewise Gauss-Markov batch, of dimension time.
+    pfogm_n_batches : int, optional
+        Number of piecewise Gauss-Markov batches.
     piecewise_polynomial : bool, optional
         Enable a deterministic empirical acceleration that is a polynomial in
         time over each batch of a fixed grid anchored at ``t0``; see
@@ -288,8 +280,8 @@ class ForceModelTranslation(ForceModel):
         batch, ``3 * ppoly_n_batches`` coefficients) or ``1`` for a first-order
         hold (linear per batch and continuous across batches,
         ``3 * (ppoly_n_batches + 1)`` node values).
-    ppoly_batch_length : float, optional
-        Duration of each batch, in seconds.
+    ppoly_batch_length : ArrayWUnits, optional
+        Duration of each piecewise polynomial batch, of dimension time.
     ppoly_n_batches : int, optional
         Number of batches.
     ppoly_coefficients : np.ndarray, optional
@@ -339,6 +331,7 @@ class ForceModelTranslation(ForceModel):
     scarabaeus.FiniteBurn : Continuous finite-duration thrust model.
     scarabaeus.ImpulsiveBurn : Instantaneous delta-v model.
     scarabaeus.PiecewisePolynomialAcceleration : Piecewise-in-time empirical acceleration.
+    scarabaeus.RelativisticAcceleration : Post-Newtonian relativistic correction.
     scarabaeus.CustomDynamicModel : User-defined force model added from a script.
 
     Examples
@@ -504,6 +497,43 @@ class ForceModelTranslation(ForceModel):
         that configuration computes.
         """
 
+    class InvalidScaleFactorError(ValueError):
+        """Raised when a fixed scale factor (``eta_srp``, ``eta_thermal``,
+        ``eta_antenna``) is not a finite real scalar."""
+
+    @classmethod
+    def _validate_scale_factor(cls, name: str, value) -> float:
+        """
+        Check a fixed scale factor and return it as a ``float``.
+
+        Parameters
+        ----------
+        name : str
+            Keyword the value was given under, for the error message.
+        value : float
+            Scale factor used when the state holds no entry of that name.
+
+        Returns
+        -------
+        float
+            The scale factor.
+
+        Raises
+        ------
+        InvalidScaleFactorError
+            If ``value`` is not a finite real scalar.
+        """
+        if (
+            isinstance(value, bool)
+            or not np.isscalar(value)
+            or not np.isreal(value)
+            or not np.isfinite(value)
+        ):
+            raise cls.InvalidScaleFactorError(
+                f"{name} must be a finite real scalar, got: {value!r}"
+            )
+        return float(value)
+
     def __init__(
         self,
         primary_body: Spacecraft,
@@ -513,6 +543,7 @@ class ForceModelTranslation(ForceModel):
         # SRP
         cannonball_SRP: bool = False,
         nplate_SRP: bool = False,
+        eta_srp: float = 1.0,
         # Spherical Harmonics
         sph_harm: bool = False,
         sph_harm_body: CelestialBody | None = None,
@@ -524,26 +555,31 @@ class ForceModelTranslation(ForceModel):
         # Thrust / maneuvers
         finite_burn: bool = False,
         maneuver: Maneuver | None = None,
+        finite_burn_frame: str = "inertial",
         # Smoothed impulsive maneuvers
         smoothed_maneuvers: list | None = None,
         dv_smoothing_factor: float = 1.0,
         # Yarkovsky Effect
         yarkovsky_effect: bool = False,
+        # Relativity
+        relativistic_acceleration: RelativisticAcceleration | None = None,
         # Spacecraft emission (thermal re-radiation, antenna/LIDAR recoil)
         thermal_radiation: bool = False,
         thermal_model=None,
+        eta_thermal: float = 1.0,
         antenna_radiation_pressure: bool = False,
         antenna_emitters: list | None = None,
+        eta_antenna: float = 1.0,
         # First-Order Gauss-Markov
         first_order_gauss_markov: bool = False,
-        fogm_beta: np.ndarray | float | None = None,
+        fogm_beta: ArrayWUnits | None = None,
         fogm_frame: str = "inertial",
         fogm_body_fixed_frame=None,
         fogm_relative_body=None,
         # Piecewise First-Order Gauss-Markov
         piecewise_first_order_gauss_markov: bool = False,
-        pfogm_beta: np.ndarray | float | None = None,
-        pfogm_batch_length: float | None = None,
+        pfogm_beta: ArrayWUnits | None = None,
+        pfogm_batch_length: ArrayWUnits | None = None,
         pfogm_n_batches: int | None = None,
         pfogm_frame: str = "inertial",
         pfogm_body_fixed_frame=None,
@@ -560,7 +596,7 @@ class ForceModelTranslation(ForceModel):
         # Piecewise polynomial (deterministic empirical) acceleration
         piecewise_polynomial: bool = False,
         ppoly_order: int | None = None,
-        ppoly_batch_length: float | None = None,
+        ppoly_batch_length: ArrayWUnits | None = None,
         ppoly_n_batches: int | None = None,
         ppoly_coefficients: np.ndarray | None = None,
         ppoly_frame: str = "inertial",
@@ -599,7 +635,9 @@ class ForceModelTranslation(ForceModel):
             sph_harm_bodies,
         )
         for index, spec in enumerate(self._sph_harm_specs):
-            dynamics_mode_list.append(_sph_mode_key(index, self._sph_spec_name(spec)))
+            dynamics_mode_list.append(
+                ForceModelTranslation._sph_mode_key(index, self._sph_spec_name(spec))
+            )
 
         # Polyhedral (shape-model) gravity
         if polyhedral_gravity:
@@ -622,6 +660,9 @@ class ForceModelTranslation(ForceModel):
             dynamics_mode_list.append("nPlateSRP")
         elif cannonball_SRP:
             dynamics_mode_list.append("CannonballSRP")
+        self._eta_srp = self._validate_scale_factor("eta_srp", eta_srp)
+        self._eta_thermal = self._validate_scale_factor("eta_thermal", eta_thermal)
+        self._eta_antenna = self._validate_scale_factor("eta_antenna", eta_antenna)
 
         # Finite burn
         if finite_burn:
@@ -634,6 +675,16 @@ class ForceModelTranslation(ForceModel):
         # Yarkovsky Effect
         if yarkovsky_effect:
             dynamics_mode_list.append("YarkovskyEffect")
+
+        # Relativistic correction, configured unbound and bound per leg
+        if relativistic_acceleration is not None:
+            if not isinstance(relativistic_acceleration, RelativisticAcceleration):
+                raise self.RelativisticAccelerationTypeError(
+                    "relativistic_acceleration must be a RelativisticAcceleration, "
+                    f"got {type(relativistic_acceleration).__name__}."
+                )
+            dynamics_mode_list.append("RelativisticAcceleration")
+        self._relativistic_acceleration = relativistic_acceleration
 
         # Spacecraft emission. Validated here rather than at binding, so a
         # malformed table or emitter is reported where it was configured.
@@ -698,7 +749,9 @@ class ForceModelTranslation(ForceModel):
         # suppression is provisional and _initialize_force_models revisits it
         # once the origin is known.
         if (
-            not any(_is_sph_mode(mode) for mode in dynamics_mode_list)
+            not any(
+                ForceModelTranslation._is_sph_mode(mode) for mode in dynamics_mode_list
+            )
             and "PolyhedralGravity" not in dynamics_mode_list
         ):
             dynamics_mode_list.append("PointMassGravity")
@@ -735,6 +788,7 @@ class ForceModelTranslation(ForceModel):
         self._polyhedron_scale = polyhedron_scale
 
         self._maneuver = maneuver
+        self._finite_burn_frame = finite_burn_frame
         self._smoothed_maneuvers = (
             list(smoothed_maneuvers) if smoothed_maneuvers else None
         )
@@ -788,6 +842,12 @@ class ForceModelTranslation(ForceModel):
             )
         ):
             self._velocity_partial_active = True
+        # A CVN thrust direction follows the velocity as well.
+        if finite_burn and str(finite_burn_frame).strip().lower() == "cvn":
+            self._velocity_partial_active = True
+        # Every relativistic term depends on the velocity.
+        if relativistic_acceleration is not None:
+            self._velocity_partial_active = True
 
         self._t0 = t0
 
@@ -799,11 +859,20 @@ class ForceModelTranslation(ForceModel):
         # were configured with.
         self._t0_config = t0
 
+        # Propagation origin recorded in a file this model was read from. The
+        # origin itself arrives with the state vector at binding and replaces
+        # this one; see the `origin` property.
+        self._origin = None
+
     # ------------------------------------------------------------------
     # Third bodies
     # ------------------------------------------------------------------
     class ThirdBodyTypeError(TypeError):
         """Raised when ``third_bodies`` holds anything but a CelestialBody."""
+
+    class RelativisticAccelerationTypeError(TypeError):
+        """Raised when ``relativistic_acceleration`` is not a
+        :class:`~scarabaeus.RelativisticAcceleration`."""
 
     class MissingBatchEpochError(ValueError):
         """Raised when a batch-grid model (piecewise Gauss-Markov or piecewise
@@ -884,7 +953,7 @@ class ForceModelTranslation(ForceModel):
             name of the planet, so a barycenter records its planet rather than
             its own display name.
         """
-        is_barycenter = re.search(r"\bbarycenter\b", body.name, re.IGNORECASE)
+        is_barycenter = re.search(r"barycenter\s*$", body.name, re.IGNORECASE)
         name = re.sub(r"\s*barycenter\s*$", "", body.name, flags=re.IGNORECASE)
 
         return {"name": name.strip(), "barycenter": bool(is_barycenter)}
@@ -1016,8 +1085,14 @@ class ForceModelTranslation(ForceModel):
         and re-supplied to :meth:`from_dict` (a file written by :meth:`save`
         carries it alongside). ``t0`` is the epoch the model was configured with,
         which anchors the PFOGM batch grid and the Fourier phase; binding to a leg
-        does not change it. Maneuver objects and custom models cannot be serialized
-        (both hold user callables); only their presence is recorded.
+        does not change it. A finite-burn maneuver is written in full
+        (:meth:`Maneuver.to_dict`), so a burn leg read back with
+        :meth:`from_dict` propagates the same burn. ``origin`` is the
+        propagation origin the model is bound to (see :attr:`origin`), ``None``
+        before binding; it is a record of the run, and a model read back takes
+        its origin from the state it is next bound to. Custom models and the
+        ImpulsiveBurn objects behind smoothed maneuvers cannot be serialized;
+        only their presence is recorded.
 
         Returns
         -------
@@ -1025,8 +1100,10 @@ class ForceModelTranslation(ForceModel):
             The constructor options, readable by :meth:`from_dict`.
         """
         dml = self._dynamics_mode_list
+        origin = self.origin
         return {
             "t0": self._t0_to_dict(self._t0_config),
+            "origin": owner_to_dict(origin) if origin is not None else None,
             # Name plus a barycenter flag: a system barycenter is not in the
             # constants library under its own name, so the flag is what lets
             # from_dict rebuild it through CelestialBody.barycenter().
@@ -1035,7 +1112,8 @@ class ForceModelTranslation(ForceModel):
             ],
             "cannonball_SRP": "CannonballSRP" in dml,
             "nplate_SRP": "nPlateSRP" in dml,
-            "sph_harm": any(_is_sph_mode(mode) for mode in dml),
+            "eta_srp": self._eta_srp,
+            "sph_harm": any(ForceModelTranslation._is_sph_mode(mode) for mode in dml),
             "polyhedral_gravity": "PolyhedralGravity" in dml,
             "polyhedron": self._polyhedron_to_dict(),
             "sph_harm_body": (
@@ -1060,21 +1138,29 @@ class ForceModelTranslation(ForceModel):
                 for spec in self._sph_harm_specs
             ],
             "finite_burn": "FiniteBurn" in dml,
+            "finite_burn_frame": self._finite_burn_frame,
             "yarkovsky_effect": "YarkovskyEffect" in dml,
+            "relativistic_acceleration": (
+                self._relativistic_acceleration.to_dict()
+                if self._relativistic_acceleration is not None
+                else None
+            ),
             "thermal_radiation": "ThermalRadiation" in dml,
             "thermal_model": (
                 ThermalRadiation.model_to_dict(self._thermal_model)
                 if self._thermal_model is not None
                 else None
             ),
+            "eta_thermal": self._eta_thermal,
             "antenna_radiation_pressure": "AntennaRadiationPressure" in dml,
+            "eta_antenna": self._eta_antenna,
             "antenna_emitters": (
                 AntennaRadiationPressure.emitters_to_dict(self._antenna_emitters)
                 if self._antenna_emitters is not None
                 else None
             ),
             "first_order_gauss_markov": self._first_order_gauss_markov,
-            "fogm_beta": _beta_to_dict(self._fogm_beta),
+            "fogm_beta": awu_to_dict(self._fogm_beta),
             "fogm_frame": self._fogm_frame,
             "fogm_body_fixed_frame": (
                 getattr(self._fogm_body_fixed_frame, "name", self._fogm_body_fixed_frame)
@@ -1087,8 +1173,8 @@ class ForceModelTranslation(ForceModel):
                 else None
             ),
             "piecewise_first_order_gauss_markov": self._piecewise_first_order_gauss_markov,
-            "pfogm_beta": _beta_to_dict(self._pfogm_beta),
-            "pfogm_batch_length": self._pfogm_batch_length,
+            "pfogm_beta": awu_to_dict(self._pfogm_beta),
+            "pfogm_batch_length": awu_to_dict(self._pfogm_batch_length),
             "pfogm_n_batches": self._pfogm_n_batches,
             "pfogm_frame": self._pfogm_frame,
             "pfogm_body_fixed_frame": (
@@ -1131,7 +1217,7 @@ class ForceModelTranslation(ForceModel):
             ),
             "piecewise_polynomial": self._piecewise_polynomial,
             "ppoly_order": self._ppoly_order,
-            "ppoly_batch_length": self._ppoly_batch_length,
+            "ppoly_batch_length": awu_to_dict(self._ppoly_batch_length),
             "ppoly_n_batches": self._ppoly_n_batches,
             "ppoly_coefficients": (
                 np.asarray(self._ppoly_coefficients, dtype=float).ravel().tolist()
@@ -1149,7 +1235,7 @@ class ForceModelTranslation(ForceModel):
                 if self._ppoly_relative_body is not None
                 else None
             ),
-            "has_maneuver": self._maneuver is not None,
+            "maneuver": self._maneuver.to_dict() if self._maneuver is not None else None,
             "n_smoothed_maneuvers": len(self._smoothed_maneuvers or []),
             "dv_smoothing_factor": self._dv_smoothing_factor,
             "custom_models": list(self._custom_models),
@@ -1174,20 +1260,29 @@ class ForceModelTranslation(ForceModel):
         -------
         ForceModelTranslation
             The rebuilt model, not yet initialized (see
-            :meth:`initialize_force_models`).
+            :meth:`initialize_force_models`). Its :attr:`origin` is the one
+            ``data`` records until it is bound to a state.
 
         Warns
         -----
         UserWarning
             For each part of the configuration that cannot be rebuilt from the
-            file and is left out: a finite-burn maneuver, smoothed impulsive
-            maneuvers, custom models, or a polyhedral gravity model whose shape
-            was not recorded.
+            file and is left out: a finite-burn maneuver the file records only
+            the presence of (written before the maneuver itself was saved),
+            smoothed impulsive maneuvers, custom models, or a polyhedral gravity
+            model whose shape was not recorded.
         """
-        if data.get("has_maneuver"):
+        maneuver = (
+            Maneuver.from_dict(data["maneuver"]) if data.get("maneuver") else None
+        )
+
+        # Files written while to_dict recorded only the flag carry no maneuver.
+        if maneuver is None and data.get("has_maneuver"):
             warnings.warn(
-                "ForceModelTranslation.from_dict cannot reconstruct a Maneuver "
-                "object; the maneuver was omitted.",
+                "ForceModelTranslation.from_dict: this file records a finite-burn "
+                "maneuver but not the maneuver itself (it was written by a "
+                "to_dict that saved only its presence); the burn is left out. "
+                "Write the file again to keep the burn.",
                 UserWarning,
             )
 
@@ -1228,7 +1323,7 @@ class ForceModelTranslation(ForceModel):
 
             sph_body = CelestialBody.from_constants(data["sph_harm_body"])
 
-        return cls(
+        model = cls(
             primary_body=primary_body,
             t0=t0,
             third_bodies=(
@@ -1238,6 +1333,7 @@ class ForceModelTranslation(ForceModel):
             ),
             cannonball_SRP=data.get("cannonball_SRP", False),
             nplate_SRP=data.get("nplate_SRP", False),
+            eta_srp=data.get("eta_srp", 1.0),
             sph_harm=sph_harm,
             sph_harm_body=sph_body,
             sph_harm_order=(data.get("sph_harm_order") or None),
@@ -1251,21 +1347,30 @@ class ForceModelTranslation(ForceModel):
             ],
             sph_degree_max=(data.get("sph_degree_max") or 100),
             finite_burn=data.get("finite_burn", False),
+            maneuver=maneuver,
+            finite_burn_frame=data.get("finite_burn_frame", "inertial"),
             yarkovsky_effect=data.get("yarkovsky_effect", False),
+            relativistic_acceleration=(
+                RelativisticAcceleration.from_dict(data["relativistic_acceleration"])
+                if data.get("relativistic_acceleration")
+                else None
+            ),
             thermal_radiation=data.get("thermal_radiation", False),
             thermal_model=data.get("thermal_model"),
+            eta_thermal=data.get("eta_thermal", 1.0),
             antenna_radiation_pressure=data.get("antenna_radiation_pressure", False),
+            eta_antenna=data.get("eta_antenna", 1.0),
             antenna_emitters=data.get("antenna_emitters"),
             first_order_gauss_markov=data.get("first_order_gauss_markov", False),
-            fogm_beta=data.get("fogm_beta"),
+            fogm_beta=awu_from_dict(data.get("fogm_beta")),
             fogm_frame=data.get("fogm_frame", "inertial"),
             fogm_body_fixed_frame=data.get("fogm_body_fixed_frame"),
             fogm_relative_body=data.get("fogm_relative_body"),
             piecewise_first_order_gauss_markov=data.get(
                 "piecewise_first_order_gauss_markov", False
             ),
-            pfogm_beta=data.get("pfogm_beta"),
-            pfogm_batch_length=data.get("pfogm_batch_length"),
+            pfogm_beta=awu_from_dict(data.get("pfogm_beta")),
+            pfogm_batch_length=awu_from_dict(data.get("pfogm_batch_length")),
             pfogm_n_batches=data.get("pfogm_n_batches"),
             pfogm_frame=data.get("pfogm_frame", "inertial"),
             pfogm_body_fixed_frame=data.get("pfogm_body_fixed_frame"),
@@ -1280,7 +1385,7 @@ class ForceModelTranslation(ForceModel):
             fourier_coefficients=data.get("fourier_coefficients"),
             piecewise_polynomial=data.get("piecewise_polynomial", False),
             ppoly_order=data.get("ppoly_order"),
-            ppoly_batch_length=data.get("ppoly_batch_length"),
+            ppoly_batch_length=awu_from_dict(data.get("ppoly_batch_length")),
             ppoly_n_batches=data.get("ppoly_n_batches"),
             ppoly_coefficients=data.get("ppoly_coefficients"),
             ppoly_frame=data.get("ppoly_frame", "inertial"),
@@ -1288,6 +1393,13 @@ class ForceModelTranslation(ForceModel):
             ppoly_relative_body=data.get("ppoly_relative_body"),
             **cls._polyhedron_from_dict(data.get("polyhedron")),
         )
+
+        # Kept so the model reports, and writes back, the origin of the run it
+        # came from until it is bound to a state of its own.
+        if data.get("origin"):
+            model._origin = owner_from_dict(data["origin"])
+
+        return model
 
     @staticmethod
     def _t0_to_dict(t0):
@@ -1491,6 +1603,25 @@ class ForceModelTranslation(ForceModel):
         return self._primary_body
 
     @property
+    def origin(self) -> "Body | None":
+        """
+        Origin the accelerations are referred to, or ``None``.
+
+        The origin of the state this model is bound to, which the Propagator
+        sets to its propagation origin: one origin for the whole state, shared
+        by the force models of every propagated body. Before binding, a model
+        read back with :meth:`from_dict` reports the origin its file records,
+        and a newly constructed one ``None``.
+
+        Returns
+        -------
+        Body or None
+        """
+        if self._state_vector is not None:
+            return self._state_vector.origin
+        return self._origin
+
+    @property
     def sph_harm_order(self) -> int:
         """Maximum harmonic order (m) used in the spherical harmonics model."""
         return self._sph_harm_order
@@ -1516,8 +1647,26 @@ class ForceModelTranslation(ForceModel):
         return self._sph_harm_degree_max
 
     @property
-    def fogm_beta(self) -> float | None:
-        """Time-correlation coefficient(s) for the first-order Gauss-Markov model."""
+    def eta_srp(self) -> float:
+        """SRP scale factor used when the state holds no ``eta_srp`` entry."""
+        return self._eta_srp
+
+    @property
+    def eta_thermal(self) -> float:
+        """Thermal-radiation scale factor used when the state holds no
+        ``eta_thermal`` entry."""
+        return self._eta_thermal
+
+    @property
+    def eta_antenna(self) -> float:
+        """Antenna-recoil scale factor used when the state holds no
+        ``eta_antenna`` entry."""
+        return self._eta_antenna
+
+    @property
+    def fogm_beta(self) -> ArrayWUnits | None:
+        """Decay rate(s) of the first-order Gauss-Markov acceleration, of
+        dimension 1/time, used when the state carries no ``beta_fogm``."""
         return self._fogm_beta
 
     @property
@@ -1526,13 +1675,14 @@ class ForceModelTranslation(ForceModel):
         return self._fogm_frame
 
     @property
-    def pfogm_beta(self) -> float | None:
-        """Time-correlation coefficient(s) for the piecewise first-order Gauss-Markov model."""
+    def pfogm_beta(self) -> ArrayWUnits | None:
+        """Decay rate(s) of the piecewise first-order Gauss-Markov batches, of
+        dimension 1/time, used when the state carries no ``beta_pfogm``."""
         return self._pfogm_beta
 
     @property
-    def pfogm_batch_length(self) -> float | None:
-        """Duration of each piecewise FOGM batch in seconds."""
+    def pfogm_batch_length(self) -> ArrayWUnits | None:
+        """Duration of each piecewise FOGM batch, of dimension time."""
         return self._pfogm_batch_length
 
     @property
@@ -1571,8 +1721,8 @@ class ForceModelTranslation(ForceModel):
         return self._ppoly_order
 
     @property
-    def ppoly_batch_length(self) -> float | None:
-        """Duration of one batch of the piecewise polynomial acceleration, in seconds."""
+    def ppoly_batch_length(self) -> ArrayWUnits | None:
+        """Duration of one batch of the piecewise polynomial acceleration."""
         return self._ppoly_batch_length
 
     @property
@@ -1607,6 +1757,11 @@ class ForceModelTranslation(ForceModel):
             dynamics until a valid ``Maneuver`` is assigned.
         """
         self._maneuver = value
+
+    @property
+    def finite_burn_frame(self) -> str:
+        """Thrust frame the finite-burn direction is given in."""
+        return self._finite_burn_frame
 
     # ------------------------------------------------------------------
     #  Force listing
@@ -1645,10 +1800,12 @@ class ForceModelTranslation(ForceModel):
         * ``PointMassGravity`` is added at binding when spherical-harmonics
           fields are configured but none is centred on the propagation origin,
           so the origin keeps its monopole.
-        * ``ThreeBodyGravity`` lists the bodies that actually attract: a third
-          body that also carries a harmonics field is dropped (the field
-          already includes its monopole), and every celestial body integrated
-          in the state is added whether or not it was in ``third_bodies``.
+        * ``ThreeBodyGravity`` lists the bodies that actually attract: every
+          celestial body integrated in the state is added whether or not it
+          was in ``third_bodies``, the model itself too when ``third_bodies``
+          is empty, and any body that also carries a harmonics field,
+          configured or integrated, is dropped (the field already includes
+          its monopole).
         * A spherical-harmonics truncation is clamped to the maximum degree of
           its coefficient file.
         """
@@ -1708,7 +1865,7 @@ class ForceModelTranslation(ForceModel):
                 ]
             details = ", ".join(names)
 
-        elif _is_sph_mode(mode):
+        elif ForceModelTranslation._is_sph_mode(mode):
             # Specs and mode keys are built in the same order, so the key's
             # rank among the harmonics keys is the spec's index.
             spec = self._sph_harm_specs[self._sph_mode_keys().index(mode)]
@@ -1733,6 +1890,13 @@ class ForceModelTranslation(ForceModel):
             if self._frame_label(self._pfogm_frame):
                 parts.append(self._frame_label(self._pfogm_frame))
             details = ", ".join(parts)
+
+        elif mode == "RelativisticAcceleration":
+            terms = (model or self._relativistic_acceleration).terms
+            # A heliocentric origin has no de Sitter term to apply
+            if model is not None and not model._de_sitter_active:
+                terms = [term for term in terms if term != "de_sitter"]
+            details = ", ".join(terms)
 
         elif mode == "ThermalRadiation":
             details = f"n_surfaces={len(self._thermal_model['surfaces'])}"
@@ -1927,6 +2091,42 @@ class ForceModelTranslation(ForceModel):
             seen[name] = spec
         return specs
 
+    @staticmethod
+    def _sph_mode_key(index: int, body_name: str) -> str:
+        """Build the mode-list key of one spherical-harmonics field.
+
+        Parameters
+        ----------
+        index : int
+            0-based position of the field among the model's harmonics fields.
+        body_name : str
+            Name of the body carrying the field.
+
+        Returns
+        -------
+        str
+            ``"SphericalHarmonicsGravity"`` for the first field, otherwise
+            ``"SphericalHarmonicsGravity[<BODY>]"`` with the body name upper-cased.
+        """
+        return _SPH_MODE if index == 0 else f"{_SPH_MODE}[{str(body_name).upper()}]"
+
+    @staticmethod
+    def _is_sph_mode(mode: str) -> bool:
+        """Check whether a mode-list entry names a spherical-harmonics field.
+
+        Parameters
+        ----------
+        mode : str
+            Mode-list entry.
+
+        Returns
+        -------
+        bool
+            ``True`` for ``"SphericalHarmonicsGravity"`` and for any
+            ``"SphericalHarmonicsGravity[<BODY>]"`` key.
+        """
+        return mode == _SPH_MODE or mode.startswith(f"{_SPH_MODE}[")
+
     def _sph_mode_keys(self) -> list:
         """Return the mode-list keys of this model's harmonics fields.
 
@@ -1935,7 +2135,11 @@ class ForceModelTranslation(ForceModel):
         list of str
             The keys, in mode-list order.
         """
-        return [mode for mode in self._dynamics_mode_list if _is_sph_mode(mode)]
+        return [
+            mode
+            for mode in self._dynamics_mode_list
+            if ForceModelTranslation._is_sph_mode(mode)
+        ]
 
     def _sph_models(self) -> list:
         """Return the live harmonics models.
@@ -1965,13 +2169,30 @@ class ForceModelTranslation(ForceModel):
         list
             The point masses to hand to :class:`~scarabaeus.ThreeBodyGravity`.
         """
-        if not self._third_bodies or not self._sph_harm_specs:
-            return self._third_bodies
+        return self._less_sph_bodies(self._third_bodies)
+
+    def _less_sph_bodies(self, bodies):
+        """
+        *bodies* without any body that carries a harmonics field.
+
+        Parameters
+        ----------
+        bodies : list or None
+            Bodies to filter.
+
+        Returns
+        -------
+        list or None
+            *bodies* in their own order, less the harmonics bodies; *bodies*
+            itself when it is empty or no field is configured.
+        """
+        if not bodies or not self._sph_harm_specs:
+            return bodies
         return [
-            pm
-            for pm in self._third_bodies
+            body
+            for body in bodies
             if not any(
-                self._names_match(self._sph_spec_name(spec), pm)
+                self._names_match(self._sph_spec_name(spec), body)
                 for spec in self._sph_harm_specs
             )
         ]
@@ -2050,6 +2271,13 @@ class ForceModelTranslation(ForceModel):
             If the piecewise first-order Gauss-Markov or piecewise polynomial
             model is on and no ``t0`` was configured or set to anchor its batch
             grid.
+        FirstOrderGaussMarkov.MissingBetaError
+            If the first-order Gauss-Markov model is on with neither
+            ``fogm_beta`` nor a ``beta_fogm`` state entry of the primary body.
+        PiecewiseFirstOrderGaussMarkov.MissingBetaError
+            If the piecewise first-order Gauss-Markov model is on with neither
+            ``pfogm_beta`` nor a ``beta_pfogm`` state entry of the primary
+            body.
         """
         if self._state_vector is None:
             raise RuntimeError(
@@ -2110,6 +2338,26 @@ class ForceModelTranslation(ForceModel):
         ):
             self._dynamics_mode_list.append("PointMassGravity")
 
+        # A celestial body integrated in the state attracts whether or not it
+        # is in third_bodies (see ThreeBodyGravity below), but the mode that
+        # carries its pull came from third_bodies alone: with third_bodies
+        # empty an integrated Moon pulled on nothing, and configuring the Sun
+        # brought its pull back. Which bodies are integrated is known only
+        # here, with the state, so the mode is added here, and taken out again
+        # by a later binding that integrates none. A body does not attract
+        # itself, and a harmonics body is pulled on by its field instead.
+        primary_sid = getattr(self._primary_body, "spice_id", None)
+        integrated_attractors = [
+            body
+            for body in (self._less_sph_bodies(propagated_bodies) or [])
+            if body.spice_id != primary_sid
+        ]
+        attracts = bool(self._third_bodies) or bool(integrated_attractors)
+        if attracts and "ThreeBodyGravity" not in self._dynamics_mode_list:
+            self._dynamics_mode_list.append("ThreeBodyGravity")
+        elif not attracts and "ThreeBodyGravity" in self._dynamics_mode_list:
+            self._dynamics_mode_list.remove("ThreeBodyGravity")
+
         force_models: dict = {}
 
         if "PointMassGravity" in self._dynamics_mode_list:
@@ -2122,19 +2370,27 @@ class ForceModelTranslation(ForceModel):
             # Earth harmonics configured and Earth also a third body, the
             # spurious term measured a ratio of 1.0000 against Earth's monopole.
             # SphericalHarmonicsGravity carries the indirect (frame) half of the
-            # perturbation for a non-origin field, so nothing is lost by
-            # dropping the body here.
+            # perturbation for a non-origin field read from the ephemeris, and
+            # leaves it out for a propagated one as ThreeBodyGravity does, so
+            # nothing is lost by dropping the body here.
+            #
+            # The same holds for a body integrated in the state, which
+            # ThreeBodyGravity otherwise attracts with whether or not it is in
+            # third_bodies: an integrated Moon with its own field pulled twice,
+            # 3431 km off after an hour with a C00-only field. Its position is
+            # still read from the state by the harmonics model, which is handed
+            # every integrated body.
             force_models["ThreeBodyGravity"] = ThreeBodyGravity(
                 origin=origin,
-                point_masses=self._point_masses_less_sph_bodies(),
+                point_masses=self._point_masses_less_sph_bodies() or [],
                 base_frame=bf,
                 t0=t0,
                 tf=tf,
-                propagated_bodies=propagated_bodies,
+                propagated_bodies=self._less_sph_bodies(propagated_bodies),
             )
 
         for index, spec in enumerate(self._sph_harm_specs):
-            key = _sph_mode_key(index, self._sph_spec_name(spec))
+            key = ForceModelTranslation._sph_mode_key(index, self._sph_spec_name(spec))
             force_models[key] = SphericalHarmonicsGravity(
                 spec["order"],
                 spec["cs_file"],
@@ -2160,22 +2416,34 @@ class ForceModelTranslation(ForceModel):
 
         if "CannonballSRP" in self._dynamics_mode_list:
             force_models["CannonballSRP"] = CannonballSRP(
-                origin, self._primary_body, bf, t0=t0, tf=tf
+                origin, self._primary_body, bf, t0=t0, tf=tf, eta_srp=self._eta_srp
             )
 
         if "nPlateSRP" in self._dynamics_mode_list:
             force_models["nPlateSRP"] = nPlateSRP(
-                origin, self._primary_body, bf, t0=t0, tf=tf
+                origin, self._primary_body, bf, t0=t0, tf=tf, eta_srp=self._eta_srp
             )
 
         if "ThermalRadiation" in self._dynamics_mode_list:
             force_models["ThermalRadiation"] = ThermalRadiation(
-                origin, self._primary_body, bf, self._thermal_model, t0=t0, tf=tf
+                origin,
+                self._primary_body,
+                bf,
+                self._thermal_model,
+                t0=t0,
+                tf=tf,
+                eta_thermal=self._eta_thermal,
             )
 
         if "AntennaRadiationPressure" in self._dynamics_mode_list:
             force_models["AntennaRadiationPressure"] = AntennaRadiationPressure(
-                origin, self._primary_body, bf, self._antenna_emitters, t0=t0, tf=tf
+                origin,
+                self._primary_body,
+                bf,
+                self._antenna_emitters,
+                t0=t0,
+                tf=tf,
+                eta_antenna=self._eta_antenna,
             )
 
         if "FiniteBurn" in self._dynamics_mode_list:
@@ -2183,6 +2451,7 @@ class ForceModelTranslation(ForceModel):
                 self._primary_body,
                 bf,
                 self._maneuver,
+                frame=self._finite_burn_frame,
             )
 
         if "SmoothedImpulsiveBurn" in self._dynamics_mode_list:
@@ -2220,7 +2489,24 @@ class ForceModelTranslation(ForceModel):
                 param_name="A2_yark",
             )
 
+        if "RelativisticAcceleration" in self._dynamics_mode_list:
+            force_models["RelativisticAcceleration"] = (
+                self._relativistic_acceleration.bind(origin, bf, sv)
+            )
+
         if "FirstOrderGaussMarkov" in self._dynamics_mode_list:
+            # The model has no rate of its own: reported here, before the
+            # propagation reaches the drift
+            primary_sid = getattr(self._primary_body, "spice_id", None)
+            if self._fogm_beta is None and not any(
+                name == "beta_fogm" and getattr(owner, "spice_id", None) == primary_sid
+                for name, _, _, _, owner, _ in sv.state
+            ):
+                raise FirstOrderGaussMarkov.MissingBetaError(
+                    "The first-order Gauss-Markov acceleration needs decay rates: "
+                    "give fogm_beta (an ArrayWUnits of dimension 1/time) or "
+                    "carry beta_fogm in the state."
+                )
             force_models["FirstOrderGaussMarkov"] = FirstOrderGaussMarkov(
                 origin,
                 self._primary_body,
@@ -2244,6 +2530,22 @@ class ForceModelTranslation(ForceModel):
                     "start from to ForceModelTranslation(t0=...) — in a "
                     "MissionSequence, the same arc-start epoch for every leg."
                 )
+            if not isinstance(pfogm_t0, EpochArray):
+                # The propagator binds the model with raw ephemeris seconds
+                pfogm_t0 = EpochArray(float(pfogm_t0), sys="TDB")
+            # The model has no rate of its own: reported here, before the
+            # propagation reaches the drift
+            primary_sid = getattr(self._primary_body, "spice_id", None)
+            if self._pfogm_beta is None and not any(
+                StateDefinition.numbered_base_name(name) == "beta_pfogm"
+                and getattr(owner, "spice_id", None) == primary_sid
+                for name, _, _, _, owner, _ in sv.state
+            ):
+                raise PiecewiseFirstOrderGaussMarkov.MissingBetaError(
+                    "The piecewise first-order Gauss-Markov acceleration needs "
+                    "decay rates: give pfogm_beta (an ArrayWUnits of dimension "
+                    "1/time) or carry beta_pfogm in the state."
+                )
             force_models["PiecewiseFirstOrderGaussMarkov"] = (
                 PiecewiseFirstOrderGaussMarkov(
                     origin,
@@ -2264,7 +2566,7 @@ class ForceModelTranslation(ForceModel):
             # binding to a leg must not move. Falling back to the leg's own
             # start would restart the phase in every leg of a MissionSequence,
             # so a given coefficient would describe a different series in each
-            # of them while the legs share one `a_fourier` state.
+            # of them while the legs share the same coefficient states.
             force_models["FourierAcceleration"] = FourierAcceleration(
                 origin,
                 self._primary_body,
@@ -2291,6 +2593,9 @@ class ForceModelTranslation(ForceModel):
                     "start from to ForceModelTranslation(t0=...) — in a "
                     "MissionSequence, the same arc-start epoch for every leg."
                 )
+            if not isinstance(ppoly_t0, EpochArray):
+                # The propagator binds the model with raw ephemeris seconds
+                ppoly_t0 = EpochArray(float(ppoly_t0), sys="TDB")
             force_models["PiecewisePolynomialAcceleration"] = (
                 PiecewisePolynomialAcceleration(
                     origin,
@@ -2455,6 +2760,15 @@ class ForceModelTranslation(ForceModel):
                 a_dot,
                 _U_KM_S3,
             )
+        # u_vec_dot, u_vec1_dot, u_vec2_dot, ...: one direction state per burn
+        if re.fullmatch(r"u_vec\d*_dot", str(name)):
+            # u_vec dynamics (u_vec_dot) live in FiniteBurn
+            if "FiniteBurn" not in self._dynamics_mode_list:
+                return None
+            return self.force_models["FiniteBurn"].compute_acceleration_u_vec(
+                position, current_state, epoch, body
+            )
+
 
         try:
             return dynamics_parameters[name]()
@@ -2570,18 +2884,24 @@ class ForceModelTranslation(ForceModel):
             wrt_key = getattr(wrt_body, "name", "").upper()
             total = None
 
+            # ThreeBodyGravity pulls with every body integrated in the state,
+            # configured as a point mass or not, and returns None for a body
+            # that is not integrated. Gating on ``pnt_masses`` dropped the
+            # partial twice over: those names keep their case ("Moon") while
+            # ``wrt_key`` is upper-cased, and an integrated body left out of
+            # ``third_bodies`` still attracts.
             if "ThreeBodyGravity" in self.force_models:
-                threeb = self.force_models["ThreeBodyGravity"]
-                if wrt_key in getattr(threeb, "pnt_masses", []):
-                    d = threeb._compute_partial_by_third_body_position(
-                        position=position.values,
-                        current_state=current_state,
-                        epoch=epoch,
-                        body=body,
-                        point_mass_name=wrt_key,
-                    )
-                    if d is not None:
-                        total = d if total is None else total + d
+                d = self.force_models[
+                    "ThreeBodyGravity"
+                ]._compute_partial_by_third_body_position(
+                    position=position.values,
+                    current_state=current_state,
+                    epoch=epoch,
+                    body=body,
+                    point_mass_name=wrt_key,
+                )
+                if d is not None:
+                    total = d if total is None else total + d
 
             # The harmonics field is evaluated relative to its own body, so
             # moving that body changes this acceleration. Missing, this leaves
@@ -2616,6 +2936,35 @@ class ForceModelTranslation(ForceModel):
             d = self.force_models[mode]._compute_partial_by_eta(
                 position.values, current_state, epoch, body
             )
+            return ArrayWUnits.from_trusted(np.reshape(d, (3, 1)), _U_KM_S2)
+
+        # da/d(A2_yark@same spacecraft): the acceleration is linear in A2, which
+        # is itself an acceleration, so the partial is unitless
+        if lhs_base == "acceleration" and rhs_base == "a2_yark":
+            if rhs_id != lhs_id or "YarkovskyEffect" not in self.force_models:
+                return None
+            d = self.force_models["YarkovskyEffect"]._compute_partial_by_A2_yark(
+                position.values, current_state, epoch, body
+            )
+            return ArrayWUnits.from_trusted(np.reshape(d, (3, 1)), unitless)
+
+        # da/d(gamma_rel@owner) and da/d(beta_rel@owner): the PPN parameters are
+        # global, so they are matched to the state key the model reads, not to
+        # the propagated body
+        if lhs_base == "acceleration" and rhs_base in ("gamma_rel", "beta_rel"):
+            rel = self.force_models.get("RelativisticAcceleration")
+            if rel is None:
+                return None
+            if (rhs_base, rhs_id) == rel.gamma_key:
+                d = rel._compute_partial_by_gamma(
+                    position.values, current_state, epoch, body
+                )
+            elif (rhs_base, rhs_id) == rel.beta_key:
+                d = rel._compute_partial_by_beta(
+                    position.values, current_state, epoch, body
+                )
+            else:
+                return None
             return ArrayWUnits.from_trusted(np.reshape(d, (3, 1)), _U_KM_S2)
 
         # da/d(k_thrust@same spacecraft)
@@ -2686,6 +3035,16 @@ class ForceModelTranslation(ForceModel):
 
                 return ArrayWUnits.from_trusted(d, _U_S2_INV)  # (3,1)
             return None
+        
+        # da/d(u_vec@same spacecraft)
+        if lhs_base == "acceleration" and rhs_base == "u_vec":
+            if rhs_id == lhs_id:
+                if "FiniteBurn" not in self.force_models:
+                    return None
+                return self.force_models["FiniteBurn"].compute_partial_by_u_vec(
+                    position, current_state, epoch, body
+                )
+            return None
 
         # da/d(a_fogm@same spacecraft)
         if lhs_base == "acceleration" and rhs_base == "a_fogm":
@@ -2709,15 +3068,18 @@ class ForceModelTranslation(ForceModel):
                 )
             return None
 
-        # da/d(a_fourier@same spacecraft)
-        if lhs_base == "acceleration" and rhs_base == "a_fourier":
+        # da/d(fourier_cos_j_k@same spacecraft), da/d(fourier_sin_j_k@...)
+        if lhs_base == "acceleration" and (
+            FourierAcceleration.COEFFICIENT_NAME_PATTERN.match(rhs)
+        ):
             if rhs_id == lhs_id:
                 if "FourierAcceleration" not in self.force_models:
                     return None
                 fa = self.force_models["FourierAcceleration"]
-                return fa._compute_partial_by_coefficients(
+                partials = fa._compute_partial_by_coefficients(
                     position.values, current_state, epoch, body
                 )
+                return partials[:, [fa.coefficient_index(rhs)]]
             return None
 
         # da/d(a_ppoly@same spacecraft)
@@ -2741,8 +3103,8 @@ class ForceModelTranslation(ForceModel):
             )
             return ArrayWUnits.from_trusted(J, _U_S_INV)
 
-        # da_fogm / d(a_pfogm)
-        if lhs_base == "a_fogm_dot" and rhs_base == "a_pfogm" and rhs_id == lhs_id:
+        # da_pfogm / d(a_pfogm)
+        if lhs_base == "a_pfogm_dot" and rhs_base == "a_pfogm" and rhs_id == lhs_id:
             if "PiecewiseFirstOrderGaussMarkov" not in self.force_models:
                 return None
             gm = self.force_models["PiecewiseFirstOrderGaussMarkov"]
@@ -2761,8 +3123,8 @@ class ForceModelTranslation(ForceModel):
             )
             return ArrayWUnits.from_trusted(J, _U_KM_S2)
 
-        # da_fogm / d(beta_pfogm)
-        if lhs_base == "a_fogm_dot" and rhs_base == "beta_pfogm" and rhs_id == lhs_id:
+        # da_pfogm / d(beta_pfogm)
+        if lhs_base == "a_pfogm_dot" and rhs_base == "beta_pfogm" and rhs_id == lhs_id:
             if "PiecewiseFirstOrderGaussMarkov" not in self.force_models:
                 return None
             gm = self.force_models["PiecewiseFirstOrderGaussMarkov"]
@@ -2772,34 +3134,53 @@ class ForceModelTranslation(ForceModel):
             return ArrayWUnits.from_trusted(J, _U_KM_S2)
 
         # -------------------------------------------------------------------
-        # da/d(gm@<body_id>)  — SH body GM, central-body GM, or third-body GM
+        # da/d(gm@<body_id>)  — SH body GM, central-body GM, third-body GM,
+        # and the relativistic correction's origin and Sun GMs
         # -------------------------------------------------------------------
         if lhs_base == "acceleration" and rhs_base == "gm":
-            # SH body GM (when SphericalHarmonicsGravity is active — no PointMassGravity
-            # for the same body in that case)
-            if "SphericalHarmonicsGravity" in self.force_models:
-                sh = self.force_models["SphericalHarmonicsGravity"]
+            # A GM can drive several models at once (the Sun's attracts as a
+            # third body and sets the de Sitter precession), so the partials
+            # are summed
+            total = None
+
+            def add(d):
+                nonlocal total
+                d = np.reshape(d, (3, 1))
+                total = d if total is None else total + d
+
+            # Harmonics body GM, for every field (no point mass of the same
+            # body acts alongside one)
+            for sh in self._sph_models():
                 if rhs_id == getattr(sh, "_sph_body_spice_id", None):
-                    d = sh._compute_partial_by_mu(
+                    add(sh._compute_partial_by_mu(
                         position.values, current_state, epoch, body
-                    )
-                    return ArrayWUnits.from_trusted(d, _U_KM2_INV)
+                    ))
             # Central body (PointMassGravity)
             if "PointMassGravity" in self.force_models:
                 pm = self.force_models["PointMassGravity"]
                 if rhs_id == getattr(pm, "_origin_spice_id", None):
-                    d = pm._compute_partial_by_gm(position, current_state, epoch, body)
-                    return d  # already ArrayWUnits with proper units
-            # Third body (ThreeBodyGravity)
+                    add(pm._compute_partial_by_gm(
+                        position, current_state, epoch, body
+                    ).values)
+            # Third body (ThreeBodyGravity): every body that attracts, the
+            # ephemeris ones and every integrated one. Matching on the
+            # configured point masses alone left an integrated body that is
+            # not in third_bodies pulling with no partial by its GM.
             if "ThreeBodyGravity" in self.force_models:
                 tb = self.force_models["ThreeBodyGravity"]
-                for pm_name, pm_sid in tb._pnt_mass_spice_ids.items():
+                for pm_name, pm_sid, _ in tb._prop_bodies + tb._cached_bodies:
                     if pm_sid == rhs_id:
-                        d = tb._compute_partial_by_gm(
+                        add(tb._compute_partial_by_gm(
                             position.values, current_state, epoch, body, pm_name
-                        )
-                        return ArrayWUnits.from_trusted(d, _U_KM2_INV)
-            return None
+                        ))
+            # Relativistic correction (origin GM, and the Sun's for de Sitter)
+            if "RelativisticAcceleration" in self.force_models:
+                d = self.force_models["RelativisticAcceleration"]._compute_partial_by_gm(
+                    position.values, current_state, epoch, body, rhs_id
+                )
+                if d is not None:
+                    add(d)
+            return None if total is None else ArrayWUnits.from_trusted(total, _U_KM2_INV)
 
         # -------------------------------------------------------------------
         # da/d(cnm_n_m@<body_id>)  and  da/d(snm_n_m@<body_id>)
@@ -2812,7 +3193,7 @@ class ForceModelTranslation(ForceModel):
                     nn, mm = int(cnm_match.group(1)), int(cnm_match.group(2))
                     if nn <= sh.order and mm <= nn:
                         partials_C = sh._compute_partial_by_C(
-                            position.values, current_state, epoch
+                            position.values, current_state, epoch, body
                         )
                         d = partials_C[:, nn, mm].reshape(3, 1)
                         return ArrayWUnits.from_trusted(d, _U_KM_S2)
@@ -2822,7 +3203,7 @@ class ForceModelTranslation(ForceModel):
                     nn, mm = int(snm_match.group(1)), int(snm_match.group(2))
                     if nn <= sh.order and mm <= nn and mm > 0:
                         partials_S = sh._compute_partial_by_S(
-                            position.values, current_state, epoch
+                            position.values, current_state, epoch, body
                         )
                         d = partials_S[:, nn, mm].reshape(3, 1)
                         return ArrayWUnits.from_trusted(d, _U_KM_S2)
@@ -2835,7 +3216,7 @@ class ForceModelTranslation(ForceModel):
                 if love_match:
                     nn, mm = int(love_match.group(1)), int(love_match.group(2))
                     d = sh._compute_partial_by_love_k(
-                        nn, mm, position.values, current_state, epoch
+                        nn, mm, position.values, current_state, epoch, body
                     )
                     return ArrayWUnits.from_trusted(d, _U_KM_S2)
 
@@ -3116,6 +3497,72 @@ class ForceModelTranslation(ForceModel):
 
         return total_partial_awu
 
+    def _compute_total_acceleration_partial_by_translation(
+        self, position: ArrayWUnits, current_state: dict, epoch, body, translated
+    ) -> ArrayWUnits:
+        """
+        Computes the total acceleration Jacobian with respect to a common
+        translation of a set of propagated bodies.
+
+        This is the sum of the partials with respect to the position of every
+        body in ``translated``, the accelerated body among them. The propagator
+        needs it for a body integrated relative to another (see the
+        ``integration_centers`` argument of :class:`~scarabaeus.Propagator`):
+        moving the center moves every body integrated relative to it.
+
+        Parameters
+        ----------
+        position : ArrayWUnits
+            3x1 vector describing the position of the spacecraft. Expressed in units of kilometers.
+
+        current_state : dict
+            Dictionary containing the current state parameters.
+
+        epoch : float
+            Current simulation epoch.
+
+        body : Body
+            The accelerated body.
+
+        translated : collection of int
+            SPICE IDs of the propagated bodies translated together.
+
+        Returns
+        -------
+        total_partial_awu : ArrayWUnits
+            The 3x3 Jacobian, in units of :math:`\\frac{1}{s^2}`.
+
+        Notes
+        -----
+        Summing the separate position partials, the attraction of a body that
+        moves along cancels between the two: the gravity gradient of the
+        center at the accelerated body against its negative. Close to the
+        center that gradient dwarfs what is left, the difference of the
+        distant bodies' gradients across the relative orbit, so the sum keeps
+        only a few of its digits. Each model drops such terms exactly instead
+        (``_compute_partial_by_translation``). A model that reads no other
+        propagated body's position has nothing to drop, and its position
+        partial is the answer.
+        """
+        partial_a_by_pos = np.zeros((3, 3))
+        position_vec = position.values
+
+        fms = self.force_models
+        for model in self._dynamics_mode_list:
+            fm = fms.get(model)
+            if fm is not None:
+                by_translation = getattr(fm, "_compute_partial_by_translation", None)
+                if by_translation is None:
+                    partial_a_by_pos += fm._compute_partial_by_position(
+                        position_vec, current_state, epoch, body
+                    )
+                else:
+                    partial_a_by_pos += by_translation(
+                        position_vec, current_state, epoch, body, translated
+                    )
+
+        return ArrayWUnits.from_trusted(partial_a_by_pos, _U_S2_INV)
+
     def _compute_total_acceleration_partial_by_velocity(
         self, position: ArrayWUnits, current_state: dict, epoch, body
     ) -> ArrayWUnits:
@@ -3254,7 +3701,7 @@ class ForceModelTranslation(ForceModel):
         )
 
         return partial_a_by_eta_awu
-
+    
     @staticmethod
     def _check_sph_partials(sh, position, full_state, epoch, body, write_line):
         """
@@ -3265,14 +3712,16 @@ class ForceModelTranslation(ForceModel):
         numbers) inside Rust, of the same kernels that compute the acceleration:
 
         - position: each body-fixed position component seeded in turn.
-        - GM: GM seeded, the indirect term included when the harmonics body is
-          not the propagation origin.
+        - GM: GM seeded, the indirect term included when the model subtracts
+          it (a harmonics body read from the ephemeris, not the origin).
         - Cnm, Snm: one coefficient seeded per acceleration pass.
         - pole_ra, pole_dec, pole_pm (orientation or "EOP" parameters): the pole
           angle seeded through the IAU pole rotation, which Rust rebuilds as
           :meth:`~scarabaeus.SphericalHarmonicsGravity._get_R_b2rf_effective`
-          does. pole_w0 reuses the pole_pm derivative divided by :math:`d`,
-          since both enter only through :math:`W = W_0 + \\mathrm{PM}\\,d`.
+          does. Rust is given the model's prime-meridian angle :math:`W` and
+          seeds pole_pm through :math:`\\partial W/\\partial\\mathrm{PM} = d`.
+          pole_w0 reuses the pole_pm derivative divided by :math:`d`, since
+          both enter only through :math:`W = W_0 + \\mathrm{PM}\\,d`.
 
         GM, the coefficients and the pole are differentiated at the values the
         acceleration uses, ``full_state`` overrides included. Runs whenever the
@@ -3308,7 +3757,7 @@ class ForceModelTranslation(ForceModel):
 
         # --- position, rotated into the reference frame ---
         R_b2rf = sh._get_R_b2rf_effective(full_state, epoch)
-        r_bf = sh._rf_transform(posv, epoch, R_b2rf, full_state)
+        r_bf = sh._rf_transform(posv, epoch, R_b2rf, full_state, body)
         jac_ad_bf = np.asarray(
             core.compute_jacobian_ad_bf(r_bf, sh.mu, sh.Cnm, sh.Snm)
         ).reshape(3, 3)
@@ -3327,9 +3776,9 @@ class ForceModelTranslation(ForceModel):
         # --- GM ---
         if sid is not None:
             r_origin = (
-                None
-                if sh._sph_body_is_origin
-                else sh._sph_body_position(full_state, epoch)
+                sh._sph_body_position(full_state, epoch)
+                if sh._sph_has_indirect_term
+                else None
             )
             algo = core.compute_partial_by_mu_ad_rf(
                 r_bf, R_b2rf, mu, Cnm, Snm, r_origin
@@ -3354,13 +3803,10 @@ class ForceModelTranslation(ForceModel):
                 keys[2]: float(pm_c[1]),
                 **full_state,
             }
-            ra, dec, pm = (scalar(pole_state[k]) for k in keys)
-            # An estimated W0 is held in rad; Rust takes it in deg.
-            w0 = (
-                _m.degrees(scalar(full_state[("pole_w0", sid)]))
-                if ("pole_w0", sid) in full_state
-                else float(pm_c[0])
-            )
+            ra, dec = (scalar(pole_state[k]) for k in keys[:2])
+            # W as the model evaluates it (deg), so Rust rotates the field
+            # through the same angle, to the last bit.
+            _, _, w_deg = sh._iau_angles_deg(pole_state, epoch)
 
             ref = sh._ref_frame.name
             M_j2rf = (
@@ -3371,10 +3817,13 @@ class ForceModelTranslation(ForceModel):
             r_rel = (
                 posv
                 if sh._sph_body_is_origin
-                else posv - sh._sph_body_position(pole_state, epoch)
+                else sh._relative_position(
+                    posv, body, sh._sph_body_position(pole_state, epoch), sid,
+                    pole_state,
+                )
             )
             _, algo_pole = core.compute_partial_by_pole_ad_rf(
-                r_rel, M_j2rf, ra, dec, w0, pm, d, mu, Cnm, Snm
+                r_rel, M_j2rf, ra, dec, w_deg, d, mu, Cnm, Snm
             )
             for (label, _), fn, algo in zip(
                 keys,
@@ -3401,8 +3850,8 @@ class ForceModelTranslation(ForceModel):
         # --- Cnm / Snm coefficients ---
         # NOTE: one acceleration pass per coefficient; this is a debug harness.
         ad_C_bf, ad_S_bf = core.compute_partial_by_cs_ad_bf(r_bf, mu, Cnm, Snm)
-        an_C = np.asarray(sh._compute_partial_by_C(posv, full_state, epoch))
-        an_S = np.asarray(sh._compute_partial_by_S(posv, full_state, epoch))
+        an_C = np.asarray(sh._compute_partial_by_C(posv, full_state, epoch, body))
+        an_S = np.asarray(sh._compute_partial_by_S(posv, full_state, epoch, body))
         algo_C = sh._jacobian_C_transform_rf(np.asarray(ad_C_bf), epoch, R_b2rf)
         algo_S = sh._jacobian_C_transform_rf(np.asarray(ad_S_bf), epoch, R_b2rf)
         for an, algo, tag, m_start in ((an_C, algo_C, "C", 0), (an_S, algo_S, "S", 1)):
@@ -3490,68 +3939,355 @@ class ForceModelTranslation(ForceModel):
             write_line(MODEL, dep, "eta", an_eta[i], eta_ad[i])
 
     @staticmethod
-    def _check_emission_partials(fm, position, full_state, epoch, body, write_line):
+    def _check_autograd_partials(fm, position, full_state, epoch, body, write_line):
         """
-        Verify the thermal or antenna recoil partials against autograd.
+        Verify a Python force model's analytical partials against autograd.
 
-        The position, velocity and scale-factor partials are each compared with
-        the autograd Jacobian of ``compute_acceleration``, seeded through the
-        state as the propagator would pass them. The velocity lines are written
-        only for the Sun-pointed attitude, the one attitude that depends on it.
+        Each Jacobian is taken of the model's ``compute_acceleration``, or for
+        the Gauss-Markov models of the drift of their acceleration states, with
+        the independent variable seeded into a copy of the state the way the
+        propagator passes an estimated parameter. Neither the model nor
+        ``full_state`` is changed. The blocks compared are the ones
+        :meth:`_collect_partials` assembles into the A matrix:
+
+        * every model: position, and velocity when the state carries it. A
+          model without a velocity partial is reported only if autograd finds
+          that its acceleration does depend on velocity;
+        * :class:`~scarabaeus.PointMassGravity`: the GM of the origin;
+        * :class:`~scarabaeus.ThreeBodyGravity`: the GM of every attracting
+          body, and the position of every propagated one;
+        * :class:`~scarabaeus.CannonballSRP`,
+          :class:`~scarabaeus.ThermalRadiation` and
+          :class:`~scarabaeus.AntennaRadiationPressure`: the scale factor;
+        * :class:`~scarabaeus.FiniteBurn`: ``k_thrust``, ``dRA`` and ``dDEC``;
+        * :class:`~scarabaeus.SmoothedImpulsiveBurn`: ``dv_smooth`` and
+          ``dt_dv`` of every maneuver;
+        * :class:`~scarabaeus.FirstOrderGaussMarkov`: ``a_fogm``, and the drift
+          by ``a_fogm`` and ``beta_fogm``;
+        * :class:`~scarabaeus.PiecewiseFirstOrderGaussMarkov`: every batch of
+          ``a_pfogm``, and the drift by ``a_pfogm`` and ``beta_pfogm``;
+        * :class:`~scarabaeus.PiecewisePolynomialAcceleration`: every
+          ``a_ppoly`` coefficient;
+        * :class:`~scarabaeus.FourierAcceleration`: every Fourier coefficient;
+        * :class:`~scarabaeus.YarkovskyEffect`: ``A2_yark``, while the effect
+          is active;
+        * :class:`~scarabaeus.RelativisticAcceleration`: the GM of the origin
+          and, with the de Sitter term, of the Sun, and ``gamma_rel`` and
+          ``beta_rel`` when the state carries them.
+
+        The acceleration-state and coefficient labels follow the model's frame,
+        e.g. ``afogm_R`` in the RTN frame.
 
         Parameters
         ----------
-        fm : ThermalRadiation or AntennaRadiationPressure
+        fm : ForceModel
             The bound model.
         position : ArrayWUnits
-            Spacecraft position, km.
+            Position of the propagated body.
         full_state : dict
-            The propagated state; left unchanged.
+            The propagated state, keyed by ``(name, spice_id)``; left unchanged.
         epoch : float
             TDB epoch (seconds past J2000).
-        body : Spacecraft
-            The emitting spacecraft.
+        body : Body
+            The propagated body; its ``spice_id`` keys the seeded parameters.
         write_line : callable
             ``write_line(model, dependent, independent, analytical, algo)``.
         """
+        # Under UseAutoGrad the models compute with autograd.numpy; this
+        # module's numpy cannot reshape the boxes they return while tracing
+        import autograd.numpy as anp
+
         model = type(fm).__name__
         sid = getattr(body, "spice_id", None)
-        pos = np.asarray(position.values, dtype=float)
+        pos = np.asarray(position.values, dtype=float).reshape(3)
         xyz = ("x", "y", "z")
 
-        def acc_by_position(r):
-            return fm.compute_acceleration(r, full_state, epoch, body)
+        def values(x):
+            return np.asarray(getattr(x, "values", x), dtype=float)
 
-        def acc_by_velocity(v):
-            return fm.compute_acceleration(
-                pos, {**full_state, ("velocity", sid): v}, epoch, body
+        def jac(f, x0):
+            # A block the output does not depend on is exactly zero, which
+            # autograd also announces with a warning
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", message="Output seems independent of input"
+                )
+                return np.asarray(jacobian(f)(values(x0)), dtype=float)
+
+        def acc(state, r=pos):
+            return anp.reshape(fm.compute_acceleration(r, state, epoch, body), 3)
+
+        def drift(state):
+            return anp.reshape(
+                fm._compute_acceleration_state_derivative(pos, state, epoch, body), -1
             )
 
-        def acc_by_eta(eta):
-            return fm.compute_acceleration(
-                pos, {**full_state, (fm.param_name, sid): eta}, epoch, body
+        def by_state(f, key, x0):
+            return jac(lambda x: f({**full_state, key: x}), x0)
+
+        def compare(dependents, independents, analytical, algo):
+            shape = (len(dependents), len(independents))
+            analytical = np.reshape(values(analytical), shape)
+            algo = np.reshape(algo, shape)
+            for j, ind in enumerate(independents):
+                for i, dep in enumerate(dependents):
+                    write_line(model, dep, ind, analytical[i, j], algo[i, j])
+
+        compare(
+            xyz,
+            xyz,
+            fm._compute_partial_by_position(pos, full_state, epoch, body),
+            jac(lambda r: acc(full_state, r), pos),
+        )
+
+        # The velocity is keyed by the body, or bare in a single-body state
+        vel_key = next(
+            (k for k in (("velocity", sid), "velocity") if k in full_state), None
+        )
+        if vel_key is not None:
+            vel_labels = tuple(f"v{c}" for c in xyz)
+            algo = by_state(acc, vel_key, full_state[vel_key])
+            if getattr(fm, "depends_on_velocity", False):
+                compare(
+                    xyz,
+                    vel_labels,
+                    fm._compute_partial_by_velocity(pos, full_state, epoch, body),
+                    algo,
+                )
+            elif np.any(algo):
+                # The A matrix takes no velocity partial from this model
+                compare(xyz, vel_labels, np.zeros((3, 3)), algo)
+
+        if isinstance(fm, PointMassGravity):
+            if fm._origin_spice_id is not None:
+                key = ("gm", fm._origin_spice_id)
+                gm = fm._scalar_from_state(full_state.get(key, fm.origin_mu))
+                compare(
+                    xyz,
+                    ("gm",),
+                    fm._compute_partial_by_gm(position, full_state, epoch, body),
+                    by_state(acc, key, gm),
+                )
+
+        elif isinstance(fm, ThreeBodyGravity):
+            for name, bsid, gm in fm._prop_bodies + fm._cached_bodies:
+                key = ("gm", bsid)
+                gm = fm._scalar_from_state(full_state.get(key, gm))
+                compare(
+                    xyz,
+                    (f"gm@{bsid}",),
+                    fm._compute_partial_by_gm(pos, full_state, epoch, body, name),
+                    by_state(acc, key, gm),
+                )
+            for name, bsid, _ in fm._prop_bodies:
+                key = ("position", bsid)
+                if key not in full_state or bsid == sid:
+                    continue
+                compare(
+                    xyz,
+                    tuple(f"{c}@{bsid}" for c in xyz),
+                    fm._compute_partial_by_third_body_position(
+                        position=pos,
+                        current_state=full_state,
+                        epoch=epoch,
+                        body=body,
+                        point_mass_name=name,
+                    ),
+                    by_state(acc, key, full_state[key]),
+                )
+
+        elif isinstance(fm, RelativisticAcceleration):
+            # The PPN parameters are keyed by their owner, not by the body
+            gms = []
+            if fm.schwarzschild or fm.lense_thirring:
+                gms.append(("gm", fm._origin_spice_id, fm._get_mu(full_state)))
+            if fm._de_sitter_active:
+                gms.append(("gm@10", 10, fm._get_sun_mu(full_state)))
+            for label, gm_sid, gm in gms:
+                compare(
+                    xyz,
+                    (label,),
+                    fm._compute_partial_by_gm(pos, full_state, epoch, body, gm_sid),
+                    by_state(acc, ("gm", gm_sid), gm),
+                )
+            for key, get, partial in (
+                (fm.gamma_key, fm._get_gamma, fm._compute_partial_by_gamma),
+                (fm.beta_key, fm._get_beta, fm._compute_partial_by_beta),
+            ):
+                if key is not None:
+                    compare(
+                        xyz,
+                        (key[0],),
+                        partial(pos, full_state, epoch, body),
+                        by_state(acc, key, get(full_state)),
+                    )
+
+        elif sid is None:
+            # Every other parameter is keyed by the body's spice_id
+            return
+
+        elif isinstance(fm, CannonballSRP):
+            compare(
+                xyz,
+                ("eta",),
+                fm._compute_partial_by_eta(pos, full_state, epoch, body),
+                by_state(acc, ("eta_srp", sid), fm._get_eta_srp(full_state, body)),
             )
 
-        algo_pos = jacobian(acc_by_position)(pos)
-        an_pos = fm._compute_partial_by_position(pos, full_state, epoch, body)
-        for j, ind in enumerate(xyz):
-            for i, dep in enumerate(xyz):
-                write_line(model, dep, ind, an_pos[i][j], algo_pos[i][j])
+        elif isinstance(fm, (ThermalRadiation, AntennaRadiationPressure)):
+            compare(
+                xyz,
+                ("eta",),
+                fm._compute_partial_by_eta(pos, full_state, epoch, body),
+                by_state(acc, (fm.param_name, sid), fm._get_scale(full_state, body)),
+            )
 
-        if fm.depends_on_velocity:
-            vel = full_state.get(("velocity", sid), full_state.get("velocity"))
-            vel = np.asarray(getattr(vel, "values", vel), dtype=float)
-            algo_vel = jacobian(acc_by_velocity)(vel)
-            an_vel = fm._compute_partial_by_velocity(pos, full_state, epoch, body)
-            for j, ind in enumerate(xyz):
-                for i, dep in enumerate(xyz):
-                    write_line(model, dep, f"v{ind}", an_vel[i][j], algo_vel[i][j])
+        elif isinstance(fm, FiniteBurn):
+            kw = dict(position=pos, current_state=full_state, epoch=epoch, body=body)
+            ra_dec = np.asarray(fm._compute_partial_by_ra_dec_bias(**kw))
+            analytical = {
+                "k_thrust": fm._compute_partial_by_k_thrust(**kw),
+                "dRA": ra_dec[:, 0],
+                "dDEC": ra_dec[:, 1],
+            }
+            # The values FiniteBurn takes for a parameter the state does not
+            # carry: unit thrust scale, no pointing bias
+            for name, default in (("k_thrust", 1.0), ("dRA", 0.0), ("dDEC", 0.0)):
+                compare(
+                    xyz,
+                    (name,),
+                    analytical[name],
+                    by_state(
+                        acc, (name, sid), fm._get_param(full_state, body, name, default)
+                    ),
+                )
 
-        eta = float(fm._get_scale(full_state, body))
-        algo_eta = jacobian(acc_by_eta)(eta)
-        an_eta = fm._compute_partial_by_eta(pos, full_state, epoch, body)
-        for i, dep in enumerate(xyz):
-            write_line(model, dep, "eta", an_eta[i], algo_eta[i])
+        elif isinstance(fm, SmoothedImpulsiveBurn):
+            for index in range(1, len(fm._maneuvers) + 1):
+                kw = dict(
+                    position=pos,
+                    current_state=full_state,
+                    epoch=epoch,
+                    body=body,
+                    index=index,
+                )
+                # The indexed name is the alias the model reads first
+                dv = fm._param_aliases("dv_smooth", index)[0]
+                compare(
+                    xyz,
+                    tuple(f"{dv}_{c}" for c in xyz),
+                    fm._compute_partial_by_dv_smooth(**kw),
+                    by_state(acc, (dv, sid), fm._get_dv(full_state, body, index)),
+                )
+                dt = fm._param_aliases("dt_dv", index)[0]
+                compare(
+                    xyz,
+                    (dt,),
+                    fm._compute_partial_by_dt_dv(**kw),
+                    by_state(acc, (dt, sid), fm._get_dt(full_state, body, index)),
+                )
+
+        elif isinstance(fm, FirstOrderGaussMarkov):
+            key = ("a_fogm", sid)
+            a = fm._get_a_fogm(full_state, body)
+            labels = tuple(
+                f"afogm_{c}" for c in DynamicalUtils.ACCELERATION_FRAME_AXES[fm._frame]
+            )
+            compare(
+                xyz,
+                labels,
+                fm._compute_partial_by_acceleration_state(pos, full_state, epoch, body),
+                by_state(acc, key, a),
+            )
+            compare(
+                labels,
+                labels,
+                fm._compute_partial_of_acceleration_state_by_acceleration_state(
+                    pos, full_state, epoch, body
+                ),
+                by_state(drift, key, a),
+            )
+            compare(
+                labels,
+                tuple(f"beta_{label}" for label in labels),
+                fm._compute_partial_of_acceleration_state_by_beta(
+                    pos, full_state, epoch, body
+                ),
+                by_state(drift, ("beta_fogm", sid), fm._get_beta_fogm(full_state, body)),
+            )
+
+        elif isinstance(fm, PiecewiseFirstOrderGaussMarkov):
+            key = ("a_pfogm", sid)
+            a = fm._get_a_pfogm(full_state, body)
+            labels = tuple(
+                f"apfogm{k}_{c}"
+                for k in range(fm.n_batches)
+                for c in DynamicalUtils.ACCELERATION_FRAME_AXES[fm._frame]
+            )
+            compare(
+                xyz,
+                labels,
+                fm._compute_partial_by_acceleration_state(pos, full_state, epoch, body),
+                by_state(acc, key, a),
+            )
+            compare(
+                labels,
+                labels,
+                fm._compute_partial_of_acceleration_state_by_acceleration_state(
+                    pos, full_state, epoch, body
+                ),
+                by_state(drift, key, a),
+            )
+            compare(
+                labels,
+                tuple(f"beta_{label}" for label in labels),
+                fm._compute_partial_of_acceleration_state_by_beta(
+                    pos, full_state, epoch, body
+                ),
+                by_state(
+                    drift, ("beta_pfogm", sid), fm._get_beta_pfogm(full_state, body)
+                ),
+            )
+
+        elif isinstance(fm, PiecewisePolynomialAcceleration):
+            # The acceleration is linear in the coefficients, so a model that
+            # has none yet is checked about zero
+            c = fm._get_coefficients(full_state, body)
+            c = np.zeros(fm.n_coefficients) if c is None else values(c).reshape(-1)
+            compare(
+                xyz,
+                fm.coefficient_labels(),
+                fm._compute_partial_by_coefficients(pos, full_state, epoch, body),
+                by_state(acc, ("a_ppoly", sid), c),
+            )
+
+        elif isinstance(fm, FourierAcceleration):
+            # Each coefficient is its own scalar state entry; the acceleration
+            # is linear in them, so a model that has none yet is checked
+            # about zero
+            names = fm.coefficient_names()
+            c = fm._get_coefficients(full_state, body)
+            c = np.zeros(fm.n_coefficients) if c is None else values(c)
+            compare(
+                xyz,
+                fm.coefficient_labels(),
+                fm._compute_partial_by_coefficients(pos, full_state, epoch, body),
+                jac(
+                    lambda x: acc(
+                        {**full_state, **{(n, sid): x[i] for i, n in enumerate(names)}}
+                    ),
+                    c,
+                ),
+            )
+
+        elif isinstance(fm, YarkovskyEffect):
+            if fm._is_active(sid, full_state):
+                compare(
+                    xyz,
+                    (fm.param_name,),
+                    fm._compute_partial_by_A2_yark(pos, full_state, epoch, body),
+                    by_state(acc, (fm.param_name, sid), fm._get_A2(full_state, body)),
+                )
 
     def _check_all_partials(self, position, full_state, epoch, body):
         """
@@ -3564,17 +4300,22 @@ class ForceModelTranslation(ForceModel):
            dual-number derivatives (:meth:`_check_sph_partials`,
            :meth:`_check_nplate_partials`), and custom models run their own
            check; all three run with or without ``UseAutoGrad``.
-        2. Every other model is differentiated with autograd, but only when the
-           environment variable ``UseAutoGrad`` is ``"TRUE"``; otherwise the mode
-           is skipped with a warning. Thermal and antenna recoil also compare
-           their velocity and scale-factor partials
-           (:meth:`_check_emission_partials`).
-        3. The analytical partials come from each model's
-           ``_compute_partial_by_*`` methods.
+        2. Polyhedral gravity is not checked: its kernels run in Rust, which
+           autograd cannot trace, and have no dual-number derivatives.
+        3. Every other model is differentiated with autograd
+           (:meth:`_check_autograd_partials`), but only when NumpyWrapper
+           traces with autograd, which the environment variable
+           ``UseAutoGrad`` set to ``"TRUE"`` before ``import scarabaeus``
+           selects; otherwise the mode is skipped with a warning. Every block the A matrix takes from the
+           model is compared: position, velocity and the model's estimable
+           parameters, and for the Gauss-Markov models the drift of their
+           acceleration states.
         4. One line per comparison is appended to ``partials_FMoutput.txt`` in
            the current directory, in the format
            ``epoch,model,d(acc_<dep>)/d(<indep>),analytical,algo,error`` with
-           ``error = (analytical - algo) / algo``.
+           ``error = (analytical - algo) / algo``, which is ``inf`` or ``nan``
+           where ``algo`` is zero. The lines of a call are written together,
+           once all modes are checked.
 
         This is a diagnostic utility called by the Propagator when partial
         checking is on.
@@ -3582,186 +4323,46 @@ class ForceModelTranslation(ForceModel):
         Parameters
         ----------
         position : ArrayWUnits
-            Position of the propagated body, in km.
+            Position of the propagated body.
         full_state : dict
-            The propagated state, keyed by ``(name, spice_id)``. Some entries are
-            overwritten while differentiating and restored afterwards.
+            The propagated state, keyed by ``(name, spice_id)``; left unchanged.
+            Each parameter is differentiated through a copy of the state that
+            carries it.
         epoch : float
             Epoch, in TDB seconds past J2000.
         body : Body
-            The propagated body; its ``spice_id`` keys the SRP parameters.
+            The propagated body; its ``spice_id`` keys the state parameters.
 
         Warns
         -----
         UserWarning
-            For each autograd-checked mode skipped because ``UseAutoGrad`` is not
-            ``"TRUE"``.
-
-        Notes
-        -----
-        The autograd wrappers temporarily overwrite model attributes
-        (``origin_mu``, the SRP ``eta`` map, the maneuver ``thrust``, ``ra`` and
-        ``dec``, the Gauss-Markov ``default_beta``) and state entries while
-        differentiating, and restore them afterwards.
+            For polyhedral gravity, and for each autograd-checked mode skipped
+            because NumpyWrapper does not trace with autograd.
         """
         # Keep file name identical and minimize repeated string literals.
         out_path = "partials_FMoutput.txt"
 
         # Small local helper: identical format/output, but avoids copy-paste.
+        # Lines are collected and written once at the end: opening the file
+        # for each of them (~1500 per call with a 20x20 field) dominated the
+        # cost of the check.
+        lines = []
+
         def _write_line(model, dvar, ivar, analytical, algo):
-            error = (analytical - algo) / algo
-            with open(out_path, mode="a", encoding="utf-8") as f:
-                f.write(
-                    "{epoch},{model},d(acc_{dvar})/d({ivar}),{a},{b},{c}\n".format(
-                        dvar=dvar,
-                        ivar=ivar,
-                        a=analytical,
-                        b=algo,
-                        c=error,
-                        epoch=epoch,
-                        model=model,
-                    )
+            # A partial that is exactly zero leaves an inf or nan error
+            with np.errstate(divide="ignore", invalid="ignore"):
+                error = np.divide(analytical - algo, algo)
+            lines.append(
+                "{epoch},{model},d(acc_{dvar})/d({ivar}),{a},{b},{c}\n".format(
+                    dvar=dvar,
+                    ivar=ivar,
+                    a=analytical,
+                    b=algo,
+                    c=error,
+                    epoch=epoch,
+                    model=model,
                 )
-
-        # ------------------------------------------------------------------
-        # Wrappers for autograd (must remain inner functions to close over `mode`)
-        # ------------------------------------------------------------------
-        def wrap_acc(posvals, full_state, epoch, body):
-            acc = self.force_models[mode].compute_acceleration(
-                posvals, full_state, epoch, body
             )
-            return acc
-
-        def wrap_third_body_gm(gmval, spice_id, pos, full_state, epoch, body):
-            state = {**full_state, ("gm", spice_id): gmval}
-            acc = self.force_models[mode].compute_acceleration(
-                pos.values, state, epoch, body
-            )
-            return acc
-
-        def wrap_gm(gmval, pos, full_state, epoch, body):
-            self.force_models[mode].origin_mu = gmval
-            acc = self.force_models[mode].compute_acceleration(
-                pos.values, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_eta(etaval, units, pos, full_state, epoch, body):
-            self.force_models[mode]._eta_srp_map[body.spice_id] = etaval
-            full_state[("eta_srp", body.spice_id)] = np.array(etaval)
-            acc = self.force_models[mode].compute_acceleration(
-                pos.values, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_fbthrust(thrustval, units, pos, full_state, epoch, body):
-            M1 = Maneuver()
-            M1.thrust = ArrayWUnits(thrustval, N)
-            M1.mass_flow = ArrayWUnits(3e-4, kg / sec)
-            M1.start_time = ArrayWUnits(12 * 60 * 60, sec)
-            M1.end_time = ArrayWUnits(13 * 60 * 60, sec)
-            M1.ux = ArrayWUnits(1 / np.sqrt(6), None)
-            M1.uy = ArrayWUnits(3 / np.sqrt(6), None)
-            M1.uz = ArrayWUnits(2 / np.sqrt(6), None)
-            M1.ra = ArrayWUnits(33.0, None)
-            M1.dec = ArrayWUnits(-12.0, None)
-
-            self.force_models[mode].maneuver = M1
-            acc = self.force_models[mode].compute_acceleration(
-                pos, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_fbra(raval, pos, full_state, epoch, body):
-            M1 = Maneuver()
-            M1.thrust = ArrayWUnits(0.5, N)
-            M1.mass_flow = ArrayWUnits(3e-4, kg / sec)
-            M1.start_time = ArrayWUnits(2 * 60 * 60, sec)
-            M1.end_time = ArrayWUnits(3 * 60 * 60, sec)
-            M1.ux = ArrayWUnits(1 / np.sqrt(6), None)
-            M1.uy = ArrayWUnits(3 / np.sqrt(6), None)
-            M1.uz = ArrayWUnits(2 / np.sqrt(6), None)
-            M1.ra = ArrayWUnits(raval, None)
-            M1.dec = ArrayWUnits(-12.0, None)
-
-            # self.force_models[mode].maneuver = ArrayWUnits(ra, None)
-            self.force_models[mode].maneuver = M1
-            acc = self.force_models[mode].compute_acceleration(
-                pos, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_fbdec(decval, pos, full_state, epoch, body):
-            M1 = Maneuver()
-            M1.thrust = ArrayWUnits(0.5, N)
-            M1.mass_flow = ArrayWUnits(3e-4, kg / sec)
-            M1.start_time = ArrayWUnits(2 * 60 * 60, sec)
-            M1.end_time = ArrayWUnits(3 * 60 * 60, sec)
-            M1.ux = ArrayWUnits(1 / np.sqrt(6), None)
-            M1.uy = ArrayWUnits(3 / np.sqrt(6), None)
-            M1.uz = ArrayWUnits(2 / np.sqrt(6), None)
-            M1.ra = ArrayWUnits(33.0, None)
-            M1.dec = ArrayWUnits(decval, None)
-
-            self.force_models[mode].maneuver = M1
-            acc = self.force_models[mode].compute_acceleration(
-                pos, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_GMaccel(accelval, pos, full_state, epoch, body):
-            full_state[("a_fogm", body._spice_id)] = accelval
-            acc = self.force_models[mode].compute_acceleration(
-                pos, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_GMdriftaccel(accelval, pos, full_state, epoch, body):
-            full_state[("a_fogm", body._spice_id)] = accelval
-            a_dot = (
-                self.force_models[mode]
-                ._compute_acceleration_state_derivative(pos, full_state, epoch, body)
-                .reshape(3)
-            )
-
-            return a_dot
-
-        def wrap_beta(betaval, pos, full_state, epoch, body):
-            self.force_models[mode].default_beta = betaval
-            a_dot = (
-                self.force_models[mode]
-                ._compute_acceleration_state_derivative(pos, full_state, epoch, body)
-                .reshape(3)
-            )
-
-            return a_dot
-
-        def wrap_PGMaccel(accelval, pos, full_state, epoch, body):
-            full_state[("a_pfogm", body._spice_id)] = accelval
-            acc = self.force_models[mode].compute_acceleration(
-                pos, full_state, epoch, body
-            )
-            return acc
-
-        def wrap_PGMdriftaccel(accelval, pos, full_state, epoch, body):
-            full_state[("a_pfogm", body._spice_id)] = accelval
-            a_dot = (
-                self.force_models[mode]
-                ._compute_acceleration_state_derivative(pos, full_state, epoch, body)
-                .reshape(3 * self.force_models[mode].n_batches)
-            )
-
-            return a_dot
-
-        def wrap_Pbeta(betaval, pos, full_state, epoch, body):
-            self.force_models[mode].default_beta = betaval
-            a_dot = (
-                self.force_models[mode]
-                ._compute_acceleration_state_derivative(pos, full_state, epoch, body)
-                .reshape(3 * self.force_models[mode].n_batches)
-            )
-
-            return a_dot
 
         for mode in self._dynamics_mode_list:
             # ------------------------------------------------------------------
@@ -3770,7 +4371,7 @@ class ForceModelTranslation(ForceModel):
             # dual-number automatic differentiation instead — available whenever
             # the Rust core is built, with or without UseAutoGrad.
             # ------------------------------------------------------------------
-            if _is_sph_mode(mode):
+            if ForceModelTranslation._is_sph_mode(mode):
                 sh = self.force_models[mode]
                 if getattr(sh, "_rust_core", None) is not None:
                     self._check_sph_partials(
@@ -3788,26 +4389,6 @@ class ForceModelTranslation(ForceModel):
                     )
                 continue
 
-            # Thermal and antenna recoil check their position, velocity and
-            # scale-factor partials together, so the velocity block of the
-            # Sun-pointed attitude is covered too.
-            if mode in _EMISSION_SCALE_FACTORS.values():
-                if os.environ.get("UseAutoGrad") == "TRUE":
-                    self._check_emission_partials(
-                        self.force_models[mode],
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                        _write_line,
-                    )
-                else:
-                    warnings.warn(
-                        f"{mode} partials are not checked: they are verified "
-                        "with autograd, which needs UseAutoGrad=TRUE."
-                    )
-                continue
-
             # ------------------------------------------------------------------
             # User-defined models own their verification: autograd cannot be
             # pointed at an arbitrary user callable safely, and the model
@@ -3821,363 +4402,39 @@ class ForceModelTranslation(ForceModel):
                 )
                 continue
 
-            # ------------------------------------------------------------------
-            # Algorithmic derivatives (autograd only)
-            # ------------------------------------------------------------------
-            if (
-                "UseAutoGrad" in os.environ.keys()
-                and os.environ["UseAutoGrad"] == "TRUE"
-            ):
-                # dacc/d(position)
-                grad = jacobian(wrap_acc)
-                dacc_dstate = grad(position.values, full_state, epoch, body)
-
-                # ------------------------------------------------------------------
-                # Analytical partial: dacc/d(position)
-                # ------------------------------------------------------------------
-                partial_a = self.force_models[mode]._compute_partial_by_position(
-                    position.values, full_state, epoch, body
+            if mode == "PolyhedralGravity":
+                warnings.warn(
+                    "PolyhedralGravity partials are not checked: its kernels run "
+                    "in Rust, which autograd cannot trace."
                 )
+                continue
 
-                # Compare position partials (same loops, now using helper writer)
-                for independent_dx, independent in enumerate(["x", "y", "z"]):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a[dependent_dx][independent_dx]
-                        algo = dacc_dstate[dependent_dx][independent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                # Additional per-model derivatives (as in original)
-                if mode == "PointMassGravity":
-                    original_mu = copy.deepcopy(self.force_models[mode].origin_mu)
-                    grad = jacobian(wrap_gm)
-                    dacc_dgm = grad(
-                        self.force_models[mode].origin_mu,
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    self.force_models[mode].origin_mu = original_mu
-
-                elif mode == "ThreeBodyGravity":
-                    # GM of each attracting body, propagated or cached
-                    tb = self.force_models[mode]
-                    grad = jacobian(wrap_third_body_gm)
-                    for name, sid, gm in tb._prop_bodies + tb._cached_bodies:
-                        gmval = tb._scalar_from_state(full_state.get(("gm", sid), gm))
-                        dacc_dtbgm = grad(gmval, sid, position, full_state, epoch, body)
-                        partial_a_by_gm = tb._compute_partial_by_gm(
-                            position.values, full_state, epoch, body, name
-                        )
-                        for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                            analytical = partial_a_by_gm[dependent_dx][0]
-                            algo = dacc_dtbgm[dependent_dx]
-                            _write_line(mode, dependent, f"gm@{sid}", analytical, algo)
-
-                elif mode == "CannonballSRP":
-                    original_eta = copy.deepcopy(full_state[("eta_srp", body.spice_id)])
-                    eta_srp = ArrayWUnits(original_eta, None)
-                    grad = jacobian(wrap_eta)
-                    dacc_deta = grad(
-                        eta_srp.values, eta_srp.units, position, full_state, epoch, body
-                    )
-                    self.force_models[mode]._eta_srp_map[body.spice_id] = original_eta
-                    full_state[("eta_srp", body.spice_id)] = original_eta
-
-                elif mode == "FiniteBurn":
-
-                    original_thrust = copy.deepcopy(
-                        self.force_models[mode].maneuver.thrust
-                    )
-
-                    grad = jacobian(wrap_fbthrust)
-                    dacc_dthrust = grad(
-                        self.force_models[mode].maneuver.thrust[0].values,
-                        self.force_models[mode].maneuver.thrust.units,
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    self.force_models[mode].maneuver.thrust = original_thrust
-
-                    original_ra = copy.deepcopy(self.force_models[mode].maneuver.ra)
-
-                    grad = jacobian(wrap_fbra)
-                    dacc_dra = grad(
-                        self.force_models[mode].maneuver.ra.values,
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    self.force_models[mode].maneuver.ra = original_ra
-
-                    original_dec = copy.deepcopy(self.force_models[mode].maneuver.dec)
-
-                    grad = jacobian(wrap_fbdec)
-                    dacc_ddec = grad(
-                        self.force_models[mode].maneuver.dec.values,
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    self.force_models[mode].maneuver.dec = original_dec
-
-                elif mode == "FirstOrderGaussMarkov":
-                    original_afogm = copy.deepcopy(
-                        full_state[("a_fogm", body._spice_id)]
-                    )
-                    grad = jacobian(wrap_GMaccel)
-                    dacc_dGMaccel = grad(
-                        full_state[("a_fogm", body._spice_id)],
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    full_state[("a_fogm", body._spice_id)] = original_afogm
-
-                    grad = jacobian(wrap_GMdriftaccel)
-                    dacc_dGMdriftaccel = grad(
-                        full_state[("a_fogm", body._spice_id)],
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    full_state[("a_fogm", body._spice_id)] = original_afogm
-
-                    original_beta = copy.deepcopy(self.force_models[mode].default_beta)
-                    grad = jacobian(wrap_beta)
-                    dacc_dbeta = grad(
-                        self.force_models[mode].default_beta,
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    self.force_models[mode].default_beta = original_beta
-
-                elif mode == "PiecewiseFirstOrderGaussMarkov":
-                    original_apfogm = copy.deepcopy(
-                        full_state[("a_pfogm", body._spice_id)]
-                    )
-                    grad = jacobian(wrap_PGMaccel)
-                    dacc_dPGMaccel = grad(
-                        full_state[("a_pfogm", body._spice_id)],
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    full_state[("a_pfogm", body._spice_id)] = original_apfogm
-
-                    grad = jacobian(wrap_PGMdriftaccel)
-                    dacc_dPGMdriftaccel = grad(
-                        full_state[("a_pfogm", body._spice_id)],
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    full_state[("a_pfogm", body._spice_id)] = original_apfogm
-
-                    original_beta = copy.deepcopy(self.force_models[mode].default_beta)
-                    grad = jacobian(wrap_Pbeta)
-                    dacc_dPbeta = grad(
-                        self.force_models[mode].default_beta,
-                        position,
-                        full_state,
-                        epoch,
-                        body,
-                    )
-                    self.force_models[mode].default_beta = original_beta
-
-                else:
-                    continue
-
+            # Trust NumpyWrapper's own (import-time) decision on whether
+            # autograd tracing is actually wired up, rather than re-reading
+            # os.environ["UseAutoGrad"] here: NumpyWrapper decides its backend
+            # once, when it is first imported, and every other autograd-aware
+            # check in the codebase (SphericalHarmonicsGravity, PolyhedralGravity,
+            # ArrayWUnits) reads NumpyWrapper.autograd_types rather than the
+            # env var. UseAutoGrad must therefore be set *before* `import
+            # scarabaeus` for autograd tracing to work at all;
+            # re-reading the env var here could disagree with that decision
+            # and enter this branch even though nothing downstream actually
+            # supports a traced value.
+            if NumpyWrapper.autograd_types:
+                ForceModelTranslation._check_autograd_partials(
+                    self.force_models[mode],
+                    position,
+                    full_state,
+                    epoch,
+                    body,
+                    _write_line,
+                )
             else:
-                # the comparisons below need the autograd reference values
                 warnings.warn(
                     f"{mode} partials are not checked: they are verified with "
-                    "autograd, which needs UseAutoGrad=TRUE."
-                )
-                continue
-
-            # ------------------------------------------------------------------
-            # Model-specific comparisons
-            # ------------------------------------------------------------------
-            if mode == "PointMassGravity":
-                partial_a_by_gm = self.force_models[mode]._compute_partial_by_gm(
-                    position, full_state, epoch, body
+                    "autograd, which needs UseAutoGrad=TRUE before scarabaeus "
+                    "is imported."
                 )
 
-                for independent_dx, independent in enumerate(["gm"]):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_gm.values[dependent_dx][
-                            independent_dx
-                        ]
-                        algo = dacc_dgm[dependent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-            elif mode == "CannonballSRP":
-                partial_a_by_eta = self.force_models[mode]._compute_partial_by_eta(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(["eta"]):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_eta[dependent_dx]
-                        algo = dacc_deta[dependent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-            elif mode == "FiniteBurn":
-                partial_a_by_thrust = self.force_models[
-                    mode
-                ]._compute_partial_by_thrust(position.values, full_state, epoch, body)
-
-                for independent_dx, independent in enumerate(["thrust"]):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_thrust[dependent_dx]
-                        algo = dacc_dthrust[dependent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                partial_a_by_ra_dec = self.force_models[
-                    mode
-                ]._compute_partial_by_ra_dec_bias(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(["ra"]):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_ra_dec[dependent_dx][independent_dx]
-                        algo = dacc_dra[dependent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                for independent_dx, independent in enumerate(["dec"]):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_ra_dec[dependent_dx][1]
-                        algo = dacc_ddec[dependent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-            elif mode == "FirstOrderGaussMarkov":
-                partial_a_by_accel = self.force_models[
-                    mode
-                ]._compute_partial_by_acceleration_state(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(
-                    ["afogm_x", "afogm_y", "afogm_z"]
-                ):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_accel[dependent_dx][independent_dx]
-                        algo = dacc_dGMaccel[dependent_dx][independent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                partial_a_by_accel = self.force_models[
-                    mode
-                ]._compute_partial_of_acceleration_state_by_acceleration_state(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(
-                    ["afogm_x", "afogm_y", "afogm_z"]
-                ):
-                    for dependent_dx, dependent in enumerate(
-                        ["afogm_x", "afogm_y", "afogm_z"]
-                    ):
-                        analytical = partial_a_by_accel[dependent_dx][independent_dx]
-                        algo = dacc_dGMdriftaccel[dependent_dx][independent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                partial_a_by_beta = self.force_models[
-                    mode
-                ]._compute_partial_of_acceleration_state_by_beta(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(
-                    ["beta_afogm_x", "beta_afogm_y", "beta_afogm_z"]
-                ):
-                    for dependent_dx, dependent in enumerate(
-                        ["afogm_x", "afogm_y", "afogm_z"]
-                    ):
-                        if dependent == "afogm_x":
-                            analytical = partial_a_by_beta[dependent_dx][0]
-                            algo = dacc_dbeta[dependent_dx][0]
-                            _write_line(mode, dependent, independent, analytical, algo)
-                        elif dependent == "afogm_y":
-                            analytical = partial_a_by_beta[dependent_dx][1]
-                            algo = dacc_dbeta[dependent_dx][1]
-                            _write_line(mode, dependent, independent, analytical, algo)
-                        elif dependent == "afogm_z":
-                            analytical = partial_a_by_beta[dependent_dx][2]
-                            algo = dacc_dbeta[dependent_dx][2]
-                            _write_line(mode, dependent, independent, analytical, algo)
-
-            elif mode == "PiecewiseFirstOrderGaussMarkov":
-                partial_a_by_accel = self.force_models[
-                    mode
-                ]._compute_partial_by_acceleration_state(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(
-                    ["apfogm_x", "apfogm_y", "apfogm_z"]
-                ):
-                    for dependent_dx, dependent in enumerate(["x", "y", "z"]):
-                        analytical = partial_a_by_accel[dependent_dx][independent_dx]
-                        algo = dacc_dPGMaccel[dependent_dx][independent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                partial_a_by_accel = self.force_models[
-                    mode
-                ]._compute_partial_of_acceleration_state_by_acceleration_state(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(
-                    ["apfogm_x", "apfogm_y", "apfogm_z"]
-                ):
-                    for dependent_dx, dependent in enumerate(
-                        ["apfogm_x", "apfogm_y", "apfogm_z"]
-                    ):
-                        analytical = partial_a_by_accel[dependent_dx][independent_dx]
-                        algo = dacc_dPGMdriftaccel[dependent_dx][independent_dx]
-                        _write_line(mode, dependent, independent, analytical, algo)
-
-                if (
-                    self.force_models[mode]._get_active_batch_index(epoch)
-                    < self.force_models[mode].n_batches
-                ):
-                    pass
-
-                partial_a_by_beta = self.force_models[
-                    mode
-                ]._compute_partial_of_acceleration_state_by_beta(
-                    position.values, full_state, epoch, body
-                )
-
-                for independent_dx, independent in enumerate(
-                    ["beta_apfogm_x", "beta_apfogm_y", "beta_apfogm_z"]
-                ):
-                    for dependent_dx, dependent in enumerate(
-                        ["apfogm_x", "apfogm_y", "apfogm_z"]
-                    ):
-                        if dependent == "apfogm_x":
-                            analytical = partial_a_by_beta[dependent_dx][0]
-                            algo = dacc_dPbeta[dependent_dx][0]
-                            _write_line(mode, dependent, independent, analytical, algo)
-                        elif dependent == "apfogm_y":
-                            analytical = partial_a_by_beta[dependent_dx][1]
-                            algo = dacc_dPbeta[dependent_dx][1]
-                            _write_line(mode, dependent, independent, analytical, algo)
-                        elif dependent == "apfogm_z":
-                            analytical = partial_a_by_beta[dependent_dx][2]
-                            algo = dacc_dPbeta[dependent_dx][2]
-                            _write_line(mode, dependent, independent, analytical, algo)
-            else:
-                continue
+        with open(out_path, mode="a", encoding="utf-8") as f:
+            f.writelines(lines)
