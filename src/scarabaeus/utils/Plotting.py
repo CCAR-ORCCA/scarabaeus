@@ -46,12 +46,13 @@ from scarabaeus import Bplane
 from scarabaeus import FilterOD
 from scarabaeus import Utils
 from scarabaeus import ScenarioSetup
+from scarabaeus.utils.NavigationPlots import NavigationPlots
 
 
 # ----------------------#
 #   Class Definition   #
 # ----------------------#
-class Plotting:
+class Plotting(NavigationPlots):
     """
     Collection of standardised plotting utilities for Scarabaeus output data.
 

@@ -199,6 +199,7 @@ if TYPE_CHECKING:
     from scarabaeus.guidance.Bplane import Bplane
     from scarabaeus.utils.Utils import Utils
     from scarabaeus.utils.OrbitalElements import OrbitalElements
+    from scarabaeus.utils.NavigationPlots import NavigationPlots
     from scarabaeus.utils.Plotting import Plotting
     from scarabaeus.utils.SCBPolynomial import SCBPolynomial
     from scarabaeus.orbitDetermination.UtilsOD import UtilsOD
