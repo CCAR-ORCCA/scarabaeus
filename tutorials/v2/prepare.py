@@ -1,10 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
+# SPDX-License-Identifier: ISC
 """Generate the inputs a chapter needs from earlier chapters.
+
+The chapters call ``prepare_inputs`` in their setup cell, so this runs on its own when a chapter
+is opened first; the command line is for preparing ahead, or regenerating with ``--force``.
 
 Chapters hand data to each other through files in ``outputs/``: chapter 2 writes
 the truth trajectory, chapter 3 the simulated tracking data, chapter 6 the batch
 solution (the a priori of the real-data fit), chapter 9 the editing of the real
-passes, and later chapters read them. To start at a later chapter without running the earlier notebooks by
-hand, run this script first.
+passes, and later chapters read them.
 
 Usage (from tutorials/v2/):
     python prepare.py 06            # run what chapter 6 needs (chapters 2 and 3)
@@ -38,7 +42,7 @@ REQUIRES = {
     "04": ["02_truth_dynamics.ipynb"],
     "05": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb"],
     "06": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb"],
-    "07": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb", "06_first_od_solution.ipynb"],
+    "07": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb"],
     "08": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb"],
     "10": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb", "06_first_od_solution.ipynb", "09_real_dsn_data.ipynb"],
     "11": ["02_truth_dynamics.ipynb", "03_tracking_data.ipynb", "06_first_od_solution.ipynb", "09_real_dsn_data.ipynb"],
@@ -54,7 +58,7 @@ def run_notebook(notebook):
         import nbformat
         from nbclient import NotebookClient
     except ImportError:
-        sys.exit("prepare.py needs Jupyter's nbformat and nbclient: pip install nbclient")
+        raise ImportError("Running earlier chapters needs Jupyter's nbformat and nbclient: pip install nbclient")
 
     nb = nbformat.read(HERE / notebook, as_version=4)
     client = NotebookClient(nb, timeout=900, kernel_name="python3",
@@ -64,27 +68,32 @@ def run_notebook(notebook):
     print(f"  ran {notebook} in {time.time() - start:.0f} s")
 
 
+def prepare_inputs(chapter, force=False, quiet=False):
+    """Run the earlier chapters whose outputs ``chapter`` reads, if those outputs are missing.
+
+    The setup cell of each chapter calls this, so a chapter can be opened on its own: when the
+    outputs are there it does nothing.
+    """
+    chapter = str(chapter).zfill(2)
+    to_run = [nb for nb in REQUIRES.get(chapter, []) if force or missing_products(nb)]
+    if not to_run:
+        if not quiet:
+            print(f"Chapter {chapter}: the outputs of earlier chapters it reads are present.")
+        return
+    print(f"Chapter {chapter} reads outputs of earlier chapters; running {', '.join(to_run)} first:")
+    for notebook in to_run:
+        run_notebook(notebook)
+    still_missing = [p for nb in REQUIRES[chapter] for p in missing_products(nb)]
+    if still_missing:
+        raise FileNotFoundError(f"Still missing after running the earlier chapters: {still_missing}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("chapter", help="chapter number, e.g. 06")
     parser.add_argument("--force", action="store_true", help="re-run prerequisites even if their outputs exist")
     args = parser.parse_args()
-
-    chapter = args.chapter.zfill(2)
-    if chapter not in REQUIRES:
-        print(f"Chapter {chapter} does not read outputs from earlier chapters; nothing to prepare.")
-        return
-
-    print(f"Preparing inputs for chapter {chapter}:")
-    for notebook in REQUIRES[chapter]:
-        if args.force or missing_products(notebook):
-            run_notebook(notebook)
-        else:
-            print(f"  {notebook}: outputs already present (use --force to regenerate)")
-
-    still_missing = [p for nb in REQUIRES[chapter] for p in missing_products(nb)]
-    if still_missing:
-        sys.exit(f"Still missing after running prerequisites: {still_missing}")
+    prepare_inputs(args.chapter, force=args.force)
     print("Done.")
 
 

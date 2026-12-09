@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
+# SPDX-License-Identifier: ISC
 """The "Navigating OSIRIS-REx" mission definition.
 
 Chapters 1-5 build each of these objects on the page; from chapter 6 on, the setup cell imports
