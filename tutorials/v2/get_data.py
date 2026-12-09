@@ -10,9 +10,11 @@ The series loads only the kernels listed in its metakernel, ``orex_approach.tm``
 The tracking passes and media corrections of chapters 9-11 are in the repository.
 
 Usage (from tutorials/v2/):
-    python get_data.py
+    python get_data.py           # the kernels of chapters 0-11
+    python get_data.py --demo    # also the 2017 Earth-flyby trajectory of plotting_demo.ipynb (15 MB)
 """
 
+import argparse
 import re
 import shutil
 import sys
@@ -40,9 +42,16 @@ def download(link, target):
     partial.rename(target)
 
 
+# the flight team's reconstruction of the 2017 Earth flyby, for the B-plane of plotting_demo.ipynb
+DEMO_KERNELS = ["kernels/scenario/orx_170501_180710_171005_od027_v1.bsp"]
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--demo", action="store_true", help="also download the kernels of plotting_demo.ipynb")
+    args = parser.parse_args()
     links = {d.value.path: d.value.link for d in Data}
-    for path in kernels("orex_approach.tm"):
+    for path in kernels("orex_approach.tm") + (DEMO_KERNELS if args.demo else []):
         target = file_gen.DATA_PATH / path
         if target.exists():
             print(f"  present     {path}")

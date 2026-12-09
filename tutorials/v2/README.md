@@ -25,6 +25,7 @@ One scenario, start to finish: OSIRIS-REx on approach to Bennu, June 1–8, 2018
 1. Download the data once, from this folder (`tutorials/v2/`):
    ```bash
    python get_data.py               # the SPICE kernels, about 41 MB
+   python get_data.py --demo        # also the kernel of plotting_demo.ipynb, 15 MB
    ```
    The four DSN passes of chapters 9–11 (from the OSIRIS-REx radio-science bundle of the Planetary Data System, converted from TRK-2-34 to JSON) and the media-correction files are in the repository, under `../supplementary/supp_data/measurements/`. (`load_data()` in `tutorials/supplementary` fetches the data of every tutorial, 2.8 GB; the series does not need it.)
 2. Run the notebooks **from this folder** (`tutorials/v2/`): the metakernel `orex_approach.tm` and `scenario.py` use paths relative to it.
