@@ -1,0 +1,4 @@
+# Formatting of the tutorials only: black (and the VS Code Black extension) reads the nearest
+# pyproject.toml, so files under tutorials/ use these settings and the package keeps its own.
+[tool.black]
+line-length = 120
