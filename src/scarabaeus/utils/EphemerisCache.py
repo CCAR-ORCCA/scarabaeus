@@ -62,10 +62,17 @@ def build_ephemeris_cache(body_ids, t0: float, tf: float):
         while found:
             # get segment info
             descr  = spice.dafgs()
-            _, ic = spice.dafus(descr, 2, 6)
+            dc, ic = spice.dafus(descr, 2, 6)
             body_id  = int(ic[0])
-            # save spk_file, center_id, spk_type, addr_start, addr_end
-            segment_index[body_id] = (spk, int(ic[1]), int(ic[3]), int(ic[4]), int(ic[5]))
+            # A body can hold SEVERAL segments in one file, split by epoch —
+            # mar099.bsp carries Mars, Phobos and Deimos twice, divided at
+            # 1989. Keying on body alone kept only the last, so a request
+            # outside its coverage ran the record index past the end of the
+            # segment and inverted the DAF addresses.
+            # save spk_file, center_id, spk_type, addr_start, addr_end, et0, et1
+            segment_index.setdefault(body_id, []).append(
+                (spk, int(ic[1]), int(ic[3]), int(ic[4]), int(ic[5]),
+                float(dc[0]), float(dc[1])))
             found = spice.daffna()
         spice.dafcls(handle)
 
@@ -79,11 +86,22 @@ def build_ephemeris_cache(body_ids, t0: float, tf: float):
     # look through each body
     while to_process:
         body_id = to_process.pop(0)
-        info = segment_index.get(body_id)
-        if info is None:
+        candidates = segment_index.get(body_id)
+        if not candidates:
             raise ValueError(f'body ID {body_id} not found as a segment in any loaded SPK')
 
-        spk, center_id, spk_type, addr_start, addr_end = info
+        # Later entries win, so a newer loaded SPK still takes precedence.
+        info = None
+        for cand in candidates:
+            if cand[5] <= t0 and tf <= cand[6]:
+                info = cand
+        if info is None:
+            spans = ', '.join(f'[{c[5]:.1f}, {c[6]:.1f}]' for c in candidates)
+            raise ValueError(
+                f'No segment for body {body_id} covers the requested span '
+                f'[{t0:.1f}, {tf:.1f}]. Available: {spans}')
+
+        spk, center_id, spk_type, addr_start, addr_end, _seg_t0, _seg_tf = info
         if spk_type not in SPK_TYPES:
             raise RuntimeError(f'Cannot read SPK segment for body {body_id}: type {spk_type} '
                                f'not supported. Accepted types are: {SPK_TYPES}.')

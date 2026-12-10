@@ -144,6 +144,10 @@ class MissionSequence:
         """Raised when the tolerance on an integrator-chosen grid is not a
         non-negative number of seconds."""
 
+    class ParameterSizeMismatchError(ValueError):
+        """Raised when a numbered force-model parameter (``a_pfogm``,
+        ``a_ppoly``, ...) is declared with different sizes on two segments."""
+
     # endregion Errors #
     # ------------------#
 
@@ -1009,6 +1013,8 @@ class MissionSequence:
         - epoch continuity between consecutive epochs_vec entries
         - relative ordering constraint: you can add/remove components but not reorder shared ones
         - dv_man exclusivity constraints
+        - one size per numbered force-model parameter: the same name is one
+          parameter across the sequence, so a new size needs a new number
         """
 
         # Collect only legs (StateArray models), skipping nodes and impulsive burns
@@ -1065,6 +1071,29 @@ class MissionSequence:
                         )
                     last_seen = idx_prev
 
+        # 3) one size per numbered parameter: a different size would make a
+        #    second block of the same name instead of carrying the first
+        first_declared = {}
+        for segment, model in zip(self.names, self.models):
+            if not isinstance(model, StateArray):
+                continue
+            for t in model.state:
+                base = StateDefinition.numbered_base_name(t[0])
+                if base is None:
+                    continue
+                size, first_segment = first_declared.setdefault(
+                    (t[0], _sid(t[4])), (int(t[1]), segment)
+                )
+                if int(t[1]) != size:
+                    owner = getattr(t[4], "name", t[4])
+                    raise MissionSequence.ParameterSizeMismatchError(
+                        f"{t[0]!r} of {owner} has {int(t[1])} components on "
+                        f"segment {segment!r} but {size} on {first_segment!r}. "
+                        f"The same name is one parameter across the sequence, "
+                        f"so its size cannot change; give the new one its own "
+                        f"number ({base}1, {base}2, ...)."
+                    )
+
         # Optional: keep your "implementation limits" checks below (legs/burn counts, etc.)
         leg_count = sum(1 for leg in self.types if leg == "Leg")
         impulsive_burn_count = sum(1 for burn in self.types if burn == "Impulsive Burn")
@@ -1080,7 +1109,18 @@ class MissionSequence:
         through that segment instead of being dropped at the first boundary
         and re-introduced with a fresh a priori at the next one. A carried
         component is dormant there: the propagator holds it constant and hides
-        it from the force models (``Propagator.reinitialize``).
+        it from the force models (``Propagator.reinitialize``). A scale factor
+        (``eta_srp``, ``eta_thermal``, ``eta_antenna``) whose force acts on the
+        segment in between is the exception: the propagator applies the
+        carried value there, with its partials, although it is listed here.
+
+        The name decides. ``eta_srp`` on the first and third segments is one
+        parameter, carried through the second; ``eta_srp1`` on the first and
+        ``eta_srp2`` on the third are two, each with its own a priori, and
+        nothing is carried. The numbered force-model parameters
+        (:attr:`StateDefinition.NUMBERED_PARAMETER_PATTERN`) are carried the
+        same way, including the batched empirical accelerations, whose
+        dynamic ``a_pfogm`` is held as static where it is carried.
 
         Carried estimated components go before the segment's first considered
         one, as :class:`StateDefinition` requires; carried considered
@@ -1132,9 +1172,12 @@ class MissionSequence:
                 key for key, *_ in Utils.enumerate_state_blocks(model.state)
             }
             missing = [
-                (key, entry)
+                (key, (*entry[:3], "static", *entry[4:]))
                 for key, entry in first_entry.items()
-                if entry[3] == "static"
+                if (
+                    entry[3] == "static"
+                    or StateDefinition.numbered_base_name(entry[0]) is not None
+                )
                 and not entry[0].startswith("dv_man")
                 and key not in present
                 and seen_in[key][0] < i < seen_in[key][-1]
@@ -1243,7 +1286,7 @@ class MissionSequence:
         .. code-block:: python
 
             scenario = MS.propagate()
-            traj = scb.Trajectory("traj.bsp", leg_array=scenario)
+            traj = scb.Trajectory(leg_array=scenario)
 
             scenario = MS.propagate(map_STM_to_t0=True)
             scenario = MS.propagate(verbose=False)

@@ -206,8 +206,9 @@ scarabaeus/
 | matplotlib / mpld3 | | plotting |
 | tqdm | | progress bars |
 | ipykernel / ipympl | | Jupyter notebook support |
+| cyipopt | | optional (`ipopt` extra): finite-burn targeting; needs the IPOPT C library, see [below](#4-optional-install-ipopt-for-finite-burn-targeting) |
 
-Only Python and Rust have to be installed beforehand: pip installs the Python packages, and the rest of the list in [`pyproject.toml`](pyproject.toml), automatically.
+Only Python and Rust have to be installed beforehand (and the IPOPT C library for the optional `ipopt` extra): pip installs the Python packages, and the rest of the list in [`pyproject.toml`](pyproject.toml), automatically.
 
 > **pip version** — the developer install uses `--group dev` syntax, which requires **pip ≥ 25.1**. Run `pip install --upgrade pip` if you encounter an error.
 
@@ -248,7 +249,30 @@ source .venv/bin/activate
 pip install .
 ```
 
-Scarabaeus is not published on PyPI yet, so it is installed from the clone.
+Or, once the package is published on PyPI:
+
+```bash
+pip install scarabaeus
+```
+
+#### 4. (Optional) Install IPOPT for finite-burn targeting
+
+Finite-burn targeting (`TrajectoryOptProblem`, used in [`advanced_FiniteBurn_Targeting.ipynb`](tutorials/advanced_FiniteBurn_Targeting.ipynb)) solves its problem with [IPOPT](https://coin-or.github.io/Ipopt/) through [cyipopt](https://cyipopt.readthedocs.io/). The rest of SCB works without it. cyipopt has no prebuilt wheels on PyPI, so pip compiles it against the IPOPT C library, which has to be installed first:
+
+```bash
+# macOS
+brew install pkgconf ipopt
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config coinor-libipopt-dev
+```
+
+Then install SCB with the `ipopt` extra:
+
+```bash
+pip install ".[ipopt]"
+```
+
+On Windows, or if the cyipopt build fails, use a conda environment and install cyipopt together with IPOPT from conda-forge: `conda install -c conda-forge cyipopt`.
 
 > **SPICE kernels** — SCB relies on SPICE kernels for ephemeris, frame, and spacecraft clock data. These are not distributed with the package. Load them in your script using `scb.SpiceManager.load_kernel_from_mkfile(path_to_metakernel)`.
 
@@ -260,13 +284,25 @@ Scarabaeus is not published on PyPI yet, so it is installed from the clone.
 
 #### 1. Follow the user installation steps above
 
-#### 2. Install in editable mode with the developer extras
+#### 2. Install the developer extras
+
+Install the IPOPT C library first ([step 4](#4-optional-install-ipopt-for-finite-burn-targeting) above): the docs build runs every tutorial, including the finite-burn targeting one, which needs cyipopt.
 
 ```bash
-pip install -e . --group dev
+pip install -e ".[ipopt]" --group dev
 ```
 
-#### 3. Rebuild the Rust back-end after Rust changes
+Without IPOPT, `pip install -e . --group dev` installs everything else.
+
+#### 3. Install Rust
+
+Follow the [rustup installer](https://rustup.rs/) instructions, then verify:
+
+```bash
+rustc --version
+```
+
+#### 4. Build the Rust back-end
 
 ```bash
 maturin develop
@@ -309,8 +345,9 @@ A tiered tutorial suite lives in [`tutorials/`](tutorials/) as Jupyter Notebooks
 |---|---|
 | [`advanced_IdealMSR_BatchOD.ipynb`](tutorials/advanced_IdealMSR_BatchOD.ipynb) | End-to-end batch OD (LSB, SRIFB) with simulated measurements, process noise, and measurement editing |
 | [`advanced_IdealMSR_SequentialOD.ipynb`](tutorials/advanced_IdealMSR_SequentialOD.ipynb) | Sequential OD (LKF, SRIF, RTS smoother) with SNC/DMC process noise and consider parameters |
-| [`advanced_RealMSR_MediaCorrections.ipynb`](tutorials/advanced_RealMSR_MediaCorrections.ipynb) | OSIRIS-REx real data — tropospheric/ionospheric media corrections and DSN ramp table management |
-| [`advanced_RealMSR_OSIRIS_REx_OD.ipynb`](tutorials/advanced_RealMSR_OSIRIS_REx_OD.ipynb) | OSIRIS-REx two-pass batch OD with real DSN radiometric tracking data |
+| [`advanced_RealMSR_MediaCorrections.ipynb`](tutorials/advanced_RealMSR_MediaCorrections.ipynb) | OSIRIS-REx Pt 2 — tropospheric/ionospheric media corrections and DSN ramp table management |
+| [`advanced_RealMSR_OSIRIS_REx_OD.ipynb`](tutorials/advanced_RealMSR_OSIRIS_REx_OD.ipynb) | OSIRIS-REx OD with real DSN radiometric tracking data |
+| [`advanced_FiniteBurn_Targeting.ipynb`](tutorials/advanced_FiniteBurn_Targeting.ipynb) | Finite-burn targeting with IPOPT — full-state and Venus B-plane targets (needs the `ipopt` extra) |
 
 ---
 
@@ -371,3 +408,5 @@ If you use Scarabaeus in academic work, please cite the paper:
 Scarabaeus is distributed under the [ISC License](LICENSE).
 
 Copyright (c) 2026, Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder.
+
+Some files are not covered by the ISC License and are included only so that the tutorials, tests and documentation work out of the box: the vendored numpydoc Sphinx extension (BSD-2-Clause, see its `LICENSE.txt`), NASA/JPL NAIF kernels and Deep Space Network tracking and media calibration data, and the University of Colorado Boulder logos. Each stays under its owner's terms; the logos are trademarks and may not be used to suggest endorsement.

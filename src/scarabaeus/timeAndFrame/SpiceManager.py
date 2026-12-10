@@ -10,6 +10,7 @@ from scarabaeus import (
     Body,
 )
 from scarabaeus.utils.SCBPolynomial import SCBPolynomial
+from scarabaeus.utils.Serialization import SCBJSONEncoder
 
 import warnings
 import os, pathlib
@@ -87,6 +88,11 @@ class SpiceManager:
         """Raised when no sidecar for the requested body, origin, and frame is
         found in any of the locations searched."""
 
+    class AmbiguousSidecarError(ValueError):
+        """Raised when one location holds sidecars of several runs that all
+        match the requested body, origin, and frame, and none of them was
+        written beside the SPK that SPICE resolves the body from."""
+
     class STMLayoutError(ValueError):
         """Raised when the STMs given for a sequence's STM sidecar line up
         neither with its legs, one block per leg on that leg's epoch grid, nor
@@ -108,7 +114,6 @@ class SpiceManager:
     # A window holds two doubles per interval, and a trajectory written leg by
     # leg leaves one interval per leg, so this allows 5000 of them.
     _spk_coverage_cell_size = 10000
-    poly_interp_par_deg = 1
 
     # ----------------------------#
     # region Internal Methods    #
@@ -117,8 +122,9 @@ class SpiceManager:
         """
         Validate and extract a scalar epoch value from flexible input types.
 
-        Accepts either an :class:`~scarabaeus.EpochArray` containing exactly
-        one epoch, or a bare ``float`` / ``int``.  Used internally to reduce
+        Accepts an :class:`~scarabaeus.EpochArray` containing exactly one
+        epoch, a NumPy array or scalar holding one value (such as
+        ``epochs[0].et``, a 0-d array), or a bare ``float`` / ``int``.  Used internally to reduce
         code repetition across SPICE-wrapper methods.
 
         Parameters
@@ -151,7 +157,20 @@ class SpiceManager:
             else:
                 # single value -> extract numerical data in second
                 input_epoch = input_epoch.to(sys="TDB", rep="NUM")
-                input_epoch = input_epoch.times
+                # .times returns a length-1 array for a size-1 EpochArray, not
+                # a bare scalar -- extract it so callers checking
+                # isinstance(epoch_time, float) (e.g. get_attitude) succeed.
+                input_epoch = float(np.asarray(input_epoch.times).reshape(-1)[0])
+
+        elif isinstance(input_epoch, (_np.ndarray, _np.generic)):
+            # A one-value array, e.g. the 0-d epochs[0].et, which spiceypy
+            # would try to iterate over
+            if input_epoch.size != 1:
+                raise ValueError(
+                    "Argument [epoch_time] must be a single value. "
+                    f"Received an array of shape {input_epoch.shape}."
+                )
+            input_epoch = float(input_epoch.reshape(-1)[0])
 
         elif not (isinstance(input_epoch, float) or isinstance(input_epoch, int)):
             # anything besides an awu or float is invalid
@@ -370,6 +389,9 @@ class SpiceManager:
             obsvr_bdy = obsvr_bdy.name
         if isinstance(trgt_bdy, Body):
             trgt_bdy = trgt_bdy.name
+        # Floats (the dynamics, every step) pass straight through
+        if isinstance(epoch_time, (EpochArray, _np.ndarray)):
+            epoch_time = cls._validate_epoch_input(epoch_time)
         state = spice.spkezr(
             trgt_bdy, epoch_time, reference_frame, ab_correct, obsvr_bdy
         )
@@ -417,7 +439,9 @@ class SpiceManager:
         # -----------------------------------#
         # input validation and conditioning #
         # -----------------------------------#
-        # epoch_time = cls._validate_epoch_input(epoch_time)
+        # Floats (and the JAX callback's) pass straight through
+        if isinstance(epoch_time, (EpochArray, _np.ndarray)):
+            epoch_time = cls._validate_epoch_input(epoch_time)
 
         # Ensure target, reference_frame, origin are a string
         if isinstance(reference_frame, Frame):
@@ -712,6 +736,373 @@ class SpiceManager:
         """
         return _np.array([cls._spc_pos_units] * 3 + [cls._spc_vel_units] * 3)
 
+    @staticmethod
+    def _naif_name(obj) -> str:
+        """SPICE name for a body, frame, NAIF id or name string.
+
+        A ``Body`` resolves by its ``spice_id`` where it has one, since its
+        ``name`` (e.g. a spacecraft's) need not be known to SPICE.
+        """
+        if isinstance(obj, Frame):
+            return obj.name
+        # A Body's name may be unknown to SPICE; its NAIF id is not
+        if isinstance(obj, Body):
+            return str(obj.spice_id) if obj.spice_id is not None else obj.name
+        if isinstance(obj, (int, _np.integer)):
+            return str(int(obj))
+        return str(obj)
+
+    @staticmethod
+    def _epochs_to_ets(epochs) -> _np.ndarray:
+        """TDB seconds past J2000, shape (N,), from an EpochArray, float or array of floats."""
+        if isinstance(epochs, EpochArray):
+            epochs = epochs.et
+        return _np.atleast_1d(_np.asarray(epochs, dtype=float))
+
+    @classmethod
+    def _state_columns_to_km(cls, states: ArrayWUnits) -> _np.ndarray:
+        """Values of an (N, 3) or (N, 6) state ArrayWUnits in km and km/s."""
+        values = _np.array(states.values, dtype=float)
+        # Reduce the units to one per column: a single unit for all of them,
+        # or per-element units (the same on every row)
+        units = _np.asarray(states.units, dtype=object)
+        if units.ndim == 0:
+            units = _np.full(values.shape[-1], units.item(), dtype=object)
+        elif units.ndim == 2:
+            units = units[0]
+        # Scale each column to km (position) or km/s (velocity)
+        targets = [cls._spc_pos_units] * 3 + [cls._spc_vel_units] * 3
+        for col in range(values.shape[-1]):
+            scale = ArrayWUnits(1.0, units[col]).convert_to(targets[col]).values
+            values[..., col] *= float(_np.asarray(scale).ravel()[0])
+        return values
+
+    @classmethod
+    def get_states(
+        cls,
+        trgt_bdy: str | int | Body,
+        epochs: "EpochArray | float | _np.ndarray",
+        reference_frame: str | Frame,
+        obsvr_bdy: str | int | Body,
+        aberration_correction: str = "NONE",
+    ) -> ArrayWUnits:
+        """
+        Retrieve the state of a target body relative to an observer at many epochs in one SPICE call.
+
+        The vectorized counterpart of :meth:`get_state`, which takes a single epoch.
+
+        Parameters
+        ----------
+        trgt_bdy : str, int or Body
+            Target body: SPICE name, NAIF id, or a Body (resolved by its ``spice_id``).
+
+        epochs : EpochArray, float or array of float
+            Epochs to evaluate. Floats are TDB seconds past J2000.
+
+        reference_frame : str or Frame
+            Frame the state is expressed in.
+
+        obsvr_bdy : str, int or Body
+            Observer body (the origin of the returned state).
+
+        aberration_correction : str, optional
+            SPICE aberration correction. Defaults to ``"NONE"``.
+
+        Returns
+        -------
+        states : ArrayWUnits
+            Shape (N, 6), position in km and velocity in km/s, one row per epoch.
+        """
+        # One spkezr call for all epochs; SPICE wants names, not our objects
+        ets = cls._epochs_to_ets(epochs)
+        states = spice.spkezr(
+            cls._naif_name(trgt_bdy),
+            list(ets),
+            cls._naif_name(reference_frame),
+            aberration_correction,
+            cls._naif_name(obsvr_bdy),
+        )[0]
+        # spkezr gives a list of 6-vectors (one per epoch); stack them as (N, 6)
+        states = _np.asarray(states, dtype=float).reshape(-1, 6)
+        return ArrayWUnits.from_trusted(states, cls._state_units())
+
+    @staticmethod
+    def _origins_from_frames(from_origin, from_frame, to_origin, to_frame) -> tuple:
+        """ Origins for a transformation, filling any not given from the frames.
+
+            A Scarabaeus :class:`Frame` is axes plus an optional origin; SPICE
+            takes the two separately (a frame name and an observer). An origin
+            given explicitly wins; otherwise the frame's is used. Either way
+            one is required on each side. A sequence of from-frames supplies
+            origins only if every one of them has one.
+
+            Parameters
+            ----------
+            from_origin : str, int, Body, sequence of them, or None
+                Origin the states are currently about, one or one per sample.
+                ``None`` to take it from ``from_frame``.
+            from_frame : Frame, str, or sequence of them
+                Frame (or per-sample frames) the states are currently in. Only
+                used for its origin, and only when ``from_origin`` is ``None``.
+            to_origin : str, int, Body or None
+                Origin to express the states about. ``None`` to take it from
+                ``to_frame``.
+            to_frame : Frame or str
+                Frame to express the states in. Only used for its origin, and
+                only when ``to_origin`` is ``None``.
+
+            Returns
+            -------
+            from_origin, to_origin : tuple
+                The two origins, each as given or taken from its frame.
+                ``from_origin`` is a list when it came from a sequence of
+                frames.
+
+            Raises
+            ------
+            ValueError
+                If an origin is neither given nor carried by its frame(s).
+        """
+        # Fill the from-origin from the frame(s) if not given
+        if from_origin is None:
+            if isinstance(from_frame, (list, tuple, _np.ndarray)):
+                # Per-sample frames: all must carry an origin, or none is used
+                from_origin = [getattr(f, "origin", None) for f in from_frame]
+                if any(o is None for o in from_origin):
+                    from_origin = None
+            else:
+                # A frame name (str) has no origin, so this stays None
+                from_origin = getattr(from_frame, "origin", None)
+
+        # Same for the to-origin (always a single frame)
+        if to_origin is None:
+            to_origin = getattr(to_frame, "origin", None)
+
+        # SPICE needs an observer on both sides; no sensible default
+        if from_origin is None or to_origin is None:
+            raise ValueError(
+                "An origin is required on both sides: pass from_origin/to_origin, "
+                "or frames that carry one (Frame(name, origin=...))."
+            )
+        return from_origin, to_origin
+
+    @classmethod
+    def transform_states(
+        cls,
+        epochs: "EpochArray | float | _np.ndarray",
+        states: "_np.ndarray | ArrayWUnits",
+        from_origin,
+        from_frame,
+        to_origin,
+        to_frame,
+    ) -> "_np.ndarray | ArrayWUnits":
+        """
+        Re-express Cartesian states about a new origin and in a new frame.
+
+        The origin is changed by adding the old origin's geometric state relative to the
+        new one, then the result is rotated with the full 6x6 state transformation
+        (``sxform``), so velocities in rotating frames such as ``IAU_MARS`` include the
+        frame rotation. Positions-only input is rotated by the 3x3 block of the same
+        transformation. Origins and frames may differ per sample, as they do along a
+        multi-leg trajectory.
+
+        Parameters
+        ----------
+        epochs : EpochArray, float or array of float
+            Epochs of the samples, shape (N,). Floats are TDB seconds past J2000.
+
+        states : numpy.ndarray or ArrayWUnits
+            Shape (N, 6) position and velocity, or (N, 3) position only; a single (6,) or
+            (3,) state is also accepted. A plain array is taken to be in km and km/s.
+
+        from_origin, from_frame : str, int, Body or Frame, or a sequence of N of them
+            Origin and frame the states are currently expressed in. An origin
+            given as ``None`` is taken from the corresponding Frame.
+
+        to_origin, to_frame : str, int, Body or Frame
+            Origin and frame to express them in. ``to_origin`` may be ``None``
+            when ``to_frame`` is a Frame with an origin.
+
+        Returns
+        -------
+        numpy.ndarray or ArrayWUnits
+            The transformed states, same shape as ``states``. An ArrayWUnits input comes
+            back as an ArrayWUnits in km and km/s; a plain array comes back as a plain array.
+
+        Raises
+        ------
+        ValueError
+            If ``states`` does not have 3 or 6 columns, the numbers of states,
+            epochs and per-sample origins/frames differ, an origin is missing
+            on either side, or ``to_frame`` is not a SPICE frame.
+        """
+        # Plain km, km/s values to work on; remember the input type to return it
+        ets = cls._epochs_to_ets(epochs)
+        as_awu = isinstance(states, ArrayWUnits)
+        values = (
+            cls._state_columns_to_km(states)
+            if as_awu
+            else _np.array(states, dtype=float)
+        )
+        # Work on (N, ncol) throughout; a single state is unwrapped at the end
+        single = values.ndim == 1
+        values = _np.atleast_2d(values)
+        n, ncol = values.shape
+        if ncol not in (3, 6):
+            raise ValueError(f"states must have 3 or 6 columns, got {ncol}.")
+        if ets.size != n:
+            raise ValueError(f"{n} states but {ets.size} epochs.")
+
+        # Our frames carry their origin: an origin not given is the frame's
+        from_origin, to_origin = cls._origins_from_frames(
+            from_origin, from_frame, to_origin, to_frame
+        )
+
+        # Resolve the target side once: SPICE names, plus ids to compare
+        # against each source (names can differ for the same body or frame)
+        to_origin = cls._naif_name(to_origin)
+        to_frame = cls._naif_name(to_frame)
+        to_origin_id = spice.bods2c(to_origin)
+        to_frame_id = spice.namfrm(to_frame)
+        if to_frame_id == 0:
+            raise ValueError(f"Unknown SPICE frame: {to_frame}")
+
+        # Expand the source origin and frame to one SPICE name per sample:
+        # a single value is repeated, a sequence must have one per state
+        def _per_sample(spec):
+            if isinstance(spec, (str, int, _np.integer, Body, Frame)):
+                return [cls._naif_name(spec)] * n
+            names = [cls._naif_name(s) for s in spec]
+            if len(names) != n:
+                raise ValueError(f"{n} states but {len(names)} origins/frames.")
+            return names
+
+        origins = _per_sample(from_origin)
+        frames = _per_sample(from_frame)
+
+        # Group samples that share a source (origin, frame), so SPICE is
+        # called once per group rather than once per sample
+        out = _np.empty_like(values)
+        groups = {}
+        for i, key in enumerate(zip(origins, frames)):
+            groups.setdefault(key, []).append(i)
+
+        for (src_origin, src_frame), idx in groups.items():
+            # Pad position-only input to 6 columns; the zero velocity is
+            # dropped again below
+            idx = _np.asarray(idx)
+            block = _np.zeros((idx.size, 6))
+            block[:, :ncol] = values[idx]
+            group_ets = list(ets[idx])
+
+            # Change origin: add the old origin's state relative to the new
+            # one, expressed in the source frame (geometric, no aberration)
+            if spice.bods2c(src_origin) != to_origin_id:
+                offset = spice.spkezr(src_origin, group_ets, src_frame, "NONE", to_origin)[0]
+                block += _np.asarray(offset, dtype=float).reshape(-1, 6)
+
+            # Rotate with the full 6x6 transformation, so velocity picks up
+            # the frame rotation; apply it sample by sample
+            if spice.namfrm(src_frame) != to_frame_id:
+                rot = _np.asarray(spice.sxform(src_frame, to_frame, group_ets), dtype=float)
+                block = _np.einsum("nij,nj->ni", rot.reshape(-1, 6, 6), block)
+
+            out[idx] = block[:, :ncol]
+
+        # Hand back the same shape and type that came in
+        if single:
+            out = out[0]
+        if as_awu:
+            return ArrayWUnits.from_trusted(out, cls._state_units()[:ncol])
+        return out
+
+    # frames_fixed_relative results, keyed by the pair of NAIF frame ids
+    _fixed_frame_cache = {}
+
+    @classmethod
+    def frames_fixed_relative(cls, from_frame: "Frame | str", to_frame: "Frame | str") -> "bool | None":
+        """
+        Whether two frames' axes are fixed relative to each other, at all times.
+
+        True for, e.g., ``J2000`` and ``ECLIPJ2000`` (a constant rotation, so a
+        value can be re-expressed without an epoch); False for, e.g.,
+        ``J2000`` and ``IAU_EARTH``; None when SPICE cannot evaluate the pair
+        at the sample epochs (no kernel coverage). Decided from the 6x6 state
+        transformation at two epochs years apart: zero rate at both, and the
+        same rotation.
+
+        Parameters
+        ----------
+        from_frame, to_frame : Frame or str
+            The two frames (axes; origins play no part).
+
+        Returns
+        -------
+        bool or None
+            True if fixed, False if rotating, None if SPICE cannot tell. True
+            and False are cached per pair; None is not, since loading kernels
+            can resolve it.
+        """
+        # Compare by NAIF id, so aliases of one frame count as the same
+        names = (cls._naif_name(from_frame), cls._naif_name(to_frame))
+        ids = (spice.namfrm(names[0]), spice.namfrm(names[1]))
+        if ids[0] == ids[1]:
+            return True
+        if ids in cls._fixed_frame_cache:
+            return cls._fixed_frame_cache[ids]
+        from scarabaeus import constants
+
+        # Transformation at the sample epochs (years apart)
+        try:
+            rot = _np.asarray(
+                spice.sxform(names[0], names[1], list(constants.fixed_frame_sample_ets)), dtype=float
+            ).reshape(-1, 6, 6)
+        except spice.utils.exceptions.SpiceyError:
+            return None  # not cached: loading kernels can resolve it
+        # Fixed: zero rate block at both epochs and the same rotation at both
+        fixed = bool(
+            _np.all(rot[:, 3:, :3] == 0.0) and _np.allclose(rot[0, :3, :3], rot[1, :3, :3], rtol=0, atol=1e-15)
+        )
+        cls._fixed_frame_cache[ids] = fixed
+        return fixed
+
+    @classmethod
+    def frames_rotate_relative(
+        cls, from_frame: "Frame | str", to_frame: "Frame | str",
+        epochs: "EpochArray | float | _np.ndarray",
+    ) -> bool:
+        """
+        Whether two frames rotate relative to each other at any of ``epochs``.
+
+        True when the rate block of the 6x6 state transformation (``sxform``)
+        is non-zero, e.g. ``J2000`` and ``IAU_EARTH``; False for frames fixed
+        relative to each other, e.g. ``J2000`` and ``ECLIPJ2000``. A velocity
+        cannot be converted between frames that rotate relative to each other
+        without its position.
+
+        Parameters
+        ----------
+        from_frame, to_frame : Frame or str
+            The two frames (axes; origins play no part).
+        epochs : EpochArray, float or array of float
+            Epochs to check. Floats are TDB seconds past J2000.
+
+        Returns
+        -------
+        bool
+            True if the frames rotate relative to each other at any of
+            ``epochs``. Unlike :meth:`frames_fixed_relative`, it needs kernel
+            coverage at ``epochs`` (SPICE raises otherwise).
+        """
+        from_name, to_name = cls._naif_name(from_frame), cls._naif_name(to_frame)
+        # Same frame (by NAIF id): no rotation, and no SPICE call needed
+        if spice.namfrm(from_name) == spice.namfrm(to_name):
+            return False
+        # Any non-zero entry in the rate block (lower left 3x3) means rotating
+        ets = list(cls._epochs_to_ets(epochs))
+        rot = _np.asarray(spice.sxform(from_name, to_name, ets), dtype=float).reshape(-1, 6, 6)
+        return bool(_np.any(rot[:, 3:, :3] != 0.0))
+
     @classmethod
     def get_state_antenna(
         cls,
@@ -969,7 +1360,7 @@ class SpiceManager:
 
         return ArrayWUnits(lighttime, cls._spc_time_units)
 
-    # Parsed-sidecar cache shared by every get_parameters call:
+    # Parsed-sidecar cache shared by every sidecar read (STMs, settings):
     #     absolute path -> (mtime, size, parsed contents)
     _sidecar_cache: dict = {}
     # Epoch grids derived from STM sidecars, keyed by the parsed object's id and
@@ -979,7 +1370,7 @@ class SpiceManager:
     @classmethod
     def _load_sidecar_cached(cls, path: str):
         """
-        Load a parameters sidecar, reusing the parse when the file is unchanged.
+        Load a sidecar (STMs, settings, ...), reusing the parse when the file is unchanged.
 
         Parameters
         ----------
@@ -1026,8 +1417,8 @@ class SpiceManager:
 
         Sidecar contents arrive from JSON as Python lists, and the getters are
         called once per epoch — so anything derived from the whole file
-        (converting an epoch grid to an array, fitting a parameter's time
-        series) costs O(N) on every lookup and turns retrieval into O(N*M).
+        (such as converting an epoch grid to an array) costs O(N) on every
+        lookup and turns retrieval into O(N*M).
         For a finely sampled arc that is the difference between seconds and a
         run that looks hung.
 
@@ -1090,7 +1481,7 @@ class SpiceManager:
 
     @classmethod
     def clear_sidecar_cache(cls) -> None:
-        """Drop every cached parameters sidecar."""
+        """Drop every cached sidecar and every value derived from one."""
         cls._sidecar_cache.clear()
         cls._sidecar_epoch_cache.clear()
 
@@ -1152,6 +1543,37 @@ class SpiceManager:
             SpiceManager.sidecar_files("/runs/case7/traj.bsp")
             SpiceManager.sidecar_files(["/runs/case7", "/shared/sidecars"])
         """
+        return [
+            path
+            for group in cls._sidecar_candidate_groups(location, kind)
+            for path in group
+        ]
+
+    @classmethod
+    def _sidecar_candidate_groups(cls, location=None, kind: str = "parameters"):
+        """
+        Yield the candidates of :meth:`sidecar_files` one location at a time.
+
+        An SPK gives two groups, its own sidecars and then the rest of its
+        folder; a folder or a file gives one. The groups are built lazily, so
+        a lookup that stops at an SPK's own sidecar never lists the folder,
+        which on a synced drive holding thousands of files costs more than
+        the read itself. A path already yielded is not yielded again, and
+        empty groups are skipped.
+
+        Parameters
+        ----------
+        location : str or os.PathLike or iterable, optional
+            As in :meth:`sidecar_files`. Defaults to ``None``.
+        kind : str, optional
+            As in :meth:`sidecar_files`. Defaults to ``'parameters'``.
+
+        Yields
+        ------
+        list of str
+            Absolute paths of the existing candidates of one location, most
+            specific location first.
+        """
         suffixes = cls._SIDECAR_SUFFIXES.get(kind, cls._SIDECAR_SUFFIXES["parameters"])
 
         # Normalize whatever was given into an ordered list of locations
@@ -1175,28 +1597,110 @@ class SpiceManager:
             ]
             return [os.path.join(folder, n) for n in preferred + others]
 
-        files = []
-        for loc in locations:
-            loc = os.path.abspath(os.fspath(loc))
+        def _groups():
+            """One list per location, built only when it is asked for."""
+            for loc in locations:
+                loc = os.path.abspath(os.fspath(loc))
 
-            if os.path.isdir(loc):
-                files += _folder_files(loc)
-            elif os.path.isfile(loc):
-                if loc.endswith(".bsp"):
-                    # An SPK stands for its own sidecars, then for its folder
-                    base = loc[: -len(".bsp")]
-                    files += [
-                        base + suffix
-                        for suffix in suffixes
-                        if os.path.isfile(base + suffix)
-                    ]
-                    files += _folder_files(os.path.dirname(loc))
-                else:
-                    files.append(loc)
+                if os.path.isdir(loc):
+                    yield _folder_files(loc)
+                elif os.path.isfile(loc):
+                    if loc.endswith(".bsp"):
+                        # An SPK stands for its own sidecars, then for its folder
+                        base = loc[: -len(".bsp")]
+                        yield [
+                            base + suffix
+                            for suffix in suffixes
+                            if os.path.isfile(base + suffix)
+                        ]
+                        yield _folder_files(os.path.dirname(loc))
+                    else:
+                        yield [loc]
 
         # De-duplicate, keeping the order the locations were given in
         seen = set()
-        return [f for f in files if not (f in seen or seen.add(f))]
+        for group in _groups():
+            group = [f for f in group if not (f in seen or seen.add(f))]
+            if group:
+                yield group
+
+    @classmethod
+    def _pick_sidecar(cls, location, kind: str, read, trgt_id: int, epochs=None):
+        """
+        The sidecar a lookup should use, one location at a time.
+
+        Within a location (an SPK's own sidecars, a folder, a file) every
+        candidate is read. One run matching decides. Several runs matching,
+        e.g. a folder holding the outputs of several runs of the same body,
+        is resolved by the SPK SPICE takes the body from: the sidecar
+        written beside it wins. When no matching sidecar sits beside a
+        loaded SPK, the choice is the caller's.
+
+        Parameters
+        ----------
+        location : str or os.PathLike or iterable, optional
+            As in :meth:`sidecar_files`.
+        kind : str
+            A key of ``_SIDECAR_SUFFIXES``.
+        read : callable
+            ``read(path)`` returns the file's payload when it matches the
+            lookup, ``None`` otherwise.
+        trgt_id : int
+            NAIF ID of the body looked up.
+        epochs : array_like, optional
+            ET epochs the lookup is for, so that only the SPKs resolving
+            the body there count. Defaults to ``None``, any loaded SPK.
+
+        Returns
+        -------
+        tuple or None
+            ``(path, payload)`` of the sidecar, ``None`` when no location
+            has a match.
+
+        Raises
+        ------
+        SpiceManager.AmbiguousSidecarError
+            If one location has several matching runs and none of them was
+            written beside an SPK that resolves the body.
+        """
+        suffixes = cls._SIDECAR_SUFFIXES.get(kind, cls._SIDECAR_SUFFIXES["parameters"])
+
+        def _run(path: str) -> str:
+            # A run's .json and .pkl copies of a sidecar are one run
+            for suffix in suffixes:
+                if path.endswith(suffix):
+                    return path[: -len(suffix)]
+            return path
+
+        for group in cls._sidecar_candidate_groups(location, kind):
+            found = {}
+            for path in group:
+                payload = read(path)
+                if payload is not None:
+                    found.setdefault(_run(path), (path, payload))
+            if len(found) == 1:
+                return next(iter(found.values()))
+            if not found:
+                continue
+
+            # Newest-loaded SPK first, as SPICE resolves the body
+            loaded = cls.spk_files_for_body(trgt_id, epochs)
+            for spk in reversed(loaded):
+                base = os.path.realpath(spk)
+                if base.endswith(".bsp"):
+                    base = base[: -len(".bsp")]
+                for run, match in found.items():
+                    if os.path.realpath(run) == base:
+                        return match
+
+            raise cls.AmbiguousSidecarError(
+                f"{len(found)} runs in one location have a {kind} sidecar for "
+                f"body {trgt_id}, and none was written beside the SPK SPICE "
+                f"resolves it from: {', '.join(path for path, _ in found.values())}. "
+                "Pass `sidecar_path` pointing at the run's SPK or sidecar, or "
+                "load that run's SPK."
+            )
+        return None
 
     @classmethod
     def _sidecar_locations_searched(cls, location=None) -> str:
@@ -1318,400 +1822,144 @@ class SpiceManager:
     @classmethod
     def get_parameters(
         cls,
-        trgt_bdy: str | Body,
-        epoch_time: float | EpochArray,
-        reference_frame: str | Frame,
-        obsvr_bdy: str | Body,
-        folder_path_override: str = None,
-        per_parameter: bool = False,
+        trgt_bdy: "str | int | Body",
+        epochs,
         sidecar_path=None,
+        obsvr_bdy: "str | int | Body" = None,
+        reference_frame: "str | Frame" = None,
+        degree: int = 3,
     ):
+        """ A body's parameters at given epochs, read from its parameters sidecar.
+
+            The one-call lookup for parameters on disk: finds the sidecar with
+            :meth:`sidecar_files`, reads it with
+            :meth:`~scarabaeus.ParameterHistory.read`, takes the arc of
+            ``trgt_bdy`` covering ``epochs`` and evaluates it there with
+            :meth:`~scarabaeus.ParameterHistory.at`. The file format and the
+            interpolation belong to :class:`~scarabaeus.ParameterHistory`; this
+            method only finds the file and the arc. With a
+            :class:`~scarabaeus.Trajectory` in memory,
+            :meth:`Trajectory.parameter_history` gives the same without a file.
+
+            Locations are searched most specific first, and the first location
+            holding an arc of the body decides. When it holds the sidecars of
+            several runs of the body, the run whose SPK SPICE resolves the
+            body from is read. For a multi-leg trajectory the
+            arc (leg) covering every epoch is used, the later one at a node,
+            as :meth:`Trajectory.get_state` does.
+
+            Parameters
+            ----------
+            trgt_bdy : str, int or Body
+                The body whose parameters are wanted: a name, a NAIF id or a
+                :class:`~scarabaeus.Body`.
+            epochs : EpochArray or float or array of float
+                TDB epochs (seconds past J2000), all within one arc.
+            sidecar_path : str or os.PathLike or iterable, optional
+                Where to look: an SPK, a file, a folder, or several of them; see
+                :meth:`sidecar_files`. Defaults to ``None``, which searches
+                :attr:`kernel_folder`, else ``<cwd>/data/kernels/scenario``.
+            obsvr_bdy : str, int or Body, optional
+                Only take arcs about this origin. Defaults to ``None``, any
+                origin.
+            reference_frame : str or Frame, optional
+                Only take arcs recorded in this frame. Defaults to ``None``, any
+                frame.
+            degree : int, optional
+                Interpolation degree for dynamic parameters, passed to
+                :meth:`~scarabaeus.ParameterHistory.at`. Defaults to ``3``.
+
+            Returns
+            -------
+            parameters : ParameterHistory
+                The body's parameters over ``epochs``: static ones unchanged,
+                dynamic ones with one row per epoch. ``.stacked()`` gives the
+                stacked vector, ``params[name]`` one parameter.
+
+            Raises
+            ------
+            SpiceManager.SidecarNotFoundError
+                If no parameters file in the searched locations has an arc of
+                the body (with that origin and frame, when given).
+            SpiceManager.AmbiguousSidecarError
+                If a location holds several runs' sidecars for the body and
+                none was written beside the SPK SPICE resolves it from.
+            ValueError
+                If no single arc of the body covers every epoch.
+
+            Examples
+            --------
+            .. code-block:: python
+
+                params = scb.SpiceManager.get_parameters(sc, epochs, "runs/case7/traj.bsp")
+                params.stacked()
         """
-        Retrieve and interpolate estimated parameters from a companion JSON file.
+        from scarabaeus.environment.ParameterHistory import ParameterHistory
 
-        Reads the candidates :meth:`sidecar_files` resolves from
-        *sidecar_path* — an SPK, a file, a folder, or several of them — and
-        takes the first whose ``body_ID``, ``origin_ID``, and
-        ``reference_frame`` match the supplied arguments, at the top level or
-        in any leg.  If the file contains a multi-leg sequence, the
-        leg whose ``epochsTDB`` interval contains *epoch_time* is selected.
-        Within each leg (or in the flat, non-sequence case) the stored parameter
-        time series is fitted with a polynomial of degree
-        ``cls.poly_interp_par_deg`` and evaluated at *epoch_time*.
+        # Bodies are matched by NAIF id, frames by name
+        def _naif_id(body):
+            if body is None:
+                return None
+            sid = getattr(body, "spice_id", None)
+            if sid is not None:
+                return int(sid)
+            if isinstance(body, (int, _np.integer)):
+                return int(body)
+            return int(spice.bodn2c(str(body)))
 
-        Parameters
-        ----------
-        trgt_bdy : str or Body
-            Target body whose parameters are requested.
-        epoch_time : float or EpochArray
-            TDB epoch (seconds past J2000) at which to evaluate the parameters.
-        reference_frame : str or Frame
-            Reference frame recorded in the JSON file.
-        obsvr_bdy : str or Body
-            Observer (origin) body recorded in the JSON file.
-        folder_path_override : str, optional
-            Deprecated alias for *sidecar_path*, kept working for callers that
-            pass a folder.  Defaults to ``None``.
-        per_parameter : bool, optional
-            Return a ``{name: ArrayWUnits}`` mapping instead of the stacked
-            vector.  Defaults to ``False``.
-        sidecar_path : str or os.PathLike or iterable, optional
-            Where to look for the sidecar: an SPK, a file, a folder, or an
-            iterable of those — see :meth:`sidecar_files`.  When ``None``
-            (default), ``cls.kernel_folder`` is used if set; otherwise falls
-            back to ``<cwd>/data/kernels/scenario``.
+        trgt_id = _naif_id(trgt_bdy)
+        obsvr_id = _naif_id(obsvr_bdy)
+        frame_name = None if reference_frame is None else cls._naif_name(reference_frame).upper()
 
-        Returns
-        -------
-        parameters : ArrayWUnits or dict of str to ArrayWUnits
-            By default an :class:`ArrayWUnits` holding the stacked parameter
-            vector, always — the return type does not vary with the contents of
-            the file.
-
-            Its units are the shared units when every parameter of the body
-            agrees, which is the usual case. A body's parameters need not agree,
-            though: solving for a delta-v (km/s) alongside a maneuver-epoch
-            correction (sec) is ordinary. No single unit then describes the
-            stack, so it is reported dimensionless rather than mislabelled with
-            whichever unit came first, and ``per_parameter`` is the way to
-            recover what each column actually is.
-
-            With ``per_parameter=True``, a ``{name: ArrayWUnits}`` mapping
-            instead, each entry carrying its own units.
-
-        Raises
-        ------
-        SpiceManager.SidecarNotFoundError
-            If no matching sidecar is found; the message lists every location
-            searched.
-        ValueError
-            If the sidecar is malformed (e.g. a leg's ``parameters`` entry), or
-            if *epoch_time* does not fall within any leg's time span.
-
-        Warns
-        -----
-        RuntimeWarning
-            If more than one matching sidecar is found; the most recently
-            modified file is used.
-        """
-
-        location = sidecar_path if sidecar_path is not None else folder_path_override
-
-        json_parameters = None
-        matched_paths = []
-
-        # Ensure target, reference_frame, origin are a string
-        if isinstance(reference_frame, Frame):
-            reference_frame = reference_frame.name
-        if isinstance(obsvr_bdy, Body):
-            obsvr_bdy = obsvr_bdy.name
-        if isinstance(trgt_bdy, Body):
-            trgt_bdy = trgt_bdy.name
-
-        trgt_id = spice.bodn2c(trgt_bdy)
-        obsvr_id = spice.bodn2c(obsvr_bdy)
-
-        # ------------------------------------------------------------------
-        # Iterate over the candidate sidecars, most specific location first
-        # ------------------------------------------------------------------
-        for path in cls.sidecar_files(location, kind="parameters"):
-            # JSON or pickle, auto-detected by extension. Parsed through a
-            # process-wide cache: Trajectory.get_state() calls this once per
-            # epoch, so without it a scenario folder holding N sidecars is
-            # re-read N times per epoch — the dominant cost of plotting a
-            # solution. Entries are keyed on the file's modification time, so
-            # a rewritten sidecar is re-read automatically.
-            json_data = cls._load_sidecar_cached(path)
-
-            if not cls._sidecar_is_kind(json_data, "parameters"):
-                continue
-
-            if cls._sidecar_matches(json_data, trgt_id, obsvr_id, reference_frame):
-                matched_paths.append(path)
-                json_parameters = json_data
-
-        # Print error if needed
-        if len(matched_paths) > 1:
-
-            # Pick most recently modified matching file
-            latest_idx = np.argmax([os.path.getmtime(p) for p in matched_paths])
-            latest_path = matched_paths[latest_idx]
-
-            warnings.warn(
-                "Multiple matching JSON files found. "
-                f"Using most recently modified file: {os.path.basename(latest_path)}",
-                RuntimeWarning,
+        def _wanted(arc):
+            return (
+                arc["body_ID"] == trgt_id
+                and (obsvr_id is None or arc["origin_ID"] == obsvr_id)
+                and (frame_name is None or str(arc["reference_frame"]).upper() == frame_name)
             )
 
-            json_parameters = cls._load_sidecar_cached(latest_path)
+        # Most specific location first; within one, the run whose SPK is
+        # loaded wins when several have arcs of the body. Files that are not
+        # ParameterHistory files (other sidecars, sidecars from before
+        # version 2) are skipped.
+        def _arcs(path):
+            try:
+                arcs = [arc for arc in ParameterHistory.read(path) if _wanted(arc)]
+            except (ValueError, KeyError, TypeError, OSError, pickle.UnpicklingError):
+                return None
+            return arcs or None
 
-        elif not matched_paths:
+        ets = cls._epochs_to_ets(epochs)
+        picked = cls._pick_sidecar(sidecar_path, "parameters", _arcs, trgt_id, ets)
+        arcs = [] if picked is None else picked[1]
+
+        if not arcs:
             raise cls.SidecarNotFoundError(
-                f"No parameters sidecar for body {trgt_id} about origin "
-                f"{obsvr_id} in frame '{reference_frame}' was found. Searched: "
-                f"{cls._sidecar_locations_searched(location)}. Pass "
-                "`sidecar_path` pointing at the SPK, the sidecar file, or the "
-                "folder holding it."
+                f"No parameters file has an arc of body {trgt_id}"
+                + ("" if obsvr_id is None else f" about origin {obsvr_id}")
+                + ("" if frame_name is None else f" in frame '{frame_name}'")
+                + f". Searched: {cls._sidecar_locations_searched(sidecar_path)}. "
+                "Pass `sidecar_path` pointing at the SPK, the parameters file, "
+                "or the folder holding it."
             )
 
-        # Determine if the JSON contains sequences
-        if "legs" in json_parameters:
-            parameter = None
-            units = None
+        # The arc covering every epoch; at a node the later leg wins, so
+        # search the arcs from the last
+        for arc in reversed(arcs):
+            arc_ets = cls._epochs_to_ets(arc["history"].epochs)
+            if arc_ets.min() <= ets.min() and ets.max() <= arc_ets.max():
+                return arc["history"].at(epochs, degree=degree)
 
-            # Find the appropriate leg for the given epoch_time
-            for idx, leg in enumerate(json_parameters["legs"].values()):
-                if not isinstance(leg, dict):
-                    continue
-                epochsTDB = cls._sidecar_derived(
-                    json_parameters,
-                    ("leg_epochs", idx),
-                    lambda leg=leg: np.array(leg["epochsTDB"], dtype=float),
-                )
-                if epochsTDB.size == 0:
-                    continue
-
-                if epochsTDB[0] <= epoch_time <= epochsTDB[-1]:
-                    leg_par = leg.get("parameters", None)
-
-                    # If no parameters on this leg, skip
-                    if leg_par is None:
-                        continue
-
-                    # ------------------------------------------------------------------
-                    # Expect "definition blob" list:
-                    #   [name0, dict0, name1, dict1, ...]
-                    # where each dict may contain either:
-                    #   - constant:   "values": [p...]                (no "epochsTDB")
-                    #   - time series: "epochsTDB": [...], "values": [[...],[...],...]
-                    # ------------------------------------------------------------------
-                    if not isinstance(leg_par, (list, tuple)) or len(leg_par) < 2:
-                        raise ValueError(
-                            f"Unexpected 'parameters' format in leg {idx}: expected list/tuple [name, dict, ...]."
-                        )
-
-                    vals_out = []
-                    # (name, dim, Units) per parameter. A Units object holds a
-                    # single 1x4 dimension spec, so several parameters cannot
-                    # share one by concatenating their powers.
-                    blocks = []
-
-                    for i in range(0, len(leg_par), 2):
-                        if i + 1 >= len(leg_par):
-                            raise ValueError(
-                                f"Malformed parameters list in leg {idx}: odd length {len(leg_par)}."
-                            )
-
-                        d = leg_par[i + 1]
-                        if not isinstance(d, dict) or "values" not in d:
-                            raise ValueError(
-                                f"Malformed parameters entry in leg {idx} at pair {i//2}."
-                            )
-
-                        powers = d.get("unitsPower")
-                        par_units = (
-                            Units(
-                                Dimensions(np.array(powers, dtype=int).ravel()),
-                                np.array(d.get("unitsScale", []), dtype=float).ravel(),
-                            )
-                            if powers
-                            else None
-                        )
-
-                        v_raw = d.get("values", None)
-                        if v_raw is None:
-                            raise ValueError(
-                                f"Missing 'values' in parameters dict for leg {idx}."
-                            )
-
-                        # A leg parameter is either constant over the leg (one
-                        # value per component) or a time series (one row per
-                        # epoch). Decide on the array's rank, not on the Python
-                        # type: a size-1 parameter such as a solved-for SRP
-                        # scale factor is serialised by ``ndarray.tolist()`` as
-                        # a bare float, which no isinstance check for
-                        # list/tuple recognises. Such an entry used to fall
-                        # through to the time-series branch and raise
-                        # ``IndexError`` on a 0-d array, which
-                        # ``SolutionOD._compute_state_est`` swallowed — leaving
-                        # an all-zero state estimate that looked like an answer.
-                        v_arr = np.asarray(v_raw, dtype=float)
-
-                        # Case A: constant (scalar, or a P-vector)
-                        # Example: "values": [0,0,0]  or  "values": 1.0
-                        if v_arr.ndim <= 1:
-                            v = np.atleast_1d(v_arr).ravel()
-                            vals_out.append(v)
-                            blocks.append((leg_par[i], v.size, par_units))
-                            continue
-
-                        # Case B: time series
-                        # Example: "epochsTDB": [t0..tN], "values": [[p...],[p...],...]
-                        p_epochs = d.get("epochsTDB", None)
-                        if p_epochs is None:
-                            # If values look 2D but no epochs provided, fall back to leg epochsTDB (same length check below)
-                            p_epochs = epochsTDB
-
-                        deg = int(cls.poly_interp_par_deg)
-
-                        # The fit depends only on the file's contents, so it is
-                        # done once per parameter rather than once per epoch.
-                        # A least-squares solve over the whole grid on every
-                        # lookup is what makes a finely sampled arc appear to
-                        # hang, and it only bites once a parameter is solved for.
-                        def _fit(p_epochs=p_epochs, v_raw=v_raw, idx=idx, deg=deg):
-                            p_e = np.array(p_epochs, dtype=float)
-                            V = np.array(v_raw, dtype=float)
-
-                            # Allow V as (N,P) or (N,) for scalar param
-                            if V.ndim == 1:
-                                V = V.reshape(-1, 1)
-
-                            if p_e.shape[0] != V.shape[0]:
-                                raise ValueError(
-                                    f"Parameter time series length mismatch in leg {idx}: "
-                                    f"len(epochs)={p_e.shape[0]} vs values rows={V.shape[0]}"
-                                )
-
-                            # coeff shape: (deg+1, P)
-                            return np.polyfit(p_e, V, deg)
-
-                        coeff = cls._sidecar_derived(
-                            json_parameters, ("param_fit", idx, i, deg), _fit
-                        )
-                        v = np.polyval(coeff, epoch_time).ravel()  # -> (P,)
-                        vals_out.append(v)
-                        blocks.append((leg_par[i], v.size, par_units))
-
-                    # Concatenate all parameters in order
-                    parameter = (
-                        np.concatenate(vals_out)
-                        if len(vals_out)
-                        else np.array([], dtype=float)
-                    )
-                    if per_parameter:
-                        return cls._split_parameters(parameter, blocks)
-                    units = cls._stacked_parameter_units(blocks)
-                    break
-
-            if parameter is None:
-                raise ValueError(
-                    "The given epoch_time does not fall within any leg's epochsTDB."
-                )
-
-        # Nominal case (no sequence)
-        else:
-            # The fit depends only on the file, so it is done once per sidecar
-            # rather than once per epoch. Refitting here — a least-squares
-            # solve over the whole grid, plus two list-to-array conversions —
-            # is what makes a finely sampled arc appear to hang, since the
-            # caller asks once per measurement.
-            def _fit_flat():
-                parameters = np.array(json_parameters.get("parameters"))
-                epochsTDB = np.array(json_parameters.get("epochsTDB"))
-                return np.polyfit(epochsTDB, parameters, cls.poly_interp_par_deg)
-
-            json_poly_coefficients = cls._sidecar_derived(
-                json_parameters, ("flat_fit", int(cls.poly_interp_par_deg)), _fit_flat
-            )
-            parameter = np.polyval(json_poly_coefficients, epoch_time)
-
-            # Units. `parametersUnits` is per-parameter and authoritative; the
-            # scalar unitsPower/unitsScale are the legacy single-unit form and
-            # only exist when every parameter agrees. A body whose parameters
-            # carry different units (delta-v in km/s next to an epoch
-            # correction in sec) therefore has no single label, and each
-            # parameter is returned separately.
-            per_param = json_parameters.get("parametersUnits")
-            if per_param:
-                blocks = cls._parameter_unit_blocks(per_param)
-                units = cls._stacked_parameter_units(blocks)
-
-                if per_parameter:
-                    return cls._split_parameters(parameter, blocks)
-            else:
-                units = Units(
-                    Dimensions(np.array(json_parameters.get("unitsPower"))),
-                    np.array(json_parameters.get("unitsScale")),
-                )
-                if per_parameter:
-                    return {"parameters": ArrayWUnits(parameter, units)}
-
-        return ArrayWUnits(parameter, units)
-
-    @staticmethod
-    def _parameter_unit_blocks(per_param) -> list:
-        """Decode a sidecar ``parametersUnits`` list into ``(name, dim, Units)``."""
-        blocks = []
-        for d in per_param:
-            powers = d.get("unitsPower")
-            units = (
-                Units(
-                    Dimensions(np.array(powers, dtype=int)),
-                    np.array(d.get("unitsScale", []), dtype=float),
-                )
-                if powers
-                else None
-            )
-            blocks.append((d["name"], int(d.get("dim", 1)), units))
-        return blocks
-
-    @staticmethod
-    def _same_units(a, b) -> bool:
-        """
-        Units equality that also accepts ``None`` (a unitless parameter).
-
-        Parameters
-        ----------
-        a, b : Units or None
-            Units to compare.
-
-        Returns
-        -------
-        bool
-            Whether both are ``None``, or both are equal Units.
-        """
-        # Units.__eq__ raises TypeError against anything that is not a Units
-        if a is None or b is None:
-            return a is b
-        return a == b
-
-    @classmethod
-    def _stacked_parameter_units(cls, blocks):
-        """Units of a stacked parameter vector built from ``(name, dim, Units)``.
-
-        The shared units when every parameter agrees. When they differ no
-        single unit describes the stack, so it is returned dimensionless
-        rather than mislabelled; ``per_parameter`` gives the per-column units.
-
-        Parameters
-        ----------
-        blocks : list of tuple
-            ``(name, dim, Units or None)`` per parameter, as from
-            :meth:`_parameter_unit_blocks`.
-
-        Returns
-        -------
-        Units or None
-            The shared units (``None`` when every parameter is unitless, or
-            there are none), or dimensionless when they differ.
-        """
-        all_units = [u for _, _, u in blocks]
-        first = all_units[0] if all_units else None
-        if all(cls._same_units(u, first) for u in all_units):
-            return first
-        return Units(Dimensions([0, 0, 0, 0]), [1.0, 1.0, 1.0, 1.0])
-
-    @staticmethod
-    def _split_parameters(parameter, blocks) -> dict:
-        """Split a stacked parameter vector into ``{name: ArrayWUnits}``."""
-        values = np.atleast_1d(parameter)
-        out, col = {}, 0
-        for name, dim, units in blocks:
-            chunk = values[col : col + dim]
-            out[name] = ArrayWUnits(chunk[0] if dim == 1 else chunk, units)
-            col += dim
-        return out
+        spans = ", ".join(
+            f"[{cls._epochs_to_ets(a['history'].epochs).min()}, "
+            f"{cls._epochs_to_ets(a['history'].epochs).max()}]"
+            for a in arcs
+        )
+        raise ValueError(
+            f"No single arc of body {trgt_id} covers epochs "
+            f"[{ets.min()}, {ets.max()}] (arcs span {spans}). Ask for each "
+            "leg's epochs separately."
+        )
 
     @classmethod
     def get_STMs(
@@ -1768,6 +2016,9 @@ class SpiceManager:
         ------
         SidecarNotFoundError
             If no matching STM sidecar is found in any location searched.
+        AmbiguousSidecarError
+            If a location holds several runs' STM sidecars for the body and
+            none was written beside the SPK SPICE resolves it from.
         ValueError
             If *epoch_time* lies outside the stored time span, or outside every
             leg's span for a sequence sidecar.
@@ -1786,14 +2037,16 @@ class SpiceManager:
         # 2) Find the right sidecar among the candidate locations
         location = sidecar_path if sidecar_path is not None else folder_path_override
 
-        stm_data = None
-        for path in cls.sidecar_files(location, kind="stms"):
+        def _stms(path):
             jd = cls._load_sidecar_cached(path)
-            if not cls._sidecar_is_kind(jd, "stms"):
-                continue
-            if cls._sidecar_matches(jd, trgt_id, obsvr_id, reference_frame):
-                stm_data = jd
-                break
+            if cls._sidecar_is_kind(jd, "stms") and cls._sidecar_matches(
+                jd, trgt_id, obsvr_id, reference_frame
+            ):
+                return jd
+            return None
+
+        picked = cls._pick_sidecar(location, "stms", _stms, trgt_id, [epoch_time])
+        stm_data = None if picked is None else picked[1]
 
         if stm_data is None:
             raise cls.SidecarNotFoundError(
@@ -1885,6 +2138,9 @@ class SpiceManager:
         ------
         SidecarNotFoundError
             If no matching settings sidecar is found in any location searched.
+        AmbiguousSidecarError
+            If a location holds several runs' settings sidecars for the body
+            and none was written beside the SPK SPICE resolves it from.
         """
         # Ensure target, reference_frame, origin are a string
         if isinstance(reference_frame, Frame):
@@ -1899,13 +2155,10 @@ class SpiceManager:
 
         location = sidecar_path if sidecar_path is not None else folder_path_override
 
-        settings_data = None
-        for path in cls.sidecar_files(location, kind="settings"):
+        def _settings(path):
             json_data = cls._load_sidecar_cached(path)
-
             if not cls._sidecar_is_kind(json_data, "settings"):
-                continue
-
+                return None
             # A propagator-settings payload records no body, origin, or frame
             # of its own: it is identified by the SPK it was written beside,
             # which is what the location resolves. Identifiers are still
@@ -1913,10 +2166,11 @@ class SpiceManager:
             if cls._sidecar_has_identity(json_data) and not cls._sidecar_matches(
                 json_data, trgt_id, obsvr_id, reference_frame
             ):
-                continue
+                return None
+            return json_data
 
-            settings_data = json_data
-            break
+        picked = cls._pick_sidecar(location, "settings", _settings, trgt_id)
+        settings_data = None if picked is None else picked[1]
 
         if not settings_data:
             raise cls.SidecarNotFoundError(
@@ -3200,14 +3454,14 @@ class SpiceManager:
 
         Parameters
         ----------
-        furnshKernelFilename : str
+        furnshKernelFilename : str or PosixPath
             The filename of the MK file to load.
 
         Returns
         -------
         None
-        """
-        spice.furnsh(furnshKernelFilename)
+        """ 
+        spice.furnsh(str(furnshKernelFilename))
 
     @staticmethod
     def unload_kernel_from_pool(kernel_filename: str):
@@ -3366,8 +3620,6 @@ class SpiceManager:
         epochs_TDB: list,
         degree_poly: int,
         state_SPICE: list,
-        parameters_JSON: list = None,
-        parameters_units: list = None,
         STMs_JSON: list = None,
         STM_units: dict = None,
         state_definition: list = None,
@@ -3377,7 +3629,6 @@ class SpiceManager:
         mass_profile: SCBPolynomial = None,
         stm_format: str = "json",
         sidecar_format: str = "json",
-        sidecar_name: str = None,
     ):
         """
         Write a segment of type 13 to an SPK file.
@@ -3396,32 +3647,42 @@ class SpiceManager:
             The name of the SPK file.
         SPK_SEG_ID : str
             The segment ID.
-        body : object
-            The body object.
+        body : Body
+            The body the segment is for (its ``spice_id`` is the SPK target).
         origin_ID : int
-            The ID of the origin.
-        ref_frame : frame
-            The reference frame.
+            NAIF id of the segment's centre.
+        ref_frame : Frame
+            The frame the states are expressed in.
         epochs_TDB : list
             The array of epochs in TDB format.
         degree_poly : int
             The degree of the polynomial.
         state_SPICE : list
             The array of states in SPICE format.
-        parameters_JSON : list, optional
-            The array of parameters in JSON format.
         STMs_JSON : list, optional
-            The array of state transition matrices in JSON format.
+            The array of state transition matrices in JSON format. Written to
+            an STM sidecar when given. Defaults to ``None``.
+        STM_units : dict, optional
+            Serialized units of the STM entries. Defaults to ``None``.
         state_definition : list, optional
-            The state definition.
+            The state definition, used to label the STM's parameter columns.
+            Defaults to ``None``.
         sequence_definition : object, optional
-            The sequence definition.
+            The sequence definition. Defaults to ``None``.
         leg_data : dict, optional
             The body, origin, and reference frame data for each leg.
+            Defaults to ``None``.
         propagator_settings : dict, optional
-            The propagator settings.
+            The propagator settings, written to a settings sidecar when given.
+            Defaults to ``None``.
         mass_profile : SCBPolynomial, optional
-            The mass profile.
+            The mass profile, written to a mass-profile sidecar when given.
+            Defaults to ``None``.
+        stm_format : str, optional
+            Format of the STM sidecar. Defaults to ``"json"``.
+        sidecar_format : str, optional
+            ``"json"`` or ``"pickle"`` for the settings and mass-profile
+            sidecars. Defaults to ``"json"``.
 
         Returns
         -------
@@ -3490,26 +3751,6 @@ class SpiceManager:
             ".pkl" if str(sidecar_format).lower() in ("pickle", "pkl") else ".json"
         )
 
-        # Write parameters sidecar only when parameters were actually estimated
-        if cls._has_parameter_payload(parameters_JSON):
-            data = cls._prepare_parameters_data(
-                body_ID,
-                origin_ID,
-                ref_frame,
-                epochs_TDB,
-                parameters_JSON,
-                state_definition,
-                sequence_definition,
-                leg_data,
-                parameters_units=parameters_units,
-            )
-            # Sidecars follow ``sidecar_name`` rather than the SPK, so several
-            # bodies sharing one .bsp cannot overwrite each other's parameters.
-            # Readers locate a sidecar by body id, not by filename.
-            cls._write_parameters_to_json(
-                sidecar_name or SPK_name, data, f"_parameters{side_ext}"
-            )
-
         # Write STMs sidecar if provided
         if STMs_JSON is not None:
             stm_data = cls._prepare_stm_data(
@@ -3518,7 +3759,6 @@ class SpiceManager:
                 body_ID,
                 origin_ID,
                 ref_frame,
-                parameters_JSON,
                 state_definition,
                 sequence_definition,
                 leg_data,
@@ -3694,8 +3934,6 @@ class SpiceManager:
         ref_frame: Frame,
         epochs_TDB: list,
         degree_poly: int,
-        parameters_JSON: list = None,
-        parameters_units: list = None,
         STMs_JSON: list = None,
         STM_units: dict = None,
         state_definition: list = None,
@@ -3705,10 +3943,13 @@ class SpiceManager:
         mass_profile: SCBPolynomial = None,
         stm_format: str = "json",
         sidecar_format: str = "json",
-        sidecar_name: str = None,
     ):
         """
-        Write ONLY the JSON sidecars associated with an SPK (parameters/STMs/settings/mass profile).
+        Write only the sidecars of an SPK (STMs, settings, mass profile), no SPK segment.
+
+        Takes the arguments of :meth:`write_spk_segment_type13` that the
+        sidecars need. Estimated parameters are not written here: a
+        :class:`~scarabaeus.Trajectory` writes them itself.
 
         This avoids writing any additional SPK segments (no dummy segments),
         and avoids SPICE descriptor-time errors.
@@ -3727,26 +3968,6 @@ class SpiceManager:
             ".pkl" if str(sidecar_format).lower() in ("pickle", "pkl") else ".json"
         )
 
-        # Parameters sidecar, only when parameters were actually estimated
-        if cls._has_parameter_payload(parameters_JSON):
-            data = cls._prepare_parameters_data(
-                body_ID,
-                origin_ID,
-                ref_frame,
-                epochs_TDB,
-                parameters_JSON,
-                state_definition,
-                sequence_definition,
-                leg_data,
-                parameters_units=parameters_units,
-            )
-            # Sidecars follow ``sidecar_name`` rather than the SPK, so several
-            # bodies sharing one .bsp cannot overwrite each other's parameters.
-            # Readers locate a sidecar by body id, not by filename.
-            cls._write_parameters_to_json(
-                sidecar_name or SPK_name, data, f"_parameters{side_ext}"
-            )
-
         # STMs JSON
         if STMs_JSON is not None:
             stm_data = cls._prepare_stm_data(
@@ -3755,7 +3976,6 @@ class SpiceManager:
                 body_ID,
                 origin_ID,
                 ref_frame,
-                parameters_JSON,
                 state_definition,
                 sequence_definition,
                 leg_data,
@@ -3776,236 +3996,12 @@ class SpiceManager:
                 SPK_name, mass_profile_data, f"_mass_profile{side_ext}"
             )
 
-    @classmethod
-    def _has_parameter_payload(cls, parameters_JSON) -> bool:
-        """
-        Report whether a parameters payload carries any estimated parameter.
-
-        A state vector holding only position and velocity produces an empty
-        payload: ``None`` from the flat state-array path, or one ``None`` per
-        leg from a sequence. The per-leg list is truthy even when every entry
-        is empty, so an ``is not None`` check alone still writes a sidecar
-        whose ``parameters`` fields are all null — a file that later matches
-        in :meth:`get_parameters` and shadows the run that actually estimated
-        something. Callers use this to skip the write instead.
-
-        Parameters
-        ----------
-        parameters_JSON : ArrayWUnits, ArrayWFrame, list, tuple or None
-            Payload as assembled by ``Trajectory``: a single array for the
-            flat case, or one entry per leg for a sequence.
-
-        Returns
-        -------
-        bool
-            ``True`` when at least one parameter value is present.
-        """
-        if parameters_JSON is None:
-            return False
-
-        # Sequence payloads nest one entry per leg, and a leg entry may itself
-        # be wrapped in a list.
-        if isinstance(parameters_JSON, (list, tuple)):
-            return any(cls._has_parameter_payload(entry) for entry in parameters_JSON)
-
-        # Unwrap ArrayWFrame -> ArrayWUnits -> ndarray; anything else is used
-        # as-is so plain sequences of numbers still measure correctly.
-        values = getattr(parameters_JSON, "quantity", parameters_JSON)
-        values = getattr(values, "values", values)
-
-        return np.size(values) > 0
-
     @staticmethod
-    def _parameter_entries(state_definition, body_ID=None) -> list:
+    def _prepare_sequence_data(sequence_definition, leg_data):
         """
-        The state components that are genuinely estimated parameters of a body.
-
-        Everything that is not a position or a velocity, optionally restricted
-        to one owner. The rule this replaces — "skip the first two entries" —
-        assumed the state opened with the primary body's position and velocity
-        and held no others, so a second *propagated* body had its pos/vel
-        listed as parameters of the first.
-
-        A sidecar describes one body, so ``body_ID`` narrows the list to the
-        parameters that body's sidecar holds: its own and, for the first
-        propagated body in the state, every parameter whose owner is not
-        propagated (a ground station's range bias, say). Such an owner has no
-        trajectory, hence no sidecar, of its own, and the first propagated body
-        is the trajectory a filter reads, so every parameter in the state lands
-        in exactly one sidecar. Without ``body_ID`` every parameter is returned.
-
-        Parameters
-        ----------
-        state_definition : list
-            State components as ``(name, dim, estimation, dynamics, owner,
-            value)`` tuples.
-        body_ID : int, optional
-            SPICE id of the body the sidecar is for.
-
-        Returns
-        -------
-        list
-            The subset that body's sidecar holds, in state order.
-        """
-        entries = []
-        propagated = []
-        for entry in state_definition or []:
-            # An entry with no readable name does not name a parameter. The
-            # rule this replaced never looked at the leading components at all,
-            # so it tolerated placeholders there; keep that tolerance.
-            try:
-                name = str(entry[0]).lower()
-            except (TypeError, IndexError):
-                continue
-            if name not in ("position", "velocity"):
-                entries.append(entry)
-                continue
-            sid = getattr(entry[4], "spice_id", None)
-            if sid not in propagated:
-                propagated.append(sid)
-
-        if body_ID is None:
-            return entries
-
-        hosts_unpropagated = bool(propagated) and propagated[0] == body_ID
-        return [
-            entry
-            for entry in entries
-            if (sid := getattr(entry[4], "spice_id", None)) == body_ID
-            or (hosts_unpropagated and sid not in propagated)
-        ]
-
-    @classmethod
-    def _prepare_parameters_data(
-        cls,
-        body_ID,
-        origin_ID,
-        ref_frame,
-        epochs_TDB,
-        parameters_JSON,
-        state_definition,
-        sequence_definition,
-        leg_data,
-        parameters_units=None,
-    ):
-        """
-        Prepare parameters data for JSON export.
-
-        Parameters
-        ----------
-        body_ID : int
-            The ID of the body.
-        origin_ID : int
-            The ID of the origin.
-        ref_frame : str
-            The reference frame.
-        epochs_TDB : list
-            The array of epochs in TDB format.
-        parameters_JSON : dict
-            The array of parameters in JSON format.
-        state_definition : list
-            The state definition.
-        sequence_definition : object
-            The sequence definition.
-        leg_data : dict, optional
-            The body, origin, and reference frame data for each leg.
-
-        Returns
-        -------
-        dict
-            Prepared parameters data.
-        """
-
-        data = {}
-
-        if sequence_definition is not None:
-            data["legs"] = cls._prepare_sequence_data(
-                sequence_definition, leg_data, parameters_JSON
-            )
-        else:
-            data = {
-                "body_ID": body_ID,
-                "origin_ID": origin_ID,
-                "reference_frame": ref_frame.name,
-            }
-
-            data.update(
-                {
-                    "parameters_def": [
-                        entry[0]
-                        for entry in cls._parameter_entries(state_definition, body_ID)
-                    ],
-                    "parameters_body": [
-                        entry[4]._name
-                        for entry in cls._parameter_entries(state_definition, body_ID)
-                    ],
-                    "epochsTDB": epochs_TDB,
-                    "parameters": parameters_JSON.values.tolist(),
-                }
-            )
-            data.update(cls._parameter_units_payload(parameters_JSON, parameters_units))
-
-        return data
-
-    @classmethod
-    def _parameter_units_payload(cls, parameters_JSON, parameters_units) -> dict:
-        """
-        Build the units fields of a parameters sidecar.
-
-        Parameters of one body need not share units — a spacecraft solving for
-        a delta-v (km/s) and a maneuver-epoch correction (sec) is ordinary — so
-        the stacked ``parameters`` block cannot always be described by a single
-        unit. ``parametersUnits`` records one entry per parameter and is the
-        authoritative field.
-
-        The legacy scalar ``unitsPower`` / ``unitsScale`` are still emitted
-        whenever every parameter agrees, so any file that could be written
-        before this change is unchanged and older readers keep working. They
-        are omitted when the units differ, rather than silently mislabelling
-        the whole block with whichever unit happened to come first.
-
-        Parameters
-        ----------
-        parameters_JSON : ArrayWUnits
-            The stacked parameter values. Carries shared units when uniform.
-        parameters_units : list of tuple or None
-            ``(name, dim, units)`` per parameter, as produced by
-            ``Trajectory._extract_body_parameters_from_state``. When ``None``
-            the caller had no per-parameter breakdown and the stacked units are
-            used.
-
-        Returns
-        -------
-        dict
-            The units fields to merge into the sidecar payload.
-        """
-
-        def _u(units):
-            if units is None:
-                return {"unitsPower": [], "unitsScale": []}
-            return {
-                "unitsPower": units.dimensions.powers.tolist(),
-                "unitsScale": units.scales.tolist(),
-            }
-
-        if parameters_units:
-            payload = {
-                "parametersUnits": [
-                    {"name": name, "dim": int(dim), **_u(units)}
-                    for name, dim, units in parameters_units
-                ]
-            }
-            all_units = [u for _, _, u in parameters_units]
-            if all(SpiceManager._same_units(u, all_units[0]) for u in all_units):
-                payload.update(_u(all_units[0]))
-            return payload
-
-        return _u(getattr(parameters_JSON, "units", None))
-
-    @staticmethod
-    def _prepare_sequence_data(sequence_definition, leg_data, parameters_JSON):
-        """
-        Prepare sequence data for JSON export.
+        Prepare the per-leg metadata (epochs, body, origin, frame, parameter
+        labels) of a sequence for a sidecar. Parameter values are not written
+        here: a trajectory writes them itself (:class:`ParameterHistory`).
 
         Supports robust leg metadata format:
         leg_data = {"by_seq_idx": { seq_idx : {body_ID, origin_ID, reference_frame}, ... }}
@@ -4018,16 +4014,11 @@ class SpiceManager:
             The body, origin, and reference frame of each leg, either keyed by
             sequence index under ``"by_seq_idx"`` or as lists indexed by leg
             under ``"body_ID"``, ``"origin_ID"`` and ``"reference_frame"``.
-        parameters_JSON : list or None
-            One entry per leg: ``None`` or empty for no parameters, the leg's
-            ``(name, ArrayWFrame)`` components (written as the
-            ``[name0, value0, name1, value1, ...]`` list
-            :meth:`get_parameters` reads), or a single ArrayWFrame or value.
 
         Returns
         -------
         dict
-            Per-leg metadata and parameters, keyed ``"leg_<i>"``.
+            Per-leg metadata, keyed ``"leg_<i>"``.
 
         Raises
         ------
@@ -4046,14 +4037,6 @@ class SpiceManager:
 
         legs = {}
         num_events = 0
-
-        def _is_named_pairs(leg_par):
-            return isinstance(leg_par, (list, tuple)) and all(
-                isinstance(p, (list, tuple))
-                and len(p) == 2
-                and isinstance(p[0], str)
-                for p in leg_par
-            )
 
         # Helper to get leg meta robustly
         def _get_leg_meta(seq_idx, leg_i):
@@ -4101,39 +4084,6 @@ class SpiceManager:
 
             body_ID, origin_ID, reference_frame = _get_leg_meta(idx, leg_i)
 
-            # Parameters payload for this leg
-            leg_entry = None if parameters_JSON is None else parameters_JSON[leg_i]
-            if leg_entry is None or (
-                isinstance(leg_entry, (list, tuple)) and len(leg_entry) == 0
-            ):
-                params_payload = None
-                units_power = []
-                units_scale = []
-                params_frame = []
-            elif _is_named_pairs(leg_entry):
-                # The leg's (name, ArrayWFrame) components. All of them are
-                # written, as the [name0, value0, name1, value1, ...] list
-                # get_parameters reads, so every parameter (a maneuver epoch
-                # next to its delta-v, a station's range bias) reaches the
-                # sidecar; each value carries its own units and frame, so the
-                # leg-level unit fields stay empty.
-                params_payload = [item for pair in leg_entry for item in pair]
-                units_power = []
-                units_scale = []
-                params_frame = []
-            else:
-                pj = leg_entry[0] if isinstance(leg_entry, (list, tuple)) else leg_entry
-                if isinstance(pj, ArrayWFrame):
-                    params_payload = np.atleast_1d(pj.quantity.values).tolist()
-                    units_power = pj.quantity.units.dimensions.powers.tolist()
-                    units_scale = pj.quantity.units.scales.tolist()
-                    params_frame = pj.frame.name
-                else:
-                    params_payload = pj
-                    units_power = []
-                    units_scale = []
-                    params_frame = []
-
             sequence_data = {
                 "body_ID": body_ID,
                 "origin_ID": origin_ID,
@@ -4152,10 +4102,6 @@ class SpiceManager:
                     )
                 ],
                 "epochsTDB": split_epochs[idx],
-                "parameters": params_payload,
-                "unitsPower": units_power,
-                "unitsScale": units_scale,
-                "parameters_frame": params_frame,
             }
 
             legs[f"leg_{leg_i}"] = sequence_data
@@ -4170,7 +4116,6 @@ class SpiceManager:
         body_ID,
         origin_ID,
         ref_frame,
-        parameters_JSON,
         state_definition,
         sequence_definition,
         leg_data,
@@ -4209,9 +4154,6 @@ class SpiceManager:
             The ID of the origin.
         ref_frame : Frame
             The reference frame.
-        parameters_JSON : list or None
-            The parameters per leg, for the sequence leg metadata (see
-            :meth:`_prepare_sequence_data`).
         state_definition : list or None
             The state definition.
         sequence_definition : MissionSequence or None
@@ -4269,7 +4211,7 @@ class SpiceManager:
         # entries" rule listed a second propagated body's position and
         # velocity as parameters.
         if sequence_definition is None:
-            entries = cls._parameter_entries(state_definition)
+            entries = SpiceManager._parameter_entries(state_definition)
             stm_data.update(
                 {
                     "parameters_def": [entry[0] for entry in entries],
@@ -4280,7 +4222,7 @@ class SpiceManager:
             # For sequences, keep leg metadata (useful for readers) but do not
             # pretend it's "parameters_def" only.
             legs = cls._prepare_sequence_data(
-                sequence_definition, leg_data, parameters_JSON
+                sequence_definition, leg_data
             )
             stm_data["legs"] = legs
 
@@ -4370,8 +4312,8 @@ class SpiceManager:
             "mass_poly": {
                 "coeffs": mass_profile.coefficients.tolist(),
                 "domain": list(mass_profile.domain),
-                "mass_units_power": body._mass_units.dimensions.powers,
-                "mass_units_scale": body._mass_units.scales,
+                "mass_units_power": body.mass_units.dimensions.powers,
+                "mass_units_scale": body.mass_units.scales,
             },
         }
 
@@ -4408,8 +4350,7 @@ class SpiceManager:
             with open(out_name, "wb") as f:
                 pickle.dump(stm_data, f, protocol=pickle.HIGHEST_PROTOCOL)
         elif fmt == "json":
-            # Written compact
-            cls._write_parameters_to_json(SPK_name, stm_data, "_stms.json", indent=None)
+            cls._write_parameters_to_json(SPK_name, stm_data, "_stms.json")
         else:
             raise ValueError(
                 f"Unknown stm_format '{stm_format}'. Use 'json' or 'pickle'."
@@ -4513,7 +4454,8 @@ class SpiceManager:
                 pickle.dump(plain, pkl_file, protocol=pickle.HIGHEST_PROTOCOL)
         else:
             with open(out_name, "w") as json_file:
-                json.dump(data, json_file, indent=indent, default=_default)
+                # Readable layout: one array, or one matrix row, per line
+                json.dump(data, json_file, indent=indent, cls=SCBJSONEncoder, default=_default)
 
     @staticmethod
     def name_to_ID(name):
@@ -4616,25 +4558,29 @@ class SpiceManager:
     def _ensure_quat_array(quats: np.ndarray, nrec: int) -> np.ndarray:
         q = np.asarray(quats, dtype=float)
 
-        # Accept (nrec,4) or (4,nrec)
+        # Accept (nrec,4) or (4,nrec). When nrec==4 these shapes are both
+        # (4,4) and indistinguishable, so the natural (nrec,4) orientation
+        # is checked first and trusted as-is rather than being transposed.
+        if q.shape == (nrec, 4):
+            return q
         if q.shape == (4, nrec):
-            q = q.T
-        if q.shape != (nrec, 4):
-            raise ValueError(
-                f"quats must be shape (nrec,4) or (4,nrec). Got {q.shape}."
-            )
-        return q
+            return q.T
+        raise ValueError(
+            f"quats must be shape (nrec,4) or (4,nrec). Got {q.shape}."
+        )
 
     @staticmethod
     def _ensure_av_array(avvs: np.ndarray, nrec: int) -> np.ndarray:
         a = np.asarray(avvs, dtype=float)
 
-        # Accept (nrec,3) or (3,nrec)
+        # Accept (nrec,3) or (3,nrec). When nrec==3 these shapes are both
+        # (3,3) and indistinguishable, so the natural (nrec,3) orientation
+        # is checked first and trusted as-is rather than being transposed.
+        if a.shape == (nrec, 3):
+            return a
         if a.shape == (3, nrec):
-            a = a.T
-        if a.shape != (nrec, 3):
-            raise ValueError(f"avvs must be shape (nrec,3) or (3,nrec). Got {a.shape}.")
-        return a
+            return a.T
+        raise ValueError(f"avvs must be shape (nrec,3) or (3,nrec). Got {a.shape}.")
 
     # Unused: only ever referenced from a commented-out branch in
     # write_ck_type3 (Option B below). Kept for reference.
@@ -4838,3 +4784,12 @@ class SpiceManager:
 
     # endregion Static Methods #
     # --------------------------#
+
+    # region Helpers
+    @staticmethod
+    def _parameter_entries(state_definition, body_ID=None) -> list:
+        """:meth:`StateDefinition.parameter_entries`, imported late (it imports this module's package)."""
+        from scarabaeus.environment.StateDefinition import StateDefinition
+
+        return StateDefinition.parameter_entries(state_definition, body_ID)
+    # endregion Helpers

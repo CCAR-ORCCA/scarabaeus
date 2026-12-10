@@ -81,19 +81,19 @@ class StateDefinition:
          - Velocity
          - km/s
          - Cartesian velocity. Added via ``.velocity()``.
-       * - ``eta_srp``
+       * - ``eta_srp[N]``
          - SRP
          - 1
          - Dimensionless
          - --
          - Cannonball SRP scale factor. Nominal value 1.0.
-       * - ``eta_thermal``
+       * - ``eta_thermal[N]``
          - Thermal radiation
          - 1
          - Dimensionless
          - --
          - Thermal re-radiation scale factor. Nominal value 1.0.
-       * - ``eta_antenna``
+       * - ``eta_antenna[N]``
          - Antenna radiation
          - 1
          - Dimensionless
@@ -117,6 +117,13 @@ class StateDefinition:
          - Angle
          - rad
          - Declination pointing correction for burn ``N``.
+       * - ``u_vec[N]``
+         - Finite burn
+         - 3
+         - Dimensionless
+         - --
+         - Thrust-direction unit vector ``[ux, uy, uz]`` for burn ``N``, propagated
+           with the arc so the control partials can be taken with respect to it.
        * - ``dv_man[N]``
          - Impulsive maneuver
          - 3
@@ -258,6 +265,23 @@ class StateDefinition:
          - Electronic delay correction at t3 (receive) for station ``[tag]``,
            common to its passes; enters the round-trip light time of range
            measurements.
+       * - ``antenna_phase_center_offset``
+         - Spacecraft
+         - 3
+         - Length
+         - km
+         - Phase-center offset of the tracking antenna from the center of mass,
+           in the spacecraft-fixed frame; moves the light-time endpoint at t2
+           of ``SequentialRangingReal`` and ``DopplerReal``. The ideal models
+           stay at the center of mass and give it a zero partial.
+       * - ``gs_axis_offset_[tag]``
+         - Ground station
+         - 1
+         - Length
+         - km
+         - Antenna axis offset of station ``[tag]``, the distance between its
+           primary and secondary axes; enters the round-trip light time at t1
+           and t3 (Moyer 2000, Ch. 10).
        * - ``angular_bias_[tag]``
          - Optical navigation
          - dyn
@@ -282,6 +306,36 @@ class StateDefinition:
          - Dimensionless
          - pixels
          - Principal-point offset (cx, cy) for camera ``[tag]``.
+       * - ``cam_attitude_[tag]``
+         - Optical navigation
+         - 3
+         - Angle
+         - rad
+         - Rotation vector of camera ``[tag]``'s frame from its nominal
+           attitude.
+       * - ``cam_mounting_offset_[tag]``
+         - Spacecraft / Optical navigation
+         - 3
+         - Length
+         - km
+         - Optical-center offset of camera ``[tag]`` from the center of mass,
+           in the spacecraft-fixed frame; owned by the spacecraft the camera
+           rides on. Moves the observer of the optical models.
+       * - ``landmark_[id]``
+         - Optical navigation
+         - 3
+         - Length
+         - km
+         - Body-fixed position of landmark ``[id]``, owned by the body it sits
+           on (:class:`~scarabaeus.LandmarkCatalogue`). ``[id]`` cannot be
+           ``scale``.
+       * - ``landmark_scale``
+         - Optical navigation
+         - 1
+         - Dimensionless
+         - --
+         - Scale factor common to every landmark of the owning body, applied
+           as :math:`s\\,\\boldsymbol{\\ell}_i` (:class:`~scarabaeus.LandmarkCatalogue`).
        * - ``gm``
          - Gravity
          - 1
@@ -324,10 +378,10 @@ class StateDefinition:
          - Angle
          - rad
          - Prime-meridian angle at J2000 (IAU convention).
-       * - ``A2_yark``
+       * - ``A2_yark[N]``
          - Small-body
          - 1
-         - Length / Time^2
+         - Acceleration
          - AU/day^2
          - Yarkovsky transverse acceleration coefficient A2.
        * - ``a_fogm``
@@ -342,55 +396,55 @@ class StateDefinition:
          - per Time
          - 1/s
          - FOGM inverse correlation time beta = 1/tau per axis.
-       * - ``a_pfogm``
+       * - ``a_pfogm[N]``
          - Empirical accel.
          - 3*n
          - Acceleration
          - km/s^2
          - Piecewise FOGM accel.; dim = 3 x n_batches.
-       * - ``beta_pfogm``
+       * - ``beta_pfogm[N]``
          - Empirical accel.
          - 3*n
          - per Time
          - 1/s
-         - Piecewise FOGM correlation time; same sizing as ``a_pfogm``.
-       * - ``tropo_z_dry``
-         - Media
-         - 1
-         - Length
-         - m
-         - Additive zenith dry tropospheric delay correction (Moyer 10-7).
-       * - ``tropo_z_wet``
-         - Media
-         - 1
-         - Length
-         - m
-         - Additive zenith wet tropospheric delay correction (Moyer 10-7).
-       * - ``iono_delay_bias``
-         - Media
-         - 1
-         - Dimensionless
-         - --
-         - Multiplicative scale on the ionospheric delay (Moyer 10-11).
+         - Piecewise FOGM decay rates beta = 1/tau per axis and batch; same
+           sizing as ``a_pfogm``. Without it the force model's ``pfogm_beta``
+           is used.
        * - ``gamma_rel``
          - Relativity
          - 1
          - Dimensionless
          - --
-         - PPN parameter gamma in the light-time delay (Moyer 12-24).
+         - PPN parameter gamma in the light-time delay (Moyer 12-24), in the
+           gravitational light deflection of the optical models and, with
+           ``RelativisticAcceleration``, in the relativistic acceleration
+           (IERS 2010, eq. 10.12). One entry serves all three.
+       * - ``beta_rel``
+         - Relativity
+         - 1
+         - Dimensionless
+         - --
+         - PPN parameter beta in the Schwarzschild term of
+           ``RelativisticAcceleration`` (IERS 2010, eq. 10.12).
        * - ``solar_corona_scale``
          - Media
          - 1
          - Dimensionless
          - --
          - Multiplicative scale on the solar-corona delay (Moyer 10-76).
-       * - ``a_fourier``
-         - Empirical accel.
-         - 3*(2N+1)
+       * - ``fourier_cos_J_K``
+         - Empirical accel. (Fourier)
+         - 1
          - Acceleration
          - km/s^2
-         - Fourier series coefficients; dim = 3 x (2 x degree + 1).
-       * - ``a_ppoly``
+         - Fourier cosine coefficient A_jk, frame axis J = 1..3, harmonic K = 0..degree.
+       * - ``fourier_sin_J_K``
+         - Empirical accel. (Fourier)
+         - 1
+         - Acceleration
+         - km/s^2
+         - Fourier sine coefficient B_jk, frame axis J = 1..3, harmonic K = 1..degree.
+       * - ``a_ppoly[N]``
          - Empirical accel.
          - 3*(N_b+p)
          - Acceleration
@@ -398,8 +452,18 @@ class StateDefinition:
          - Piecewise polynomial coefficients; order p = 0 or 1 over N_b batches.
 
     *dyn* in the Dim column means the dimension is inferred from the supplied initial value.
-    For ``a_pfogm`` / ``beta_pfogm`` / ``a_fourier`` / ``a_ppoly`` it must be a
-    multiple of 3.
+    For ``a_pfogm`` / ``beta_pfogm`` / ``a_ppoly`` it must be a multiple of 3.
+
+    A number after a name marked ``[N]`` makes a separate parameter of the
+    same model: ``eta_srp1`` and ``eta_srp2`` are two scale factors, each with
+    its own a priori, and the force model reads whichever the segment
+    declares under the base name. On a
+    :class:`~scarabaeus.MissionSequence` the name decides: the same name on
+    two segments is one parameter, carried through the segments in between
+    (:meth:`~scarabaeus.MissionSequence.carry_static_parameters`) and
+    keeping its size, while different numbers are different parameters. The
+    propagator accepts at most one active name per base and owner, except for
+    the finite-burn names, which are resolved by the burn models.
 
     Examples
     --------
@@ -493,6 +557,35 @@ class StateDefinition:
     #     name -> [physical_type, size, compiled_pattern]
     # ``physical_type`` may be None, which disables the unit-dimension check.
     _custom_state_components: Dict[str, List] = {}
+
+    # Force-model parameters a state may carry under a numbered name (eta_srp2,
+    # a_pfogm2, ...): separate parameters the force models read as the base.
+    # The finite-burn names are numbered too, but the burn models resolve
+    # those themselves.
+    NUMBERED_PARAMETER_PATTERN = re.compile(
+        r"^(eta_srp|eta_thermal|eta_antenna|A2_yark"
+        r"|a_pfogm|beta_pfogm|a_ppoly)(\d*)$"
+    )
+
+    @classmethod
+    def numbered_base_name(cls, name: str):
+        """
+        Return the base name of a force-model parameter that takes a number.
+
+        Parameters
+        ----------
+        name : str
+            Component name, e.g. ``"eta_srp2"``.
+
+        Returns
+        -------
+        str or None
+            ``"eta_srp"`` for ``"eta_srp"`` or ``"eta_srp2"``, and likewise for
+            ``eta_thermal``, ``eta_antenna``, ``A2_yark``, ``a_pfogm``,
+            ``beta_pfogm`` and ``a_ppoly``; None for any other name.
+        """
+        match = cls.NUMBERED_PARAMETER_PATTERN.match(name)
+        return match.group(1) if match else None
 
     # ----------------------#
     # region    Properties #
@@ -971,10 +1064,10 @@ class StateDefinition:
             "position": ["Length", 3, re.compile(r"^(position)$")],
             "velocity": ["Velocity", 3, re.compile(r"^(velocity)$")],
             # SRP
-            "eta_srp": ["Dimensionless", 1, re.compile(r"^(eta_srp)$")],
+            "eta_srp": ["Dimensionless", 1, re.compile(r"^(eta_srp\d*)$")],
             # Spacecraft emission (thermal re-radiation, antenna/LIDAR recoil)
-            "eta_thermal": ["Dimensionless", 1, re.compile(r"^(eta_thermal)$")],
-            "eta_antenna": ["Dimensionless", 1, re.compile(r"^(eta_antenna)$")],
+            "eta_thermal": ["Dimensionless", 1, re.compile(r"^(eta_thermal\d*)$")],
+            "eta_antenna": ["Dimensionless", 1, re.compile(r"^(eta_antenna\d*)$")],
             # Finite burn estimable parameters
             # allows: k_thrust, k_thrust1, k_thrust2, ...
             "k_thrust": ["Dimensionless", 1, re.compile(r"^(k_thrust\d*)$")],
@@ -982,6 +1075,8 @@ class StateDefinition:
             "dRA": ["Angle", 1, re.compile(r"^(dRA\d*)$")],
             # allows: dDEC, dDEC1, dDEC2, ...
             "dDEC": ["Angle", 1, re.compile(r"^(dDEC\d*)$")],
+            # allows: u_vec, u_vec1, u_vec2, ...
+            "u_vec": ["Dimensionless", 3, re.compile(r"^(u_vec\d*)$")],
             # Smoothed impulsive maneuver estimable parameters
             # allows: dv_smooth, dv_smooth1, dv_smooth2, ...
             "dv_smooth": ["Velocity", 3, re.compile(r"^(dv_smooth\d*)$")],
@@ -994,7 +1089,7 @@ class StateDefinition:
                 3,
                 re.compile(r"^(gs_delta_location_ECEF)_(\w+)$"),
             ],
-            # Cylindrical station location, the parametrisation MONTE reports:
+            # Cylindrical station location, as a station position is commonly reported:
             # (radius, east, Z), where east is the along-longitude arc r*dlon so
             # all three carry length units. Convert a longitude sigma with
             # east = radius * longitude_in_radians. The cylindrical basis is the
@@ -1077,6 +1172,18 @@ class StateDefinition:
                 1,
                 re.compile(r"^(downlink_delay_bias)_(\w+)$"),
             ],
+            # Antenna geometry. The phase-center offset belongs to the
+            # spacecraft, in its body frame; the axis offset to the station
+            "antenna_phase_center_offset": [
+                "Length",
+                3,
+                re.compile(r"^(antenna_phase_center_offset)$"),
+            ],
+            "gs_axis_offset": [
+                "Length",
+                1,
+                re.compile(r"^(gs_axis_offset)_(\w+)$"),
+            ],
             # Optical navigation — angular (RA/DEC) bias and pixel/sample biases
             "angular_bias": [
                 "Dimensionless",
@@ -1098,6 +1205,20 @@ class StateDefinition:
                 2,
                 re.compile(r"^(cam_pp_offset)_(\w+)$"),
             ],
+            # Rotation vector of the camera frame from its nominal attitude.
+            "cam_attitude": ["Angle", 3, re.compile(r"^(cam_attitude)_(\w+)$")],
+            # Optical-center offset of camera [tag] from the spacecraft CoM,
+            # in the spacecraft-fixed frame
+            "cam_mounting_offset": [
+                "Length",
+                3,
+                re.compile(r"^(cam_mounting_offset)_(\w+)$"),
+            ],
+            # Body-fixed landmark position, owned by the body it sits on.
+            # ``landmark_scale`` is excluded so the shared scale has its own entry.
+            "landmark": ["Length", 3, re.compile(r"^(landmark)_(?!scale$)(\w+)$")],
+            # Scale factor common to every landmark of one body
+            "landmark_scale": ["Dimensionless", 1, re.compile(r"^(landmark_scale)$")],
             # Maneuvers
             "dv_man": ["Velocity", 3, re.compile(r"^(dv_man\d*)$")],
             # Gravitational parameter (GM) of any body
@@ -1112,30 +1233,29 @@ class StateDefinition:
             "pole_pm":  ["Dimensionless", 1, re.compile(r"^(pole_pm)$")],
             "pole_w0":  ["Angle", 1, re.compile(r"^(pole_w0)$")],
             # Small-body perturbations
-            "A2_yark": ["Length / Time^2", 1, re.compile(r"^(A2_yark)$")],
+            "A2_yark": ["Acceleration", 1, re.compile(r"^(A2_yark\d*)$")],
             # First-order Gauss-Markov empirical acceleration
             "a_fogm": ["Acceleration", 3, re.compile(r"^(a_fogm)$")],
             "beta_fogm": ["per Time", 3, re.compile(r"^(beta_fogm)$")],
             # Piecewise First-order Gauss-Markov empirical acceleration
-            "a_pfogm": ["Acceleration", "dynamic", re.compile(r"^(a_pfogm)$")],
-            "beta_pfogm": ["per Time", "dynamic", re.compile(r"^(beta_pfogm)$")],
-            # Media correction parameters (Moyer Ch. 10, 12, 13)
-            # Additive corrections to the zenith tropospheric delays [m].
-            # Partial of ρ w.r.t. these uses the Chao dry/wet mapping function (Moyer 10-7).
-            "tropo_z_dry": ["Length", 1, re.compile(r"^(tropo_z_dry)$")],
-            "tropo_z_wet": ["Length", 1, re.compile(r"^(tropo_z_wet)$")],
-            # Multiplicative scale on the ionospheric correction (dimensionless).
-            # Partial of ρ w.r.t. this uses the iono model value (Moyer 10-11).
-            "iono_delay_bias": ["Dimensionless", 1, re.compile(r"^(iono_delay_bias)$")],
+            "a_pfogm": ["Acceleration", "dynamic", re.compile(r"^(a_pfogm\d*)$")],
+            "beta_pfogm": ["per Time", "dynamic", re.compile(r"^(beta_pfogm\d*)$")],
+            # Light-time model parameters (Moyer Ch. 10, 12, 13). The zenith
+            # media delays are the per-station tropo/iono_zenith_delay above.
             # PPN relativity parameter γ (Moyer 12-24: ∂ρ/∂γ = (RLT_dn + RLT_up)/(1+γ)).
             # Uses the GR light-time components exposed from compute_precise_RTLT.
             "gamma_rel": ["Dimensionless", 1, re.compile(r"^(gamma_rel)$")],
+            # PPN relativity parameter β, read by RelativisticAcceleration's
+            # Schwarzschild term (IERS 2010 eq. 10.12); γ above serves it too.
+            "beta_rel": ["Dimensionless", 1, re.compile(r"^(beta_rel)$")],
             # Multiplicative scale on the solar-corona model (dimensionless, nominal 1).
             # Partial uses the per-leg SC delays from compute_precise_RTLT (Moyer 10-76).
             "solar_corona_scale": ["Dimensionless", 1, re.compile(r"^(solar_corona_scale)$")],
-            # Fourier empirical acceleration coefficients
-            "a_fourier": ["Acceleration", "dynamic", re.compile(r"^(a_fourier)$")],
-            "a_ppoly": ["Acceleration", "dynamic", re.compile(r"^(a_ppoly)$")],
+            # Fourier empirical acceleration coefficients — fourier_cos_j_k and
+            # fourier_sin_j_k, one per frame axis j and harmonic k, like cnm/snm
+            "fourier_cos": ["Acceleration", 1, re.compile(r"^(fourier_cos_\d+_\d+)$")],
+            "fourier_sin": ["Acceleration", 1, re.compile(r"^(fourier_sin_\d+_\d+)$")],
+            "a_ppoly": ["Acceleration", "dynamic", re.compile(r"^(a_ppoly\d*)$")],
         }
 
         return state_allowed
@@ -1165,11 +1285,17 @@ class StateDefinition:
         """
         allowed = self._generate_allowed_state_dictionary()
 
-        # Check if name matches any allowed pattern
+        # Check if name matches any allowed pattern. Some patterns overlap
+        # (e.g. "rangerate_bias" also matches names intended for the more
+        # specific "rangerate_bias_Hz"), so candidates are tried longest-key
+        # (most specific) first rather than in dict-insertion order, which
+        # would otherwise let an earlier, broader pattern shadow a later,
+        # more specific one purely by accident of declaration order.
         matched = False
         matched_key = None
 
-        for key, (phys_type, expected_dim, pattern) in allowed.items():
+        for key in sorted(allowed, key=len, reverse=True):
+            phys_type, expected_dim, pattern = allowed[key]
             if pattern.match(name):
                 matched = True
                 matched_key = key
@@ -1177,20 +1303,13 @@ class StateDefinition:
                 # Check dimension
                 if expected_dim == "dynamic":
                     if dimension % 3 != 0:
-                        if name in ("a_pfogm", "beta_pfogm"):
+                        if matched_key in ("a_pfogm", "beta_pfogm"):
                             raise ValueError(
                                 f"Component '{name}' is a piecewise Gauss-Markov state "
                                 f"and must have dimension 3 * n_batches, "
                                 f"got {dimension}. Example: n_batches=2 -> dimension=6."
                             )
-                        if name == "a_fourier":
-                            raise ValueError(
-                                f"Component '{name}' holds one Fourier series per "
-                                f"axis and must have dimension 3 * (2 * degree + 1), "
-                                f"got {dimension}. Example: degree=1 -> dimension=9, "
-                                "degree=0 (constant) -> dimension=3."
-                            )
-                        if name == "a_ppoly":
+                        if matched_key == "a_ppoly":
                             raise ValueError(
                                 f"Component '{name}' holds piecewise polynomial "
                                 f"coefficients and must have dimension 3 * n_batches "
@@ -1478,6 +1597,31 @@ class StateDefinition:
                 self.param(
                     name, owner, value, dimension=dim, estimation=est, dynamics=dyn
                 )
+
+            # Enforce a_fogm ordering immediately after appending it: it must
+            # appear directly after the position/velocity of the same owner.
+            # This must happen per-iteration (not after the loop) so a
+            # misplaced a_fogm is caught regardless of what follows it.
+            if name == "a_fogm":
+                if len(self._components) < 3:
+                    raise ValueError(
+                        "'a_fogm' must appear after 'position' and 'velocity' of the same owner."
+                    )
+
+                prev = self._components[-2]
+                prev2 = self._components[-3]
+
+                if not (
+                    prev[0] == "velocity"
+                    and prev2[0] == "position"
+                    and prev[4] is owner
+                    and prev2[4] is owner
+                ):
+                    raise ValueError(
+                        "'a_fogm' must appear immediately after 'position' and 'velocity' "
+                        "of the same owner."
+                    )
+
         # Enforce dRA/dDEC pairing consistency only after all components
         # have been appended.
         for (owner_id_chk, suffix_chk), flags in self._finite_burn_pairs.items():
@@ -1487,28 +1631,6 @@ class StateDefinition:
                 raise ValueError(
                     f"Incomplete finite-burn angular pair for owner id={owner_id_chk}: "
                     f"missing '{name_missing}'. dRA and dDEC must coexist."
-                )
-
-        # Enforce a_fogm ordering: it must appear immediately after the velocity
-        # of the same owner/body.
-        if name == "a_fogm":
-            if len(self._components) < 3:
-                raise ValueError(
-                    "'a_fogm' must appear after 'position' and 'velocity' of the same owner."
-                )
-
-            prev = self._components[-2]
-            prev2 = self._components[-3]
-
-            if not (
-                prev[0] == "velocity"
-                and prev2[0] == "position"
-                and prev[4] is owner
-                and prev2[4] is owner
-            ):
-                raise ValueError(
-                    "'a_fogm' must appear immediately after 'position' and 'velocity' "
-                    "of the same owner."
                 )
 
         return self
@@ -1538,6 +1660,70 @@ class StateDefinition:
         est = est.strip().lower()
         dyn = dyn.strip().lower()
         return name, dim, est, dyn, owner, value
+
+    @staticmethod
+    def parameter_entries(state_definition, body_ID=None) -> list:
+        """
+        The state components that are parameters, optionally those of one body.
+
+        A parameter is every component that is not a position or a velocity,
+        wherever it sits in the state, so a second propagated body's position
+        and velocity are never taken for parameters of the first.
+
+        A trajectory describes one body, so ``body_ID`` narrows the list to the
+        parameters that body's trajectory carries: its own and, for the first
+        propagated body in the state, every parameter whose owner is not
+        propagated (a ground station's range bias, say). Such an owner has no
+        trajectory of its own, and the first propagated body is the trajectory
+        a filter reads, so every parameter in the state belongs to exactly one
+        trajectory. Without ``body_ID`` every parameter is returned.
+
+        Parameters
+        ----------
+        state_definition : list
+            State components as ``(name, dim, estimation, dynamics, owner,
+            value)`` tuples (:attr:`StateArray.state`), or the same without
+            the value (:attr:`StateArray.state_definition`).
+        body_ID : int, optional
+            SPICE id of the body whose trajectory the parameters are for.
+            Defaults to ``None``: every parameter.
+
+        Returns
+        -------
+        list
+            The selected entries, unchanged and in state order.
+
+        See Also
+        --------
+        scarabaeus.ParameterHistory.from_state : Builds a trajectory's parameters from this selection.
+        """
+        entries = []
+        propagated = []
+        for entry in state_definition or []:
+            # An entry with no readable name does not name a parameter. The
+            # rule this replaced never looked at the leading components at all,
+            # so it tolerated placeholders there; keep that tolerance.
+            try:
+                name = str(entry[0]).lower()
+            except (TypeError, IndexError):
+                continue
+            if name not in ("position", "velocity"):
+                entries.append(entry)
+                continue
+            sid = getattr(entry[4], "spice_id", None)
+            if sid not in propagated:
+                propagated.append(sid)
+
+        if body_ID is None:
+            return entries
+
+        hosts_unpropagated = bool(propagated) and propagated[0] == body_ID
+        return [
+            entry
+            for entry in entries
+            if (sid := getattr(entry[4], "spice_id", None)) == body_ID
+            or (hosts_unpropagated and sid not in propagated)
+        ]
 
     def to_components(self) -> list[tuple]:
         """

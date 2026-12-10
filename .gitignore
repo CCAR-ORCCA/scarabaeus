@@ -43,7 +43,11 @@ pytest.out
 prof/
 *.prof
 flamegraph.svg
-tests/python_tests/reports/
+tests/reports/
+coverage.xml
+junit.xml
+# downloaded from NAIF by tests/conftest.py where Git LFS is not used
+tests/test_data/kernels/spk/de440s.bsp
 internal_dev/VnV/profiling/
 
 # Generated outputs
@@ -55,6 +59,7 @@ tutorials/tutorial_results/*
 *.log
 *.gz
 *.pdf
+*.xml
 
 # Tutorial supplementary data: ignore everything, then re-include the listed files
 tutorials/supplementary/supp_data/**
@@ -99,6 +104,12 @@ tutorials/supplementary/supp_data/measurements/radiometric/**
 internal_dev/VnV_covariance/data/
 internal_dev/VnV_covariance/results/
 partials_FMoutput.txt
+
+# Local finite-burn demo data (kept on disk, not tracked)
+internal_dev/Analysis_finiteburn/data/finite_burn/EVM_MGAnDSMs_flybyDeparture_distance_from_Earth.bsp
+internal_dev/Analysis_finiteburn/data/finite_burn/PSFB_EMintercept.bsp
+internal_dev/Analysis_finiteburn/data/finite_burn/PSFB_EMintercept.mission_maneuver_spec
+internal_dev/Analysis_finiteburn/data/finite_burn/example_dsn_schedule.xml
 
 # JOSS paper figures must be tracked (override *.png above)
 !paper/figures/*.png

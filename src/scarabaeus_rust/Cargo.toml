@@ -8,7 +8,7 @@ license = "ISC"
 authors = ["Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder"]
 
 [lib]
-name = "scarabaeus_rust"
+name = "rust"
 crate-type = ["cdylib", "rlib"]
 
 [features]

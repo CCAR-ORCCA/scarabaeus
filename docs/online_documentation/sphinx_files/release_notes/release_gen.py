@@ -48,12 +48,10 @@ def md_section_to_rst(md_text, version, date):
     anchor = f"scb-v{slugify(version)}-notes"
     subtitle = f"Scarabaeus version {version} release notes"
 
-    # REUSE-IgnoreStart
     header = [
         ".. SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial "
         "Applications (ORCCA) Lab, University of Colorado at Boulder",
         ".. SPDX-License-Identifier: ISC",
-        # REUSE-IgnoreEnd
         "",
         ".. meta::",
         "    :description lang=en:",

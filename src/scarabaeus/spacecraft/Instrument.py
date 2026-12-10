@@ -43,6 +43,8 @@ class Instrument(Spacecraft):
     ):
         # Assign properties
         self._measurement_type = measurement_type
+        # Spacecraft this instrument rides on, set when it is attached
+        self._host = None
 
         # Intialize parent class
         super().__init__(name, spice_id)
@@ -54,6 +56,16 @@ class Instrument(Spacecraft):
     def measurement_type(self):
         """String tag describing the type of measurement this instrument produces (e.g. ``"opnav"``).  ``None`` if unset."""
         return self._measurement_type
+
+    @property
+    def host(self):
+        """Spacecraft this instrument is attached to, or ``None``.
+
+        Set when the instrument is given to a :class:`~scarabaeus.Spacecraft`
+        through ``instrument_list`` or :meth:`Spacecraft.add_instrument
+        <scarabaeus.Spacecraft.add_instrument>`; the last attachment wins.
+        """
+        return getattr(self, "_host", None)
 
     # endregion Properties #
     # ----------------------#

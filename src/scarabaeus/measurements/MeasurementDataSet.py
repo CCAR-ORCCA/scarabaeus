@@ -29,19 +29,19 @@ class MeasurementDataSet:
     epochs_t3 : EpochArray
         Epochs of the measurements.
     measurement_type : str, optional
-        The type of measurements. Can be given as:
-
-        * range
-        * range real
-        * rangerate
-        * doppler
-        * doppler real
-        * opnav
-        * dor
-
-        Defaults to ``None``.
+        Type tag of the model that generated the measurements, e.g.
+        ``"RangeIdeal"``, ``"DopplerReal"`` or ``"SequentialRangingReal"``.
+        Each component dataset of a two-component model adds its component
+        label, e.g. ``"AngularIdeal ra"``. Defaults to ``None``.
     station_two : GroundStation, optional
         Optional Ground station object for three-way and DOR measurements. Defaults to ``None``.
+    units : Units, optional
+        Units of the measurement values. Defaults to ``None``.
+    frame : Frame, optional
+        Frame the measurements were generated in. Defaults to ``None``.
+    units_label : str, optional
+        Name of the units where ``units`` cannot give one, e.g. ``"RU"`` for
+        range units, which are dimensionless. Defaults to ``None``.
 
     See Also
     --------
@@ -61,7 +61,7 @@ class MeasurementDataSet:
     #--------------------#
     def __init__(self, set_name : str, measurements : list, names : list[str], instrument : Instrument, target : Body,
                  epochs_t3 : EpochArray, measurement_type : str = None, station_two : GroundStation = None,
-                 units=None, frame=None):
+                 units=None, frame=None, units_label : str = None):
 
         # Set
         self._set_name         = set_name
@@ -74,6 +74,7 @@ class MeasurementDataSet:
         # Frame / units of the measurement values, captured once at construction
         # (the filter computes on raw numbers; this metadata is only for I/O).
         self._units            = units
+        self._units_label      = units_label
         self._frame            = frame
     
     #----------------------#
@@ -113,13 +114,18 @@ class MeasurementDataSet:
         
     @property
     def measurement_type(self):
-        """The measurement type string tag (e.g. ``"range"``, ``"doppler"``)."""
+        """The measurement type tag (e.g. ``"RangeIdeal"``, ``"DopplerReal"``), or ``None``."""
         return self._measurement_type
 
     @property
     def units(self):
         """Units of the measurement values (an ``ArrayWUnits`` units object), or ``None``."""
         return self._units
+
+    @property
+    def units_label(self) -> str | None:
+        """Name of the units where :attr:`units` cannot give one (``"RU"``), or ``None``."""
+        return self._units_label
 
     @property
     def frame(self):

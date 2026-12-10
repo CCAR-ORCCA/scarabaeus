@@ -13,14 +13,15 @@ from scarabaeus import (
     SpiceManager,
     RampTableManager,
     MediaCorrections,
-    Noise,
     StateDefinition,
 )
 from typing import Optional
 
 import scarabaeus.utils.NumpyWrapper as np
+import contextlib
 import copy as copy
 import warnings
+from scarabaeus.measurements.TrackingAux import DopplerAux
 
 # ------------------#
 #  Generate Units  #
@@ -105,63 +106,41 @@ class DopplerReal(Measurement):
         *state_definition*. Defaults to ``None``.
     epoch_sec : EpochArray, optional
         Epoch expressed in seconds of day. Defaults to ``None``.
+    aux : DopplerAux, optional
+        Auxiliary tracking data required by :meth:`computed_measurements`
+        (only optional when the model is used for observed measurements
+        alone): the TRK-2-34 [1]_ auxiliary quantities of each tracking pass.
+        :meth:`observed_measurements` reads it from the tracking file (each
+        SFDU record aligned to the measurement epochs by time tag), and
+        :meth:`default_doppler_aux` builds one for synthetic measurements.
+        See :class:`~scarabaeus.DopplerAux` for its fields: the count
+        interval ``Tc`` (SFDU 16), turnaround ratio ``M2_num``/``M2_den``
+        (SFDU 16), uplink frequency and station calibrations (SFDU 7),
+        time-tag delays and z-height corrections (SFDUs 2 and 3), transponder
+        and array delays, exciter scalars, the outlier flags and the SFDU 9
+        ramp table. Defaults to ``None``.
     computed_measurements_dict : dict, optional
-        Auxiliary tracking-data dictionary required by
-        :meth:`computed_measurements` (only optional when the model is used
-        for observed measurements alone). Holds the TRK-2-34 [1]_ auxiliary
-        quantities of each tracking pass. :meth:`observed_measurements` fills
-        it from the tracking file (each SFDU record aligned to the
-        measurement epochs by time tag), and :meth:`default_doppler_aux`
-        builds one for synthetic measurements. Unless noted otherwise, each
-        key maps to a list/array with one entry per observation epoch (a
-        single value is applied to every epoch):
-
-        * ``'Tc'`` : Doppler count interval [s] (SFDU 16).
-        * ``'M2_num'``, ``'M2_den'`` : numerator and denominator of the
-          spacecraft transponder turn-around ratio ``M2`` (SFDU 16).
-        * ``'ul_freq'`` : uplink frequency at the time tag [Hz]
-          (SFDU 7, TRK-2-34 3-70).
-        * ``'rcv_time_tag_delay'``, ``'transmit_time_tag_delay'`` : receiver
-          and transmitter time-tag delays [s] (TRK-2-34 3-10/3-11); ``-1``
-          marks an invalid entry and is treated as 0.
-        * ``'ul_zheight_corr'``, ``'dl_zheight_corr'`` : uplink and downlink
-          z-height corrections [s] (SFDUs 2 and 3); ``-99.0`` marks an
-          invalid entry and is treated as 0.
-        * ``'ul_stn_cal'``, ``'dl_stn_cal'`` : uplink and downlink
-          ground-station calibrations [RU] (SFDU 7, TRK-2-34 3-68).
-        * ``'scft_transpd_delay'`` : spacecraft transponder delay [RU],
-          scalar (mission constant).
-        * ``'scft_transpd_delay_s'`` : the same transponder delay expressed
-          in seconds, scalar.
-        * ``'array_delay'`` : arraying-equipment path delay [s], optional;
-          ``-1`` / ``-99`` mark invalid entries and are treated as 0.
-        * ``'exc_scalar_num'``, ``'exc_scalar_den'`` : exciter scalar
-          numerator and denominator (SFDU 7), optional. Read only to convert a
-          nonzero ``'scft_transpd_delay'`` to seconds.
-        * ``'ramp_sec'``, ``'ramp_day'``, ``'ramp_freq'``, ``'ramp_rate'``,
-          ``'ramp_type'`` : transmitter frequency ramp table (SFDU 9) —
-          seconds of day, day of year, ramp reference frequency [Hz], ramp
-          rate [Hz/s], and ramp type of each ramp record (one entry per ramp
-          record, not per observation).
-        * ``'ramp_year'`` : year of each ramp record (SFDU 9 ``year``),
-          optional; needed when the ramp table or a round trip crosses a new
-          year.
-
-        Defaults to ``None``.
+        Deprecated: the same data as a dict, converted with
+        :meth:`DopplerAux.from_dict` (the legacy key names
+        ``outlier_flag_doppler`` and ``year/doy/sec_SFDU16`` are accepted).
+        Pass *aux* instead. Defaults to ``None``.
     partials_method : {"analytical", "fd", "fd_endpoint"}, optional
         Which H-tilde implementation to use. ``"analytical"`` (the default) uses
         the Moyer partials, which differentiate the same light-time solution the
         forward model produced and reuse its cached endpoints, for roughly 50x
-        less cost than ``"fd"`` on this model. ``"fd"`` finite-differences the
+        less cost than ``"fd"`` on this model. ``"fd"`` forward-differences the
         real forward model -- one full forward run per state component, slow,
-        but it differentiates exactly the observable being fitted.
-        ``"fd_endpoint"`` is the finite-difference reference with the state
-        perturbation mapped to both ends of the count interval, see
-        :meth:`_compute_partials_endpoint_fd`. Defaults to ``None``, i.e.
+        but it differentiates exactly the observable being fitted, every state
+        column included. ``"fd_endpoint"`` central-differences the spacecraft
+        state only, see :meth:`_compute_partials_endpoint_fd`. Both map a
+        velocity step to the two ends of the count interval
+        (:meth:`_mapped_endpoints`). Defaults to ``None``, i.e.
         ``"analytical"``.
     eps_dict : dict, optional
         Perturbation magnitudes for finite-difference partials. Spacecraft
-        entries are keyed ``dx`` to ``dvz``; station, Earth-orientation and
+        entries are keyed ``dx`` to ``dvz``, the position ones scaled to the
+        station-spacecraft distance (:attr:`fd_central_step_ratio`,
+        :attr:`fd_forward_step_ratio`); station, Earth-orientation and
         zenith-delay entries are keyed by StateDefinition parameter kind, e.g.
         ``gs_delta_location_CYL`` or ``eop_delta_ut1``, and are read only by
         ``partials_method="fd"`` -- the analytical partials differentiate those
@@ -188,7 +167,7 @@ class DopplerReal(Measurement):
         Apply the solar-corona delay to the light time. Defaults to ``True``.
     electronic_delays : bool, optional
         Apply the time-tag, z-height, spacecraft transponder and arraying
-        delays of ``computed_measurements_dict``. Defaults to ``True``.
+        delays of :attr:`aux`. Defaults to ``True``.
     light_time_settings : dict, optional
         Convergence settings of the light-time solution, any of the keys of
         :attr:`Measurement.LIGHT_TIME_SETTINGS`: ``"tolerance"`` [s],
@@ -196,6 +175,14 @@ class DopplerReal(Measurement):
         take the default. Raise the tolerance for a spacecraft beyond about
         8 AU, where 1e-12 s is below the float spacing of the light time and a
         leg runs to ``max_iterations``. Defaults to ``None``, i.e. all defaults.
+    et_tai_bodies : tuple, optional
+        ``(spice_id, GM)`` pairs of the Jupiter and Saturn terms of the ET-TAI
+        series that converts the station's TAI epochs to TDB (Moyer 2000,
+        eq. 2-26), in either light-time frame. Defaults to ``None``, i.e.
+        :attr:`Constants.ET_TAI_BODIES`, the Jupiter and Saturn system
+        barycentres; an empty tuple drops the terms. Pass the planet centres to
+        reproduce the series of earlier versions; see
+        :attr:`Constants.ET_TAI_BODIES` for the difference.
 
     See Also
     --------
@@ -208,6 +195,9 @@ class DopplerReal(Measurement):
     .. [1] "TRK-2-34, DSN Tracking System Data Archival Format",
            DSN No. 820-013, TRK-2-34, Rev. N.
     """
+
+    # Units of the computed Doppler (Hz) and of the files the model writes
+    _MEAS_UNITS = 1 / sec
 
     # -------------#
     # Constructor #
@@ -230,6 +220,8 @@ class DopplerReal(Measurement):
         solar_corona: bool = True,
         electronic_delays: bool = True,
         light_time_settings: dict = None,
+        et_tai_bodies: tuple = None,
+        aux: DopplerAux = None,
     ):
         super().__init__(name, instrument)
 
@@ -245,17 +237,28 @@ class DopplerReal(Measurement):
             partials_method, supported=type(self).PARTIALS_METHODS
         )
         # Reflection-time offsets (t2s - t2_mid, t2e - t2_mid) per epoch [s], set
-        # only while _compute_partials_endpoint_fd is running.
+        # only while a finite-difference path runs (_mapped_endpoints).
         self._endpoint_offsets = None
         self.compute_partials = self._compute_partials
         self.eps_dict = eps_dict
         self.computed_measurements = self.computed_measurements
-        self._computed_measurements_dict = computed_measurements_dict
+        if computed_measurements_dict is not None:
+            if aux is not None:
+                raise TypeError(
+                    "Pass aux or the deprecated computed_measurements_dict, not both."
+                )
+            warnings.warn(
+                "The computed_measurements_dict argument is deprecated; pass "
+                "aux=DopplerAux(...).", DeprecationWarning, stacklevel=2,
+            )
+            aux = DopplerAux.from_dict(computed_measurements_dict, check_coverage=False)
+        self.aux = aux
         self._measurement_type = "DopplerReal"
         self._station_override = None
 
         # Light-time corrections
         self._rlt_bodies = rlt_bodies
+        self._et_tai_bodies = et_tai_bodies
         self._solar_corona = solar_corona
         self._electronic_delays = electronic_delays
 
@@ -267,6 +270,83 @@ class DopplerReal(Measurement):
         self._light_time_frame = Measurement._resolve_light_time_frame(light_time_frame)
         self._light_time_settings = Measurement._resolve_light_time_settings(
             light_time_settings
+        )
+
+        self.count_interval = type(self).COUNT_INTERVAL
+        self.fd_central_step_ratio = type(self).FD_CENTRAL_STEP_RATIO
+        self.fd_forward_step_ratio = type(self).FD_FORWARD_STEP_RATIO
+
+    # ------------#
+    # Properties #
+    # ------------#
+    @property
+    def count_interval(self) -> ArrayWUnits:
+        """
+        Doppler count interval :math:`T_c` [s] of the data
+        :meth:`default_doppler_aux` simulates, and the bin width of
+        :meth:`compress_doppler_to_60s`. Starts as :attr:`COUNT_INTERVAL`.
+
+        A real pass keeps the count time of its tracking file.
+
+        Set an ArrayWUnits time, or a bare, positive number of seconds.
+        """
+        return ArrayWUnits(self._count_interval, sec)
+
+    @count_interval.setter
+    def count_interval(self, value: ArrayWUnits | float) -> None:
+        self._count_interval = Measurement._radiometric_default(
+            "count_interval", value, sec, minimum=0.0, strict=True
+        )
+
+    @property
+    def fd_central_step_ratio(self) -> float:
+        """
+        Central-difference step on a spacecraft position or phase-center
+        offset component, as a fraction of the station-spacecraft distance
+        (:meth:`_fd_step_sizes`): the position step of ``"fd_endpoint"`` and
+        the phase-center offset step of ``"fd"``. Starts as
+        :attr:`FD_CENTRAL_STEP_RATIO`; ``eps_dict`` entries override it.
+
+        A position moves the Doppler only through the turn of the line of
+        sight, so the change a fixed step makes shrinks with the distance: a
+        step that suits a near-Earth spacecraft sinks into the forward model's
+        rounding in deep space, and one that suits deep space is a large part
+        of the distance near the Earth, where the truncation error takes over.
+        A step proportional to the distance keeps both errors at the same
+        relative size at any distance.
+
+        Set a bare, positive number.
+        """
+        return self._fd_central_step_ratio
+
+    @fd_central_step_ratio.setter
+    def fd_central_step_ratio(self, value: float) -> None:
+        self._fd_central_step_ratio = Measurement._radiometric_default(
+            "fd_central_step_ratio", value, minimum=0.0, strict=True
+        )
+
+    @property
+    def fd_forward_step_ratio(self) -> float:
+        """
+        Forward-difference step on a spacecraft position component, as a
+        fraction of the station-spacecraft distance (:meth:`_fd_step_sizes`):
+        the position step of ``"fd"``, which differences the position forward
+        from the nominal solution
+        (:meth:`~scarabaeus.Measurement._batched_component_partials`). Starts
+        as :attr:`FD_FORWARD_STEP_RATIO`; ``eps_dict`` entries override it.
+
+        Smaller than :attr:`fd_central_step_ratio` by default because a
+        forward difference has a truncation error proportional to the step
+        itself, not to its square.
+
+        Set a bare, positive number.
+        """
+        return self._fd_forward_step_ratio
+
+    @fd_forward_step_ratio.setter
+    def fd_forward_step_ratio(self, value: float) -> None:
+        self._fd_forward_step_ratio = Measurement._radiometric_default(
+            "fd_forward_step_ratio", value, minimum=0.0, strict=True
         )
 
     # ---------#
@@ -322,8 +402,8 @@ class DopplerReal(Measurement):
         Raises
         ------
         Measurement.AuxDataError
-            If ``computed_measurements_dict`` is missing, lacks a key, or holds
-            a per-epoch entry whose length differs from the epochs.
+            If :attr:`aux` is missing or describes another number of
+            observations than the epochs.
         Measurement.MissingSigmaError
             If ``noisy`` is True and the model has no ``sigma``.
         Measurement.StationKernelRequiredError
@@ -334,7 +414,7 @@ class DopplerReal(Measurement):
             the epoch and the target, and chains the original error.
         RampTableManager.RampTableYearError
             If the ramp table or a round trip crosses a new year and
-            ``computed_measurements_dict`` has no ``'ramp_year'``.
+            :attr:`aux` has no ``ramp_year``.
         MediaCorrections.IncompleteTroposphereError
             If ``media_corrections`` has only one of the two troposphere files.
         Measurement.MissingPassIndexError
@@ -399,14 +479,22 @@ class DopplerReal(Measurement):
         # delays are read once here and handed to the media model.
         station_correction = self._itrf_station_correction()
         zt, zi = self._zenith_delays()
+        # Estimated scale on the solar-corona delay, 1 when not estimated.
+        corona_scale = self._solar_corona_scale()
+        # PPN gamma of the light-time solution, Constants.gamma_GR when not estimated.
+        gamma = self._gamma_rel()
+        # Antenna phase center of the spacecraft and axis offset of the
+        # station, read once: both fixed over the arc
+        antenna_offset = self._antenna_offset_function(target)
+        axis_offset = self._axis_offset_solver_argument(self.instrument)
 
         # 2. Extract aux_dictionary quantities of interest, one entry per epoch
         t3_et_all = np.atleast_1d(epoch_array.times.values)
         aux_dict = self._aux_per_epoch(len(t3_et_all))
-        M2_num = aux_dict["M2_num"]  # Spacecraft turn-around ratio (NUMERATOR)
-        M2_den = aux_dict["M2_den"]  # Spacecraft turn-around ratio (DENOMINATOR)
+        M2_num = aux_dict.M2_num  # Spacecraft turn-around ratio (NUMERATOR)
+        M2_den = aux_dict.M2_den  # Spacecraft turn-around ratio (DENOMINATOR)
         M2 = M2_num / M2_den  # Spacecraft turn-around ratio
-        Tc = aux_dict["Tc"]  # Count interval [s]
+        Tc = aux_dict.Tc  # Count interval [s]
 
         t3s_et_all = t3_et_all - Tc / 2
         t3e_et_all = t3_et_all + Tc / 2
@@ -462,8 +550,9 @@ class DopplerReal(Measurement):
             # t2_mid, so a velocity deviation there reaches the endpoints as
             # dv*(t2x - t2_mid). Those offsets are +/-(t2e - t2s)/2, not +/-Tc/2:
             # the reflection times are spaced by Tc(1 - rho_dot/c), and using Tc/2
-            # biased the velocity column by rho_dot/c, ~5e-5 on a cruise pass.
-            # This branch applies the mapping. See _compute_partials_endpoint_fd.
+            # biased the velocity column by rho_dot/c.
+            # This branch applies the mapping; both finite-difference paths
+            # request it (_mapped_endpoints).
             endpoint_dt = self._endpoint_offsets
             delta_s = delta
             if endpoint_dt is not None and eps_override is not None:
@@ -485,8 +574,9 @@ class DopplerReal(Measurement):
             # frequency at t1)
             solar_corona_dict = {
                 "M2": M2[i],
-                "ul_freq": aux_dict["ul_freq"][i] if self._solar_corona else 0.0,
+                "ul_freq": aux_dict.ul_freq[i] if self._solar_corona else 0.0,
                 "ramp": ramp_data,
+                "coefficient": self._solar_corona_coefficient,
             }
 
             # Generate the rtlt's
@@ -501,7 +591,11 @@ class DopplerReal(Measurement):
                     station_correction=station_correction,
                     tt_et_l=t3s_l,
                     rlt_bodies=self._rlt_bodies,
+                    et_tai_bodies=self._et_tai_bodies,
                     light_time_settings=getattr(self, "_light_time_settings", None),
+                    gamma=gamma,
+                    antenna_offset=antenna_offset,
+                    axis_offset=axis_offset,
                 )
 
                 # Update perturbation so second time perturbation is correlated
@@ -509,7 +603,7 @@ class DopplerReal(Measurement):
                 # t2e - t2_mid under the endpoint-mapped rule -- see delta_s above.
                 dt_e = ArrayWUnits(
                     float(endpoint_dt[1][i]) if endpoint_dt is not None
-                    else aux_dict["Tc"][i],
+                    else aux_dict.Tc[i],
                     sec,
                 )
                 eps_e = dict(eps_override) if (
@@ -536,7 +630,11 @@ class DopplerReal(Measurement):
                     station_correction=station_correction,
                     tt_et_l=t3e_l,
                     rlt_bodies=self._rlt_bodies,
+                    et_tai_bodies=self._et_tai_bodies,
                     light_time_settings=getattr(self, "_light_time_settings", None),
+                    gamma=gamma,
+                    antenna_offset=antenna_offset,
+                    axis_offset=axis_offset,
                 )
             #
             except Exception as e:
@@ -555,19 +653,24 @@ class DopplerReal(Measurement):
                         cause=e,
                     )
                 ) from e
+            rtlt_s_i, sc_s_i = Measurement._apply_solar_corona_scale(
+                rtlt_s_i, parts_s_i, corona_scale)
+            rtlt_e_i, sc_e_i = Measurement._apply_solar_corona_scale(
+                rtlt_e_i, parts_e_i, corona_scale)
             rtlt_s.append(rtlt_s_i)
             rtlt_e.append(rtlt_e_i)
             t1.append((t1_e_i + t1_s_i) / 2.0)
             t2.append((t2_e_i + t2_s_i) / 2.0)
             # Endpoint detail for the analytical partials. The parts vector packs
             # the per-leg delay breakdown: [1] and [3] are the down- and up-leg GR
-            # (Shapiro) delays, [12] and [14] the down- and up-leg solar corona.
+            # (Shapiro) delays, [12] and [14] the down- and up-leg solar corona,
+            # cached unscaled as the partial of the light time by its scale.
             parts_s_i = np.asarray(parts_s_i).ravel()
             parts_e_i = np.asarray(parts_e_i).ravel()
             _gr_s_cache.append((float(parts_s_i[1]), float(parts_s_i[3])))
             _gr_e_cache.append((float(parts_e_i[1]), float(parts_e_i[3])))
-            _sc_s_cache.append(float(parts_s_i[12]) + float(parts_s_i[14]))
-            _sc_e_cache.append(float(parts_e_i[12]) + float(parts_e_i[14]))
+            _sc_s_cache.append(sc_s_i)
+            _sc_e_cache.append(sc_e_i)
             _t2s_cache.append(float(t2_s_i))
             _t2e_cache.append(float(t2_e_i))
             update(i)
@@ -652,8 +755,8 @@ class DopplerReal(Measurement):
             # Endpoint transmit frequencies for the analytical partials. Taken here
             # rather than in the media branch below so they are recorded whether or
             # not media corrections are applied; ul_freq is the unramped fallback.
-            _f_t1s_cache.append(float(aux_int.get("f_iq1", aux_dict["ul_freq"][i])))
-            _f_t1e_cache.append(float(aux_int.get("f_iq2", aux_dict["ul_freq"][i])))
+            _f_t1s_cache.append(float(aux_int.get("f_iq1", aux_dict.ul_freq[i])))
+            _f_t1e_cache.append(float(aux_int.get("f_iq2", aux_dict.ul_freq[i])))
             doppler_meas = -(M2[i] / Tc[i]) * f_int + bias_Hz[i]
             # 7.2 Add media correction effects
             if media_corrections is None:
@@ -746,11 +849,9 @@ class DopplerReal(Measurement):
         # Predicted measurements for a filter are computed with noisy=False and
         # are left untouched.
         if noisy:
-            sigma_Hz = float(
-                np.squeeze(ArrayWUnits.get_value_in_target_units(self.sigma, 1 / sec))
-            )
-            meas_awu = meas_awu + Noise().generate_AWGN_with_units(
-                mu=0.0, sigma=sigma_Hz, units=1 / sec, count=len(doppler_meas_list)
+            meas_awu = meas_awu + ArrayWUnits(
+                self._measurement_noise(meas_awu.units, len(doppler_meas_list)),
+                meas_awu.units,
             )
 
         # Publish the endpoint cache for the analytical (Moyer 13-59) partials.
@@ -822,9 +923,10 @@ class DopplerReal(Measurement):
                 "across a mission sequence; use partials_method='analytical'."
             )
         if method == "fd":
-            return self._compute_partials_with_fd(
-                target, epoch_array, frame, bias_key="rangerate_bias_Hz"
-            )
+            with self._mapped_endpoints(target, epoch_array, frame):
+                return self._compute_partials_with_fd(
+                    target, epoch_array, frame, bias_key="rangerate_bias_Hz"
+                )
         if method == "fd_endpoint":
             return self._compute_partials_endpoint_fd(target, epoch_array, frame)
         if method == "analytical":
@@ -846,29 +948,31 @@ class DopplerReal(Measurement):
     # endpoints rather than re-solving, which is what makes them ~two orders of
     # magnitude cheaper than the finite-difference path.
 
-    def _h_tilde_tropo_z_dry_doppler(
+    def _h_tilde_zenith_delay_doppler(
         self,
-        R_dry_t3e: float,
-        R_dry_t1e: float,
-        R_dry_t3s: float,
-        R_dry_t1s: float,
+        a_t3e: float,
+        a_t1e: float,
+        a_t3s: float,
+        a_t1s: float,
         f_T_e: float,
         f_T_s: float,
         M2: float,
         Tc: float,
+        sign: float,
     ) -> float:
         """
-        Partial of the two-way Doppler observable with respect to a dry zenith
-        troposphere delay correction.
+        Partial of the two-way Doppler observable with respect to a zenith media
+        delay.
 
         Parameters
         ----------
-        R_dry_t3e, R_dry_t1e : float
-            Chao dry mapping function values [-] on the downleg (reception
-            :math:`t_3`) and the upleg (transmission :math:`t_1`) at the end of the
-            count interval.
-        R_dry_t3s, R_dry_t1s : float
-            The same mapping function values at the start of the count interval.
+        a_t3e, a_t1e : float
+            Partials [m/m] of the one-way slant delay by the zenith delay on the
+            downleg (reception :math:`t_3`) and the upleg (transmission
+            :math:`t_1`) at the end of the count interval, from
+            :meth:`MediaCorrections.zenith_delay_partials`.
+        a_t3s, a_t1s : float
+            The same partials at the start of the count interval.
         f_T_e, f_T_s : float
             Transmitter frequency [Hz] at the transmission time of the end and of
             the start of the count interval.
@@ -876,164 +980,43 @@ class DopplerReal(Measurement):
             Spacecraft transponder turnaround ratio.
         Tc : float
             Count interval [s].
+        sign : float
+            ``+1`` for the troposphere, ``-1`` for the ionosphere.
 
         Returns
         -------
         float
-            :math:`\\partial F / \\partial \\Delta\\rho_{z,dry}` [Hz/m].
+            :math:`\\partial F / \\partial \\rho_z` [Hz/m].
 
         Notes
         -----
-        The zenith correction maps onto each leg through the Chao mapping function
-        (Moyer eq. 10-7) and enters the Doppler observable through the
-        count-interval difference of Moyer eq. 13-59:
+        The zenith delay maps onto each leg at its own elevation and enters the
+        Doppler observable through the count-interval difference of Moyer
+        eq. 13-59:
 
         .. math::
 
-            \\frac{\\partial F}{\\partial \\Delta\\rho_{z,dry}} =
-                \\frac{M_2}{T_c\\,c} \\left[
-                f_{T,e} \\left( R_{dry}(t_{3e}) + R_{dry}(t_{1e}) \\right)
-                - f_{T,s} \\left( R_{dry}(t_{3s}) + R_{dry}(t_{1s}) \\right) \\right]
+            \\frac{\\partial F}{\\partial \\rho_z} = \\pm \\frac{M_2}{T_c\\,c} \\left[
+                f_{T,e} \\left( a(t_{3e}) + a(t_{1e}) \\right)
+                - f_{T,s} \\left( a(t_{3s}) + a(t_{1s}) \\right) \\right]
 
-        with :math:`c` in m/s. For unramped data :math:`f_{T,e} = f_{T,s}`, so the
-        partial is proportional to the rate of change of the mapping function over
-        the count interval and is typically very small. The ionosphere dominates
-        media estimation from Doppler; use ranging data
-        (:class:`SequentialRangingReal`) to estimate zenith delays.
+        with :math:`c` in m/s. The sign is negative for the ionosphere, which
+        advances the phase and delays the group (Moyer eqs. 10-28 and 10-29).
+        For unramped data :math:`f_{T,e} = f_{T,s}`, so the partial follows the
+        rate of change of the mapping over the count interval and is typically
+        very small; use ranging data (:class:`SequentialRangingReal`) to
+        estimate zenith delays.
 
         References
         ----------
         .. [1] Moyer, T. D. (2000). *Formulation for Observed and Computed Values of
            Deep Space Network Data Types for Navigation*. JPL Monograph 2,
-           eqs. 10-7 and 13-59.
+           eqs. 10-28, 10-29 and 13-59.
         """
         return float(
-            (M2 / Tc)
-            * (f_T_e * (R_dry_t3e + R_dry_t1e) - f_T_s * (R_dry_t3s + R_dry_t1s))
-            / (float(constants.c.values) * constants.km_to_m)
-        )
-
-    def _h_tilde_tropo_z_wet_doppler(
-        self,
-        R_wet_t3e: float,
-        R_wet_t1e: float,
-        R_wet_t3s: float,
-        R_wet_t1s: float,
-        f_T_e: float,
-        f_T_s: float,
-        M2: float,
-        Tc: float,
-    ) -> float:
-        """
-        Partial of the two-way Doppler observable with respect to a wet zenith
-        troposphere delay correction.
-
-        Parameters
-        ----------
-        R_wet_t3e, R_wet_t1e : float
-            Chao wet mapping function values [-] on the downleg (reception
-            :math:`t_3`) and the upleg (transmission :math:`t_1`) at the end of the
-            count interval.
-        R_wet_t3s, R_wet_t1s : float
-            The same mapping function values at the start of the count interval.
-        f_T_e, f_T_s : float
-            Transmitter frequency [Hz] at the transmission time of the end and of
-            the start of the count interval.
-        M2 : float
-            Spacecraft transponder turnaround ratio.
-        Tc : float
-            Count interval [s].
-
-        Returns
-        -------
-        float
-            :math:`\\partial F / \\partial \\Delta\\rho_{z,wet}` [Hz/m].
-
-        Notes
-        -----
-        The same expression as :meth:`_h_tilde_tropo_z_dry_doppler` with the wet
-        mapping function (Moyer eq. 10-10) in place of the dry one:
-
-        .. math::
-
-            \\frac{\\partial F}{\\partial \\Delta\\rho_{z,wet}} =
-                \\frac{M_2}{T_c\\,c} \\left[
-                f_{T,e} \\left( R_{wet}(t_{3e}) + R_{wet}(t_{1e}) \\right)
-                - f_{T,s} \\left( R_{wet}(t_{3s}) + R_{wet}(t_{1s}) \\right) \\right]
-
-        References
-        ----------
-        .. [1] Moyer, T. D. (2000). *Formulation for Observed and Computed Values of
-           Deep Space Network Data Types for Navigation*. JPL Monograph 2,
-           eqs. 10-7, 10-10 and 13-59.
-        """
-        return float(
-            (M2 / Tc)
-            * (f_T_e * (R_wet_t3e + R_wet_t1e) - f_T_s * (R_wet_t3s + R_wet_t1s))
-            / (float(constants.c.values) * constants.km_to_m)
-        )
-
-    def _h_tilde_iono_bias_doppler(
-        self,
-        p_iono_t3e: float,
-        p_iono_t1e: float,
-        p_iono_t3s: float,
-        p_iono_t1s: float,
-        f_T_e: float,
-        f_T_s: float,
-        M2: float,
-        Tc: float,
-    ) -> float:
-        """
-        Partial of the two-way Doppler observable with respect to the ionosphere
-        scale factor :math:`b_{iono}`.
-
-        Parameters
-        ----------
-        p_iono_t3e, p_iono_t1e : float
-            Nominal ionospheric path delay [m] on the downleg (reception
-            :math:`t_3`) and the upleg (transmission :math:`t_1`) at the end of the
-            count interval, each at its own leg's frequency.
-        p_iono_t3s, p_iono_t1s : float
-            The same path delays at the start of the count interval.
-        f_T_e, f_T_s : float
-            Transmitter frequency [Hz] at the transmission time of the end and of
-            the start of the count interval.
-        M2 : float
-            Spacecraft transponder turnaround ratio.
-        Tc : float
-            Count interval [s].
-
-        Returns
-        -------
-        float
-            :math:`\\partial F / \\partial b_{iono}` [Hz].
-
-        Notes
-        -----
-        :math:`b_{iono}` multiplies the nominal ionospheric correction (nominally 1,
-        Moyer eq. 10-11), so the partial is the nominal correction itself, combined
-        over the count interval through Moyer eq. 13-59:
-
-        .. math::
-
-            \\frac{\\partial F}{\\partial b_{iono}} = -\\frac{M_2}{T_c\\,c} \\left[
-                f_{T,e} \\left( p_{iono}(t_{3e}) + p_{iono}(t_{1e}) \\right)
-                - f_{T,s} \\left( p_{iono}(t_{3s}) + p_{iono}(t_{1s}) \\right) \\right]
-
-        with :math:`c` in m/s. The sign is negative for Doppler, opposite to ranging,
-        because the ionosphere advances the phase and delays the group (Moyer
-        eqs. 10-28 and 10-29).
-
-        References
-        ----------
-        .. [1] Moyer, T. D. (2000). *Formulation for Observed and Computed Values of
-           Deep Space Network Data Types for Navigation*. JPL Monograph 2,
-           eqs. 10-11, 10-28, 10-29 and 13-59.
-        """
-        return float(
-            -(M2 / Tc)
-            * (f_T_e * (p_iono_t3e + p_iono_t1e) - f_T_s * (p_iono_t3s + p_iono_t1s))
+            sign
+            * (M2 / Tc)
+            * (f_T_e * (a_t3e + a_t1e) - f_T_s * (a_t3s + a_t1s))
             / (float(constants.c.values) * constants.km_to_m)
         )
 
@@ -1083,6 +1066,7 @@ class DopplerReal(Measurement):
         epoch_idx: int,
         M2: float,
         c: float,
+        target=None,
     ) -> np.ndarray:
         """
         Pre-scaled state partial row of the two-way Doppler observable, referenced
@@ -1104,6 +1088,9 @@ class DopplerReal(Measurement):
             Spacecraft transponder turnaround ratio.
         c : float
             Speed of light [km/s].
+        target : Spacecraft, optional
+            Spacecraft the data tracks, whose antenna phase center ends the
+            light path. Defaults to None, the center of mass.
 
         Returns
         -------
@@ -1129,10 +1116,20 @@ class DopplerReal(Measurement):
         \\mathbf{0}]` is the geometric light-time gradient of
         :meth:`Measurement.rtlt_grad_pos_exact` (Moyer eqs. 12-12 and 12-17). It has
         no velocity part because :math:`\\rho` is geometric in the reflection-time
-        position, so the velocity sensitivity comes entirely from the
-        :math:`\\Phi_{rv}` block and carries the true dynamics. Without a reference
-        trajectory the STM falls back to free flight,
-        :math:`\\Phi_{rr} = I` and :math:`\\Phi_{rv} = (t_2^x - t_{2,mid})\\, I`.
+        position, so the velocity sensitivity comes from the :math:`\\Phi_{rv}`
+        block and carries the true dynamics. Without a reference trajectory the
+        STM falls back to free flight, :math:`\\Phi_{rr} = I` and
+        :math:`\\Phi_{rv} = (t_2^x - t_{2,mid})\\, I`.
+
+        The light path ends at the antenna phase center,
+        :math:`\\mathbf{r}_{CoM} + C\\,\\mathbf{p}_b`. When the attitude follows
+        the spacecraft state (``"nadirPointingSun"``), :math:`C\\,\\mathbf{p}_b`
+        moves with it, and the gradient becomes
+        :math:`\\mathbf{g}^x = \\partial\\rho^x/\\partial\\mathbf{r}\\,
+        [I + J_r,\\ J_v]` with :math:`[J_r\\ J_v]` from
+        :meth:`Measurement._antenna_offset_jacobian` at :math:`t_2^x`. The
+        gradient itself is the center-of-mass one, a relative difference of
+        order :math:`|\\mathbf{p}_b|/\\rho`.
 
         References
         ----------
@@ -1140,9 +1137,9 @@ class DopplerReal(Measurement):
            Deep Space Network Data Types for Navigation*. JPL Monograph 2,
            eqs. 12-12, 12-17 and 13-59.
         """
-        aux_dict = self.computed_measurements_dict
-        Tc_i = float(aux_dict["Tc"][epoch_idx])
-        ul_freq = float(aux_dict["ul_freq"][epoch_idx])
+        aux_dict = self._aux
+        Tc_i = float(aux_dict.Tc[epoch_idx])
+        ul_freq = float(aux_dict.ul_freq[epoch_idx])
 
         f_Te = float(self._last_f_t1e[epoch_idx])
         f_Ts = float(self._last_f_t1s[epoch_idx])
@@ -1162,15 +1159,24 @@ class DopplerReal(Measurement):
             if t3x == 0.0:
                 return np.zeros(6)
             g = _grad_pos(t3x)                                  # (3,) ∂ρ/∂r_SC(t2x)
+            # The path ends at r_CoM + C p_b; an attitude that follows the
+            # state moves C p_b with it: ∂r_ant/∂X(t2x) = [I + J_r, J_v]
+            J = None if target is None else self._antenna_offset_jacobian(target, t2x, frame_name)
+            if J is None:
+                # Center-of-mass endpoint, or an attitude independent of the
+                # state: ρ depends on r_SC(t2x) only
+                g6 = np.concatenate([g, np.zeros(3)])
+            else:
+                g6 = np.concatenate([g + g @ J[:, 0:3], g @ J[:, 3:6]])
             Phi = self._short_arc_stm(t2x, t2_mid)              # (6,6) real STM, or None
             if Phi is None:
-                # Free-flight fallback: Φ_rr = I, Φ_rv = (t2x − t2_mid)·I
+                # Free-flight fallback: Φ_rr = Φ_vv = I, Φ_rv = (t2x − t2_mid)·I
                 row = np.zeros(6)
-                row[0:3] = g
-                row[3:6] = g * (t2x - t2_mid)
+                row[0:3] = g6[0:3]
+                row[3:6] = g6[0:3] * (t2x - t2_mid) + g6[3:6]
                 return row
-            # ρ depends on r_SC(t2x) only → use the position rows (0:3) of Φ
-            return g @ Phi[0:3, 0:6]                            # (6,)
+            # ∂ρ/∂X(t2x) mapped to t2_mid by the state rows (0:6) of Φ
+            return g6 @ Phi[0:6, 0:6]                           # (6,)
 
         row_e = _rho_row6(t3e, t2e)
         row_s = _rho_row6(t3s, t2s)
@@ -1250,9 +1256,9 @@ class DopplerReal(Measurement):
            Deep Space Network Data Types for Navigation*. JPL Monograph 2,
            eqs. 2-23, 12-12, 12-17 and 13-59.
         """
-        aux_dict = self.computed_measurements_dict
-        Tc_i = float(aux_dict["Tc"][epoch_idx])
-        ul_freq = float(aux_dict["ul_freq"][epoch_idx])
+        aux_dict = self._aux
+        Tc_i = float(aux_dict.Tc[epoch_idx])
+        ul_freq = float(aux_dict.ul_freq[epoch_idx])
         f_Te = float(self._last_f_t1e[epoch_idx])
         f_Ts = float(self._last_f_t1s[epoch_idx])
         rows = []
@@ -1312,7 +1318,7 @@ class DopplerReal(Measurement):
         ``epoch_array``.
 
         The per-epoch transponder turnaround ratio :math:`M_2` is taken from the
-        ``M2_num`` / ``M2_den`` entries of ``computed_measurements_dict``.
+        ``M2_num`` / ``M2_den`` fields of :attr:`aux`.
 
         With a sequence definition each row takes the state definition of the
         leg holding its epoch (see :meth:`_use_leg_state_definition`), so rows
@@ -1326,9 +1332,9 @@ class DopplerReal(Measurement):
         partials_list = []
 
         c_val = constants.c.values  # km/s
-        aux_dict = self.computed_measurements_dict
-        M2_num_arr = np.array(aux_dict["M2_num"])
-        M2_den_arr = np.array(aux_dict["M2_den"])
+        aux_dict = self._aux
+        M2_num_arr = np.array(aux_dict.M2_num)
+        M2_den_arr = np.array(aux_dict.M2_den)
 
         state_allowed = StateDefinition._generate_allowed_state_dictionary()
 
@@ -1353,7 +1359,7 @@ class DopplerReal(Measurement):
 
             if self._state_definition is None:
                 state_row = self._doppler_state_row_moyer(
-                    target.name, frame.name, idx, M2_i, c_val
+                    target.name, frame.name, idx, M2_i, c_val, target=target
                 )
                 h_tilde.extend(list(state_row))
             else:
@@ -1366,7 +1372,8 @@ class DopplerReal(Measurement):
                         if comp_body_sid == target_sid:
                             if state_row is None:
                                 state_row = self._doppler_state_row_moyer(
-                                    target.name, frame.name, idx, M2_i, c_val
+                                    target.name, frame.name, idx, M2_i, c_val,
+                                    target=target,
                                 )
                             h_tilde.extend(list(state_row[0:3]))
                         else:
@@ -1379,7 +1386,8 @@ class DopplerReal(Measurement):
                         if comp_body_sid == target_sid:
                             if state_row is None:
                                 state_row = self._doppler_state_row_moyer(
-                                    target.name, frame.name, idx, M2_i, c_val
+                                    target.name, frame.name, idx, M2_i, c_val,
+                                    target=target,
                                 )
                             h_tilde.extend(list(state_row[3:6]))
                         else:
@@ -1411,7 +1419,7 @@ class DopplerReal(Measurement):
                             component, component_def[1], comp_body, epoch
                         )
                         if any(bias_partials):
-                            ul_freq_i = float(aux_dict["ul_freq"][idx])
+                            ul_freq_i = float(aux_dict.ul_freq[idx])
                             bias_partials = [p * c_val / ul_freq_i for p in bias_partials]
                         h_tilde.extend(bias_partials)
 
@@ -1422,91 +1430,6 @@ class DopplerReal(Measurement):
                     # ---------------------------------------------------- #
                     # Moyer correction partials (Eqs. 10-28/29 + 13-59)     #
                     # ---------------------------------------------------- #
-                    elif state_allowed["tropo_z_dry"][2].match(component):
-                        # ∂F/∂(Δρ_z_dry), Moyer 10-54 + 13-59, each leg at its own
-                        # elevation: downleg at t3 (reception), upleg at t1 (transmit).
-                        if (
-                            self._media_corrections is not None
-                            and comp_body is not None
-                            and self.instrument.spice_id == comp_body.spice_id
-                        ):
-                            mc = self._media_corrections
-                            sc_id = str(target.spice_id)
-                            Tc_i = float(aux_dict["Tc"][idx])
-                            ul_freq_i = float(aux_dict["ul_freq"][idx])
-                            # Per-leg epochs and frequencies (from forward-model cache)
-                            t3e = float(self._last_t3e_et[i]); t3s = float(self._last_t3s_et[i])
-                            t1e = t3e - float(self._last_rtlt_e[i])
-                            t1s = t3s - float(self._last_rtlt_s[i])
-                            f_t1e = float(self._last_f_t1e[i]); f_t1s = float(self._last_f_t1s[i])
-                            Rd_t3e, _ = mc.chao_mapping_at_epoch(t3e, sc_id)
-                            Rd_t1e, _ = mc.chao_mapping_at_epoch(t1e, sc_id)
-                            Rd_t3s, _ = mc.chao_mapping_at_epoch(t3s, sc_id)
-                            Rd_t1s, _ = mc.chao_mapping_at_epoch(t1s, sc_id)
-                            h_val = self._h_tilde_tropo_z_dry_doppler(
-                                Rd_t3e, Rd_t1e, Rd_t3s, Rd_t1s, f_t1e, f_t1s, M2_i, Tc_i
-                            )
-                            h_tilde.extend([h_val * c_val / ul_freq_i])  # undo trailing scale_fac
-                        else:
-                            h_tilde.extend([0.0])
-
-                    elif state_allowed["tropo_z_wet"][2].match(component):
-                        if (
-                            self._media_corrections is not None
-                            and comp_body is not None
-                            and self.instrument.spice_id == comp_body.spice_id
-                        ):
-                            mc = self._media_corrections
-                            sc_id = str(target.spice_id)
-                            Tc_i = float(aux_dict["Tc"][idx])
-                            ul_freq_i = float(aux_dict["ul_freq"][idx])
-                            t3e = float(self._last_t3e_et[i]); t3s = float(self._last_t3s_et[i])
-                            t1e = t3e - float(self._last_rtlt_e[i])
-                            t1s = t3s - float(self._last_rtlt_s[i])
-                            f_t1e = float(self._last_f_t1e[i]); f_t1s = float(self._last_f_t1s[i])
-                            _, Rw_t3e = mc.chao_mapping_at_epoch(t3e, sc_id)
-                            _, Rw_t1e = mc.chao_mapping_at_epoch(t1e, sc_id)
-                            _, Rw_t3s = mc.chao_mapping_at_epoch(t3s, sc_id)
-                            _, Rw_t1s = mc.chao_mapping_at_epoch(t1s, sc_id)
-                            h_val = self._h_tilde_tropo_z_wet_doppler(
-                                Rw_t3e, Rw_t1e, Rw_t3s, Rw_t1s, f_t1e, f_t1s, M2_i, Tc_i
-                            )
-                            h_tilde.extend([h_val * c_val / ul_freq_i])
-                        else:
-                            h_tilde.extend([0.0])
-
-                    elif state_allowed["iono_delay_bias"][2].match(component):
-                        # ∂F/∂b_iono, per leg (downleg freq f_t3=f_t1·M2, upleg freq f_t1);
-                        # negative sign for Doppler (Moyer 10-28/29 + 13-59).
-                        if (
-                            self._media_corrections is not None
-                            and comp_body is not None
-                            and self.instrument.spice_id == comp_body.spice_id
-                        ):
-                            mc = self._media_corrections
-                            sc_id = str(target.spice_id)
-                            Tc_i = float(aux_dict["Tc"][idx])
-                            ul_freq_i = float(aux_dict["ul_freq"][idx])
-                            t3e = float(self._last_t3e_et[i]); t3s = float(self._last_t3s_et[i])
-                            t1e = t3e - float(self._last_rtlt_e[i])
-                            t1s = t3s - float(self._last_rtlt_s[i])
-                            f_t1e = float(self._last_f_t1e[i]); f_t1s = float(self._last_f_t1s[i])
-                            f_t3e = f_t1e * M2_i; f_t3s = f_t1s * M2_i
-                            # .values: the delays come back unit-bearing, and
-                            # _h_tilde_iono_bias_doppler works in bare metres.
-                            _, pI_t3e = mc.computed_rtlt_delays(t3e, sc_id, f_t3e)
-                            _, pI_t1e = mc.computed_rtlt_delays(t1e, sc_id, f_t1e)
-                            _, pI_t3s = mc.computed_rtlt_delays(t3s, sc_id, f_t3s)
-                            _, pI_t1s = mc.computed_rtlt_delays(t1s, sc_id, f_t1s)
-                            pI_t3e, pI_t1e = pI_t3e.values, pI_t1e.values
-                            pI_t3s, pI_t1s = pI_t3s.values, pI_t1s.values
-                            h_val = self._h_tilde_iono_bias_doppler(
-                                pI_t3e, pI_t1e, pI_t3s, pI_t1s, f_t1e, f_t1s, M2_i, Tc_i
-                            )
-                            h_tilde.extend([h_val * c_val / ul_freq_i])
-                        else:
-                            h_tilde.extend([0.0])
-
                     elif state_allowed["gamma_rel"][2].match(component):
                         # ∂F/∂γ = (M₂/Tc)[f_Te·∂ρe/∂γ − f_Ts·∂ρs/∂γ]   [Moyer 8-55, 13-59]
                         # with each leg's RLT/(1+γ) weighted by its Moyer 12-12/12-17
@@ -1515,9 +1438,9 @@ class DopplerReal(Measurement):
                         # the station (barycentric) or spacecraft (geocentric). The
                         # station term follows Earth rotation, and without it this
                         # row was 2.4% off. γ is a global PPN parameter.
-                        gamma = float(constants.gamma_GR.values)  # what the light time used
-                        Tc_i = float(aux_dict["Tc"][idx])
-                        ul_freq_i = float(aux_dict["ul_freq"][idx])
+                        gamma = self._gamma_rel()  # what the light time used
+                        Tc_i = float(aux_dict.Tc[idx])
+                        ul_freq_i = float(aux_dict.ul_freq[idx])
                         f_Te = float(self._last_f_t1e[i])
                         f_Ts = float(self._last_f_t1s[i])
                         drho = []
@@ -1546,8 +1469,8 @@ class DopplerReal(Measurement):
                         # ∂F/∂κ_SC = (M₂/Tc)[f_Te·∆SC_e − f_Ts·∆SC_s]   [Moyer 10-76, 13-59]
                         # SC enters ρ directly (it is part of the light-time solution,
                         # not an after-the-fact media correction). κ scales the model (κ=1).
-                        Tc_i = float(aux_dict["Tc"][idx])
-                        ul_freq_i = float(aux_dict["ul_freq"][idx])
+                        Tc_i = float(aux_dict.Tc[idx])
+                        ul_freq_i = float(aux_dict.ul_freq[idx])
                         f_Te = float(self._last_f_t1e[i])
                         f_Ts = float(self._last_f_t1s[i])
                         dF_dkappa = (M2_i / Tc_i) * (
@@ -1567,8 +1490,8 @@ class DopplerReal(Measurement):
                         else:
                             mc = self._media_corrections
                             sc_id = str(target.spice_id)
-                            Tc_i = float(aux_dict["Tc"][idx])
-                            ul_freq_i = float(aux_dict["ul_freq"][idx])
+                            Tc_i = float(aux_dict.Tc[idx])
+                            ul_freq_i = float(aux_dict.ul_freq[idx])
                             t3e = float(self._last_t3e_et[i]); t3s = float(self._last_t3s_et[i])
                             t1e = t3e - float(self._last_rtlt_e[i])
                             t1s = t3s - float(self._last_rtlt_s[i])
@@ -1578,10 +1501,51 @@ class DopplerReal(Measurement):
                                 mc.zenith_delay_partials(t, sc_id, f)[column]
                                 for t, f in ((t3e, f_t1e * M2_i), (t1e, f_t1e),
                                              (t3s, f_t1s * M2_i), (t1s, f_t1s)))
-                            h_leg = (self._h_tilde_tropo_z_wet_doppler if column == 0
-                                     else self._h_tilde_iono_bias_doppler)
-                            h_val = h_leg(a_t3e, a_t1e, a_t3s, a_t1s, f_t1e, f_t1s, M2_i, Tc_i)
+                            h_val = self._h_tilde_zenith_delay_doppler(
+                                a_t3e, a_t1e, a_t3s, a_t1s, f_t1e, f_t1s, M2_i, Tc_i,
+                                1.0 if column == 0 else -1.0)
                             h_tilde.extend(list(h_val * parameter["scale"] * c_val / ul_freq_i))
+
+                    elif state_allowed["antenna_phase_center_offset"][2].match(component):
+                        # ∂F/∂p_b = (M₂/Tc)[f_Te·∂ρe/∂p_b − f_Ts·∂ρs/∂p_b]   [Moyer 13-59]
+                        # with each endpoint's position gradient times C(t2) at
+                        # its own reflection epoch, so a turning spacecraft
+                        # shows its offset through the attitude change over Tc.
+                        Tc_i = float(aux_dict.Tc[idx])
+                        ul_freq_i = float(aux_dict.ul_freq[idx])
+                        f_Te = float(self._last_f_t1e[i])
+                        f_Ts = float(self._last_f_t1s[i])
+                        drho = []
+                        for t3x in (self._last_t3e_et[i], self._last_t3s_et[i]):
+                            n_dn, n_up, v_sc, v_gs, t2x, t1x = self._endpoint_light_path(
+                                target.name, float(t3x), frame.name, c_val
+                            )
+                            drho.append(self._antenna_offset_partial(
+                                component, comp_body, target,
+                                Measurement.rtlt_grad_pos_exact(n_dn, n_up, v_sc, v_gs, c_val),
+                                t2x, frame.name))
+                        # Pre-scale: ×(c/ul_freq) so final ×scale_fac(=ul_freq/c) recovers Hz
+                        h_tilde.extend(list((M2_i / Tc_i) * (f_Te * drho[0] - f_Ts * drho[1])
+                                            * c_val / ul_freq_i))
+
+                    elif state_allowed["gs_axis_offset"][2].match(component):
+                        # ∂F/∂b = (M₂/Tc)[f_Te·∂ρe/∂b − f_Ts·∂ρs/∂b]   [Moyer 13-59]
+                        # with ∂ρ/∂b = -(f3 + f1)/c at each endpoint (Moyer ch. 10):
+                        # the change of the ray-to-axis angle over the count.
+                        Tc_i = float(aux_dict.Tc[idx])
+                        ul_freq_i = float(aux_dict.ul_freq[idx])
+                        f_Te = float(self._last_f_t1e[i])
+                        f_Ts = float(self._last_f_t1s[i])
+                        drho = []
+                        for t3x in (self._last_t3e_et[i], self._last_t3s_et[i]):
+                            n_dn, n_up, v_sc, v_gs, t2x, t1x = self._endpoint_light_path(
+                                target.name, float(t3x), frame.name, c_val
+                            )
+                            drho.append(self._axis_offset_partial(
+                                component, comp_body, float(t3x), t1x, n_dn, n_up,
+                                frame.name, c_val))
+                        h_tilde.extend([(M2_i / Tc_i) * (f_Te * drho[0] - f_Ts * drho[1])
+                                        * c_val / ul_freq_i])
 
                     else:
                         h_tilde.extend([0.0 for _ in range(component_def[1])])
@@ -1593,8 +1557,7 @@ class DopplerReal(Measurement):
         # trailing factor has to use that same epoch's ul_freq. A single
         # ul_freq[0] left every row whose uplink differs from the first epoch's
         # off by ul_freq[0]/ul_freq[i].
-        aux_dict = self.computed_measurements_dict
-        ul_freq_arr = aux_dict["ul_freq"]
+        ul_freq_arr = self._aux.ul_freq
         c = constants.c.values
         out = []
         for ii in range(len(partials_list)):
@@ -1609,21 +1572,69 @@ class DopplerReal(Measurement):
     # reference is meaningful here (and only here).
     PARTIALS_METHODS = ("fd", "fd_endpoint", "analytical")
 
-    AUX_KEYS = Measurement.TrackingAuxKeys(
-        required=(
-            "Tc", "M2_num", "M2_den", "ul_freq",
-            "rcv_time_tag_delay", "transmit_time_tag_delay",
-            "ul_zheight_corr", "dl_zheight_corr", "ul_stn_cal", "dl_stn_cal",
-        ),
-        optional=("array_delay", "exc_scalar_num", "exc_scalar_den"),
-        record_fields={
-            "cnt_time": "Tc",
-            "scft_transpd_turn_num": "M2_num",
-            "scft_transpd_turn_den": "M2_den",
-        },
-        outlier_flag="outlier_flag_doppler",
-    )
-    """Auxiliary-data layout of this model."""
+    FD_CENTRAL_STEP_RATIO = 1e-3
+    """Default central-difference step on a spacecraft position or
+    phase-center offset component, as a fraction of the station-spacecraft
+    distance: the starting :attr:`fd_central_step_ratio` of a model."""
+
+    FD_FORWARD_STEP_RATIO = 3e-5
+    """Default forward-difference step on a spacecraft position component, as
+    a fraction of the station-spacecraft distance: the starting
+    :attr:`fd_forward_step_ratio` of a model."""
+
+    COUNT_INTERVAL = ArrayWUnits(60.0, sec)
+    """Default Doppler count interval, :math:`T_c`, the starting
+    :attr:`count_interval` of a model.
+
+    The count time of simulated Doppler and the bin width
+    :meth:`compress_doppler_to_60s` compresses real Doppler to.
+    """
+
+    AUX_CLASS = DopplerAux
+    """Auxiliary data of this model: :class:`~scarabaeus.DopplerAux`."""
+
+    MEAS_NAME = "2W_doppler"
+    """Block of a tracking file holding the observations: the TRK-2-34 name
+    of two-way Doppler, so a simulated pass reads like a real one and can share
+    a file with the ranging of the same station
+    (:meth:`~scarabaeus.Measurement.write_tracking_files`)."""
+
+    def _fd_step_sizes(self) -> dict:
+        """
+        Finite-difference perturbations, with the position steps scaled to the
+        station-spacecraft distance.
+
+        The steps of :meth:`Measurement._fd_step_sizes`, except on the position
+        and phase-center offset components, which are a fraction of the
+        shortest station-spacecraft distance of the last nominal solution (half
+        its round-trip light time times the speed of light): the position
+        takes :attr:`fd_forward_step_ratio` under ``"fd"``, which differences
+        it forward, and :attr:`fd_central_step_ratio` under ``"fd_endpoint"``;
+        the phase-center offset, central-differenced under ``"fd"``, takes
+        :attr:`fd_central_step_ratio`. Both finite-difference paths run that
+        solution before they read the steps. Without one, the steps of the
+        base class are kept. ``eps_dict`` entries override every step.
+
+        Returns
+        -------
+        dict
+            As :meth:`Measurement._fd_step_sizes`.
+        """
+        steps = super()._fd_step_sizes()
+        rtlt = np.asarray(getattr(self, "_last_rtlt_s", []), dtype=float).reshape(-1)
+        rtlt = rtlt[np.isfinite(rtlt)]
+        if rtlt.size == 0:
+            return steps
+        distance = float(constants.c.values) * float(np.min(rtlt)) / 2.0  # [km]
+        central = ArrayWUnits(self._fd_central_step_ratio * distance, km)
+        position = central if self._partials_method == "fd_endpoint" else ArrayWUnits(
+            self._fd_forward_step_ratio * distance, km)
+        supplied = getattr(self, "eps_dict", None) or {}
+        for key, step in (("dx", position), ("dy", position), ("dz", position),
+                          ("antenna_phase_center_offset", central)):
+            if key not in supplied:
+                steps[key] = step
+        return steps
 
     def _compute_partials_endpoint_fd(
         self,
@@ -1634,23 +1645,12 @@ class DopplerReal(Measurement):
         """
         Endpoint-mapped central-difference partials, through the full forward model.
 
-        The plain finite-difference path (:meth:`_compute_partials_with_fd`) is not
-        a valid reference for two-way Doppler. The observable is a difference
-        between the two ends of a count interval, so where a state perturbation
-        lands is part of the derivative's definition, not an implementation
-        detail. That path perturbs once and puts the entire velocity displacement
-        ``dv*Tc`` on the second endpoint, leaving the first unperturbed, because
-        its ``delta`` is built once before the epoch loop.
-
-        The filter's state is referenced to the reflection midpoint ``t2_mid``, so
-        a velocity deviation there reaches the endpoints as ``dv*(t2x - t2_mid)``,
-        with ``t2x`` the reflection times of an unperturbed solution:
-        ``-(t2e - t2s)/2`` at the start and ``+(t2e - t2s)/2`` at the end. That is
-        ``Tc(1 - rho_dot/c)/2``, not ``Tc/2``; the reflection times are closer
-        together than the reception times by the downleg range rate. This method
-        applies that mapping and central-differences the result, which makes it
-        comparable to :meth:`_compute_analytical_partials` -- the analytical row
-        maps the same way, through ``Phi(t2x, t2_mid)``.
+        The spacecraft state columns only, each a central difference with the
+        velocity step mapped to both ends of the count interval
+        (:meth:`_mapped_endpoints`), which makes it comparable to
+        :meth:`_compute_analytical_partials` -- the analytical row maps the same
+        way, through ``Phi(t2x, t2_mid)``. ``"fd"`` maps the same way but
+        differences forward, and builds every column of the state definition.
 
         Everything else runs unchanged, so this differences the real observable:
         Shapiro, solar corona, media, ramped frequencies and station electronics
@@ -1672,8 +1672,6 @@ class DopplerReal(Measurement):
         list of numpy.ndarray
             One 1x6 Jacobian row per epoch, ``[d/dr, d/dv]``.
         """
-        eps_dict = self._fd_step_sizes()
-
         comps = ["dx", "dy", "dz", "dvx", "dvy", "dvz"]
         N = epoch_array.size
         H = np.zeros((N, 6))
@@ -1691,9 +1689,50 @@ class DopplerReal(Measurement):
             )
             return np.asarray(out.quantity.values, dtype=float).ravel()
 
-        # An unperturbed solution first, for the reflection times the velocity
-        # step is mapped through. The perturbed calls overwrite the cache, so the
-        # offsets are copied out before they run.
+        with self._mapped_endpoints(target, epoch_array, frame):
+            # Read after the unperturbed solution: the position steps scale
+            # with its distance
+            eps_dict = self._fd_step_sizes()
+            for j, comp in enumerate(comps):
+                eps = eps_dict[comp]
+                plus = observable(comp, eps)
+                minus = observable(comp, ArrayWUnits(-eps.values, eps.units))
+                H[:, j] = (plus - minus) / (2.0 * float(eps.values))
+
+        return [H[i, :] for i in range(N)]
+
+    @contextlib.contextmanager
+    def _mapped_endpoints(self, target, epoch_array, frame=J2000):
+        """
+        Map a velocity step to both ends of the count interval while in the block.
+
+        The observable is a difference between the two ends of a count
+        interval, so where a state perturbation lands is part of the
+        derivative's definition. Without this mapping the forward model puts
+        the whole velocity displacement ``dv*Tc`` on the second endpoint and
+        leaves the first unperturbed.
+
+        The filter's state is referenced to the reflection midpoint ``t2_mid``,
+        so a velocity deviation there reaches the endpoints as
+        ``dv*(t2x - t2_mid)``, with ``t2x`` the reflection times of an
+        unperturbed solution: ``-(t2e - t2s)/2`` at the start and
+        ``+(t2e - t2s)/2`` at the end. That is ``Tc(1 - rho_dot/c)/2``, not
+        ``Tc/2``: the reflection times are closer together than the reception
+        times by the downleg range rate.
+
+        On entry this runs that unperturbed solution and keeps its offsets;
+        perturbed calls overwrite the cache, so they are copied out first. On
+        exit the previous offsets are restored.
+
+        Parameters
+        ----------
+        target : Spacecraft
+            The observed spacecraft.
+        epoch_array : EpochArray
+            Epochs to evaluate.
+        frame : Frame, optional
+            Reference frame. Defaults to ``J2000``.
+        """
         self.computed_measurements(
             target=target, epoch_array=epoch_array, frame=frame, noisy=False
         )
@@ -1703,18 +1742,12 @@ class DopplerReal(Measurement):
             np.array(self._last_t2e - self._last_t2_mid),
         )
         try:
-            for j, comp in enumerate(comps):
-                eps = eps_dict[comp]
-                plus = observable(comp, eps)
-                minus = observable(comp, ArrayWUnits(-eps.values, eps.units))
-                H[:, j] = (plus - minus) / (2.0 * float(eps.values))
+            yield
         finally:
             self._endpoint_offsets = was
 
-        return [H[i, :] for i in range(N)]
-
-    @staticmethod
     def compress_doppler_to_60s(
+        self,
         t_sec,
         y,
         *,
@@ -1725,6 +1758,9 @@ class DopplerReal(Measurement):
     ):  # require ≥80% samples in a bin
         """
         Compress Doppler samples to 60-s bins, unless already at ~60-s spacing.
+
+        The bin width is :attr:`count_interval`, 60 s by default; the names
+        below say 60 s for that default.
 
         Parameters
         ----------
@@ -1767,7 +1803,7 @@ class DopplerReal(Measurement):
             sample_dt = 1.0
 
         # === Check if already at ~60-s cadence ===
-        dt = float(constants.DOPPLER_COUNT_INTERVAL_DEFAULT.values)
+        dt = self._count_interval
         if np.isclose(sample_dt, dt, rtol=0.05, atol=1.0):
             print("⚠️ Input Doppler already at ~60-s cadence, no compression applied.")
             return t, v, np.ones_like(t, dtype=int)
@@ -1820,22 +1856,28 @@ class DopplerReal(Measurement):
 
         return np.array(t60_mid), np.array(y60), np.array(n_used)
     
-    @staticmethod
     def default_doppler_aux(
+        self,
         tstart: EpochArray,
         tend: EpochArray,
         N: int = None,
         ramp_margin: float = None,
         n_ramp: int = None,
         band: str = "X",
-    ) -> dict:
+    ) -> DopplerAux:
         """
-        Default ``computed_measurements_dict`` for synthetic two-way Doppler.
+        Default aux data for synthetic two-way Doppler.
 
         Every per-observation array is ``N`` long, including year/doy/sec, and every
         ramp array is ``n_ramp`` long. See :meth:`Measurement._default_aux_grids` for
         ``ramp_margin`` and ``n_ramp`` and for why the two groups are sized from one
         place.
+
+        The simulated values are this model's radiometric defaults:
+        :attr:`count_interval`, :attr:`dsn_bands`, :attr:`ramp_rate`,
+        :attr:`ramp_type`, :attr:`transponder_delay`, :attr:`rcv_time_tag_delay`,
+        :attr:`ul_station_cal` and :attr:`dl_station_cal`. Set them on the model
+        before calling to change the simulated data.
 
         Parameters
         ----------
@@ -1843,118 +1885,70 @@ class DopplerReal(Measurement):
             Span the simulated data covers. Only the first epoch of each is used.
         N : int, optional
             Number of data points the aux data describes. By default the span is
-            filled with as many whole count intervals of
-            :attr:`Constants.DOPPLER_COUNT_INTERVAL_DEFAULT` as fit, and a value that
-            does not fit the span is reduced to that number.
+            filled with as many whole count intervals of :attr:`count_interval`
+            as fit, and a value that does not fit the span is reduced to that
+            number.
         ramp_margin : float, optional
             Seconds the ramp grid extends beyond the span at each end. Defaults to
-            :attr:`Constants.RAMP_MARGIN_DEFAULT`.
+            :attr:`ramp_margin`.
         n_ramp : int, optional
-            Number of ramp-table entries. Defaults to
-            :attr:`Constants.RAMP_ENTRIES_DEFAULT`.
+            Number of ramp-table entries. Defaults to :attr:`ramp_entries`.
         band : str, optional
-            DSN band letter, ``"X"`` or ``"S"`` (case-insensitive), resolved by
-            :meth:`Measurement._resolve_dsn_band`. It sets the uplink frequency,
+            A key of :attr:`dsn_bands`, ``"X"`` or ``"S"`` by default
+            (case-insensitive), resolved by :meth:`Measurement._resolve_dsn_band`. It sets the uplink frequency,
             turnaround ratio, exciter scalar and range unit. Defaults to ``"X"``.
 
         Returns
         -------
-        Doppler_aux_data : dict
+        DopplerAux
             Auxiliary values needed for computing measurements: the
-            per-observation Doppler and delay entries, each ``N`` long, and the
-            ramp-table entries, each ``n_ramp`` long.
+            per-observation Doppler and delay fields, each ``N`` long, and the
+            ramp-table fields, each ``n_ramp`` long. Set it as the model's
+            :attr:`aux`.
         """
         
-        # Tc, the Doppler count interval, is the DSN standard 60 s and stays
-        # fixed. It also has to equal the sample spacing, or the simulated counts
-        # would overlap or leave gaps -- so the grid is built on a 60 s step and
-        # N gives way when it does not fit the span, rather than Tc being
-        # stretched to accommodate it.
-        COUNT_INTERVAL = float(constants.DOPPLER_COUNT_INTERVAL_DEFAULT.values)
+        # Tc, the Doppler count interval, is the model's count_interval (the DSN
+        # standard 60 s by default) and stays fixed. It also has to equal the
+        # sample spacing, or the simulated counts would overlap or leave gaps --
+        # so the grid is built on a Tc step and N gives way when it does not fit
+        # the span, rather than Tc being stretched to accommodate it.
+        count_interval = self._count_interval
         t_0 = float(np.atleast_1d(tstart.et)[0])
         t_f = float(np.atleast_1d(tend.et)[0])
         if N is None:
-            N = max(int(np.floor((t_f - t_0) / COUNT_INTERVAL)), 1)
+            N = max(int(np.floor((t_f - t_0) / count_interval)), 1)
 
-        obs, ramp = DopplerReal._default_aux_grids(
+        obs, ramp = self._default_aux_grids(
             tstart,
             tend,
             N,
             ramp_margin=ramp_margin,
             n_ramp=n_ramp,
-            dt_obs=COUNT_INTERVAL,
+            dt_obs=count_interval,
         )
-        # year/doy/sec describe the same N observations as every other
-        # per-observation array, so every column of the dict has one length.
-        N = obs["n"]  # reduced if N count intervals did not fit the span
-        (year, day, sec) = (obs["year"], obs["doy"], obs["sec"])
-        ramp_day, ramp_sec, ramp_year = ramp["day"], ramp["sec"], ramp["year"]
-        n_ramp = len(ramp_sec)
-        # Constant-rate ramp referenced to the first entry, so the
-        # piecewise-linear interpolant integrate() builds is continuous.
-        band_spec = Measurement._resolve_dsn_band(band)
-        ramp_f0 = band_spec.uplink_frequency.values
-        ramp_rate = constants.RAMP_RATE_DEFAULT.values
-        ramp_freq = (ramp_f0 + ramp_rate * (ramp["et"] - ramp["et"][0])).tolist()
-        rcv_time_tag_delay = float(constants.RCV_TIME_TAG_DELAY_DEFAULT.values)
+        return DopplerAux.defaults(
+            obs,
+            ramp,
+            self._resolve_dsn_band(band),
+            count_interval=count_interval,
+            ramp_rate=self._ramp_rate,
+            ramp_type=self._ramp_type,
+            transponder_delay=self._transponder_delay,
+            rcv_time_tag_delay=self._rcv_time_tag_delay,
+            ul_station_cal=self._ul_station_cal,
+            dl_station_cal=self._dl_station_cal,
+        )
 
-        Doppler_aux_data = {
-            #
-            # Doppler auxiliary data (from 2W_doppler, SFDU_16)
-            #
-            "Tc": [COUNT_INTERVAL for _ in range(N)],
-            "M2_num": [band_spec.turnaround_num for _ in range(N)],
-            "M2_den": [band_spec.turnaround_den for _ in range(N)],
-            "outlier_flag_doppler": [0 for _ in range(N)],
-            "year_SFDU16": year,
-            "doy_SFDU16": day,
-            "sec_SFDU16": sec,
-            #
-            # Delays auxiliary data (from 2W_doppler, SFDU_16)
-            #
-            "ul_zheight_corr": [0.0 for _ in range(N)],
-            "dl_zheight_corr": [0.0 for _ in range(N)],
-            "scft_transpd_delay": constants.TRANSPONDER_DELAY_DEFAULT, # [RU]
-            "scft_transpd_delay_s": Measurement.transponder_delay_seconds(
-                constants.TRANSPONDER_DELAY_DEFAULT,
-                band_spec.ru_reference_frequency.values,
-                band_spec.range_unit),
-            "transmit_time_tag_delay": [0.0 for _ in range(N)],
-            "rcv_time_tag_delay": [rcv_time_tag_delay for _ in range(N)],
-            "array_delay": [0.0 for _ in range(N)],
-            #
-            "ul_freq": [band_spec.uplink_frequency.values for _ in range(N)],       
-            "ul_stn_cal": [constants.UL_STATION_CAL_DEFAULT for _ in range(N)],
-            "dl_stn_cal": [constants.DL_STATION_CAL_DEFAULT for _ in range(N)],
-            "exc_scalar_num": [band_spec.exciter_scalar_num for _ in range(N)],
-            "exc_scalar_den": [band_spec.exciter_scalar_den for _ in range(N)],
-            "RU": [band_spec.range_unit for _ in range(N)],
-            #
-            # Ramp table auxiliary data (from SFDU_9)
-            #
-            "ramp_sec": ramp_sec,
-            "ramp_day": ramp_day,
-            "ramp_freq": ramp_freq,
-            "ramp_rate": [ramp_rate for _ in range(n_ramp)],
-            "ramp_type": [constants.RAMP_TYPE_DEFAULT for _ in range(n_ramp)],
-            # Year of each ramp record, so the table may cross a new year
-            "ramp_year": ramp_year,
-        }
-
-        Measurement.validate_aux(Doppler_aux_data, label="default_doppler_aux")
-        return Doppler_aux_data
-
-    def _write_aux_data(self, dict_DB, dict_meas):
+    def _write_aux_data(self, dict_DB, dict_meas, rows=None):
         """
         Add this model's auxiliary data to a file being written.
 
         Called by :meth:`~scarabaeus.Measurement.write_observed_measurements`
         once it has built the measurement block, to fill in the fields that are
         specific to two-way Doppler. Everything written comes from the model's
-        ``computed_measurements_dict``, filled either by ``_read_aux`` from a
-        real pass or by
+        :attr:`aux`, read either by ``_read_aux`` from a real pass or built by
         :meth:`~scarabaeus.DopplerReal.default_doppler_aux` for a simulated
-        one.
+        one, and is laid out by :meth:`DopplerAux.write_trk234`.
 
         Both arguments are modified in place.
 
@@ -1970,23 +1964,25 @@ class DopplerReal(Measurement):
             * ``"aux_SFDU_9"`` -- the uplink ramp table, one row per ramp
               segment, with the year of each record when the aux data has
               ``ramp_year``.
-            * ``"2W_sranging"`` -- the uplink frequency, the station
+            * ``"aux_SFDU_7"`` -- the uplink frequency, the station
               calibrations and the exciter scalars, with the observation time
-              tags. See the note at the code below for why a Doppler file
-              carries a block under this name.
+              tags.
         dict_meas : dict
             The measurement block, one value per observation. Gains the zenith
-            height corrections, the time-tag delays, the array delay and the
-            spacecraft transponder delay.
+            height corrections, the time-tag delays, the array delay, the
+            spacecraft transponder delay and the outlier flags.
+        rows : numpy.ndarray of int, optional
+            Which of the epochs the model was evaluated at the block holds,
+            when it holds only some (one pass of a file per pass): the aux
+            values of those rows are written, and the whole ramp table. None
+            for all of them.
 
         Raises
         ------
         TypeError
             If the model has no auxiliary data, via
             :meth:`~scarabaeus.Measurement.validate_aux`. Raised here rather
-            than surfacing as a less obvious error from the first key read.
-        ValueError
-            If the auxiliary data is ragged, via the same check.
+            than surfacing as a less obvious error from the first field read.
 
         Notes
         -----
@@ -1997,99 +1993,19 @@ class DopplerReal(Measurement):
         the two models differ on this point.
 
         Each per-observation value describes one row of the measurement block,
-        so the ``"aux_SFDU_16"`` and ``"2W_sranging"`` blocks carry that
+        so the ``"aux_SFDU_16"`` and ``"aux_SFDU_7"`` blocks carry that
         block's time tags: :meth:`_read_aux` samples every auxiliary record at
         the measurement epochs by time tag, as it does for a real TRK-2-34
         file whose records each have their own cadence.
 
-        The five fields in the ``"2W_sranging"`` block are normalised through
-        ``numpy.asarray`` before being written, because the two producers of an
-        auxiliary dict disagree on their type: ``_read_aux`` builds them as
-        arrays and
-        :meth:`~scarabaeus.DopplerReal.default_doppler_aux` as plain lists.
+        The outlier flags written are the aux data's, which hold the pass's
+        one flag array, so a pass edited by :meth:`MeasurementSpec.flag` is
+        written with its post-edit flags.
         """
-        # Reported here rather than as 'NoneType is not subscriptable' from
-        # the first key read below.
-        Measurement.validate_aux(
-            self._computed_measurements_dict, label=self.name
-        )
-
-        dict_meas["ul_zheight_corr"] = self._computed_measurements_dict["ul_zheight_corr"]
-        dict_meas["dl_zheight_corr"] = self._computed_measurements_dict["dl_zheight_corr"]
-        dict_meas["transmit_time_tag_delay"] = self._computed_measurements_dict["transmit_time_tag_delay"]
-        dict_meas["rcv_time_tag_delay"] = self._computed_measurements_dict["rcv_time_tag_delay"]
-        dict_meas["array_delay"] = self._computed_measurements_dict["array_delay"]
-        # The transponder delay is a mission constant; a TRK-2-34 measurement
-        # record carries it on every row, and _read_aux reads it back from there.
-        if "scft_transpd_delay" in self._computed_measurements_dict:
-            dict_meas["scft_transpd_delay"] = [
-                float(np.squeeze(self._computed_measurements_dict["scft_transpd_delay"]))
-            ] * len(dict_meas["sec"])
-
-        # np.asarray(...).tolist(), not .tolist() on the stored value: _read_aux
-        # builds these five as ndarrays (``[...] + np.max(...)`` broadcasts),
-        # but default_doppler_aux builds them as plain lists, which have no
-        # .tolist() -- so writing simulated Doppler from the default aux dict
-        # died with AttributeError before reaching the file.
-        twowaysrange = {
-            key: np.asarray(self._computed_measurements_dict[key]).tolist()
-            for key in (
-                "ul_freq",
-                "ul_stn_cal",
-                "dl_stn_cal",
-                "exc_scalar_num",
-                "exc_scalar_den",
-            )
-        }
-        # Time tags of the rows these values describe, so _read_aux can align
-        # the block to the measurement epochs as it does any auxiliary record
-        for key in ("year", "doy", "sec"):
-            twowaysrange[key] = np.asarray(dict_meas[key]).tolist()
-
-        # Yes, a Doppler file gets a block named "2W_sranging", and that is on
-        # purpose: it is what DopplerReal._read_aux reads these five fields back
-        # out of. A real TRK-2-34 pass file carries both data types, and the
-        # uplink frequency and the station calibrations live in the ranging
-        # records, so _read_aux learned to look there (see the "Method (1)"
-        # comment beside it) and the writer has to mirror that for a simulated
-        # file to be reloadable. Dropping the block makes the Doppler read fail
-        # with KeyError: '2W_sranging'.
-        #
-        # It holds only those five uplink/calibration fields -- no ranging
-        # observations -- so it is misnamed rather than wrong. Pointing
-        # SequentialRangingReal at it raises KeyError: 'outlier_flag', i.e. the
-        # mistake is loud, not silent. Renaming it would mean a key alias on
-        # both sides (as _resolve_meas_key does for meas_sim/meas_ideal), since
-        # real files will always say "2W_sranging"; deliberately not done here.
-        dict_DB["2W_sranging"] = twowaysrange
-
-        aux_SFDU16 = {
-            "Tc" : self._computed_measurements_dict["Tc"],
-            "M2_num" : self._computed_measurements_dict["M2_num"],
-            "M2_den" : self._computed_measurements_dict["M2_den"],
-            "outlier_flag" : self._computed_measurements_dict[
-                self.AUX_KEYS.outlier_flag
-            ],
-            # The rows of the measurement block: the per-observation values
-            # above describe those, whatever epochs the aux dict was built for
-            "year" : np.asarray(dict_meas["year"]).tolist(),
-            "doy" : np.asarray(dict_meas["doy"]).tolist(),
-            "sec" : np.asarray(dict_meas["sec"]).tolist(),
-        }
-
-        dict_DB["aux_SFDU_16"] = aux_SFDU16
-
-        aux_SFDU9 = {
-            "sec" : self._computed_measurements_dict["ramp_sec"],
-            "doy" : self._computed_measurements_dict["ramp_day"],
-            "ramp_freq" : self._computed_measurements_dict["ramp_freq"],
-            "ramp_rate" : self._computed_measurements_dict["ramp_rate"],
-            "ramp_type" :  self._computed_measurements_dict["ramp_type"]
-        }
-        if self._computed_measurements_dict.get(self.RAMP_YEAR_KEY) is not None:
-            aux_SFDU9["year"] = self._computed_measurements_dict[self.RAMP_YEAR_KEY]
-
-        dict_DB["aux_SFDU_9"] = aux_SFDU9
+        # Reported here rather than as 'NoneType has no attribute' from the
+        # first field read.
+        Measurement.validate_aux(self._aux, label=self.name)
+        self._aux_for_rows(rows).write_trk234(dict_DB, dict_meas)
 
     def _read_aux(self, trk_data, meas_name, sc_transponder_delay_RU=0.0,
                   band: str = "X"):
@@ -2097,10 +2013,10 @@ class DopplerReal(Measurement):
         Collect the auxiliary data a two-way Doppler pass needs.
 
         Called by :meth:`~scarabaeus.Measurement.observed_measurements` on an
-        already-loaded tracking file. The returned dict is both handed back as
-        ``ObsData.aux_dict`` and installed on the model as its
-        ``computed_measurements_dict``, which is what the forward model reads,
-        so the two cannot fall out of step.
+        already-loaded tracking file. The returned :class:`DopplerAux` is both
+        handed back as ``ObsData.aux_dict`` and installed on the model as its
+        :attr:`aux`, which is what the forward model reads, so the two are one
+        object.
 
         The observable cannot be reconstructed from the observations alone: the
         count interval, the transponder turnaround ratio, the station delays
@@ -2113,7 +2029,7 @@ class DopplerReal(Measurement):
             A loaded tracking-data file. Each quantity is read from the block
             named by *meas_name* when it is there, and otherwise from the
             auxiliary SFDU record that carries it (see
-            :meth:`~scarabaeus.Measurement._read_dsn_aux`): ``"aux_SFDU_16"``
+            :meth:`DopplerAux.from_trk234`): ``"aux_SFDU_16"``
             for the count interval, turnaround ratio and outlier flags,
             ``"aux_SFDU_7"`` or ``"2W_sranging"`` for the uplink frequency,
             station calibrations and exciter scalars, ``"aux_SFDU_2"`` and
@@ -2123,8 +2039,10 @@ class DopplerReal(Measurement):
             Key of the Doppler measurement block, normally ``"2W_doppler"``.
         sc_transponder_delay_RU : float, optional
             The spacecraft transponder delay in range units. Defaults to
-            ``0.0``, which takes the delay the measurement block carries
-            (``scft_transpd_delay``), or no delay when it has none.
+            ``0.0``, which takes the delay a file written by scb carries, or no
+            delay when it has none. The TRK-2-34 ``scft_transpd_delay`` of a
+            DSN file is not applied: the DSN has already taken it out of the
+            range observable (TRK-2-34 Note 76).
         band : str, optional
             DSN band whose reference frequency converts the transponder delay
             to seconds, and whose range unit stands in when the file has no
@@ -2132,7 +2050,7 @@ class DopplerReal(Measurement):
 
         Returns
         -------
-        dict
+        DopplerAux
             The auxiliary data: one entry per Doppler observation for the
             per-observation values, one per segment for the ramp table.
 
@@ -2140,13 +2058,11 @@ class DopplerReal(Measurement):
         ------
         Measurement.AuxDataError
             If a required field is in no block, the ramp table is missing, or
-            the transponder delay varies within the pass (see
-            :meth:`~scarabaeus.Measurement._read_dsn_aux`).
+            the transponder delay varies within the pass, or the
+            per-observation fields or the ramp table are not each consistent
+            in length (see :meth:`DopplerAux.from_trk234`).
         ValueError
-            If *band* is not one of the supported letters, or if the
-            per-observation fields and the ramp table are not each internally
-            consistent in length, via
-            :meth:`~scarabaeus.Measurement.validate_aux`.
+            If *band* is not one of the supported letters.
 
         Notes
         -----
@@ -2155,31 +2071,86 @@ class DopplerReal(Measurement):
         cadence), so its rows do not correspond to the Doppler rows. Every
         value is therefore sampled at the Doppler epochs by time tag, taking
         the entry in force at each (see
-        :meth:`~scarabaeus.Measurement.align_aux_to_epochs`), rather than
+        :meth:`TrackingAux.align_aux_to_epochs`), rather than
         taken row by row or as one representative value for the pass.
 
         The range unit returned under ``"RU"`` is derived from the exciter
         scalars recorded in the file, so it follows the pass's own band rather
         than being assumed.
         """
-        aux = Measurement._read_dsn_aux(
-            trk_data, meas_name, sc_transponder_delay_RU, band
-        )
-        for record_field, key in self.AUX_KEYS.record_fields.items():
-            aux[key] = Measurement._aux_field(
-                trk_data, meas_name, [(None, record_field), ("aux_SFDU_16", key)]
-            )
-        aux[self.AUX_KEYS.outlier_flag] = Measurement._aux_field(
+        return DopplerAux.from_trk234(
             trk_data,
             meas_name,
-            [("aux_SFDU_16", "outlier_flag"), (None, "outlier_flag")],
-            default=0,
+            band_spec=self._resolve_dsn_band(band),
+            sc_transponder_delay_RU=sc_transponder_delay_RU,
         )
-        # The values above are aligned to the Doppler epochs, so they carry
-        # the Doppler block's time tags
-        record = trk_data[meas_name]
-        aux["year_SFDU16"] = record["year"]
-        aux["doy_SFDU16"] = record["doy"]
-        aux["sec_SFDU16"] = record["sec"]
-        Measurement.validate_aux(aux, label="_read_aux")
-        return aux
+
+    def _flag_invalid_rows(self, meas_values, meas_outliers, aux_dict):
+        """Outlier flags with the rows that are not two-way Doppler set to 1.
+
+        A DSN pass can open with Doppler counted before the spacecraft
+        transponds this station's uplink coherently: one-way Doppler on the
+        spacecraft oscillator, or the uplink still being acquired. This model
+        computes two-way Doppler only, and the received frequency of such a
+        row is not referenced to this station's uplink, so a two-way computed
+        value is no model of it. Two markers say a row is not two-way:
+
+        * a transmit time-tag delay of ``-1``: TRK-2-34 [1] marks the uplink
+          fields of the record invalid (Table 3-4; Note 79: the uplink data is
+          valid only when the spacecraft is coherent). Every tracking file
+          keeps it;
+        * the Doppler mode, when the file keeps the TRK-2-34 mode fields
+          (:attr:`DopplerAux.DOPPLER_MODE_FIELDS`): a mode other than
+          :attr:`DopplerAux.TWO_WAY` (:meth:`DopplerAux.doppler_mode`).
+
+        Either flags the row, and a warning per marker gives the count of rows
+        it flagged that the file had not.
+
+        Parameters
+        ----------
+        meas_values : np.ndarray
+            The observed Doppler as read, one per row [Hz].
+        meas_outliers : np.ndarray
+            The outlier flags so far, 1 = reject.
+        aux_dict : DopplerAux
+            The model's auxiliary data; its ``transmit_time_tag_delay`` field
+            and, when it has ``prdx_mode``, its Doppler mode are read at each
+            row.
+
+        Returns
+        -------
+        np.ndarray
+            A copy of ``meas_outliers`` with the rows that are not two-way set
+            to 1.
+
+        Notes
+        -----
+        [1]: "TRK-2-34, DSN Tracking System Data Archival Format", DSN No.
+        820-013, TRK-2-34, Rev. P
+        """
+        flags = np.array(meas_outliers)
+        no_uplink = (
+            np.asarray(aux_dict.transmit_time_tag_delay, dtype=float).reshape(-1) == -1.0
+        )
+        unflagged = flags == 0
+        newly_flagged = int(np.sum(no_uplink & unflagged))
+        if newly_flagged:
+            warnings.warn(
+                f"DopplerReal '{self.name}': {newly_flagged} of {no_uplink.size} "
+                "Doppler rows have no valid uplink (transmit_time_tag_delay = -1), "
+                "so they are not two-way Doppler; they are flagged as outliers."
+            )
+        not_two_way = no_uplink
+        if getattr(aux_dict, "prdx_mode", None) is not None:
+            other_mode = aux_dict.doppler_mode() != DopplerAux.TWO_WAY
+            newly_flagged = int(np.sum(other_mode & ~no_uplink & unflagged))
+            if newly_flagged:
+                warnings.warn(
+                    f"DopplerReal '{self.name}': {newly_flagged} of "
+                    f"{other_mode.size} Doppler rows have a valid uplink but are "
+                    "not two-way by their Doppler mode (DopplerAux.doppler_mode); "
+                    "they are flagged as outliers."
+                )
+            not_two_way = no_uplink | other_mode
+        flags[not_two_way] = 1
+        return flags

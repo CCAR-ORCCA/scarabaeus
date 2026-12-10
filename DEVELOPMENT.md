@@ -15,8 +15,17 @@ Setting up to devlop for Scarabaeus (SCB) includes a few more steps, outlined be
 # Set Up Scarabaeus Dev Environment
 There are a few tools that developers will need while working on SCB that aren't required for a general user. In order to use these, we'll need to install SCB as an editable package with a few more developer tools. In your virtual environment, run:
 ```
-(.venv) pip install -e . --group dev
+(.venv) pip install -e ".[ipopt]" --group dev
 ```
+The `[ipopt]` extra installs [cyipopt](https://cyipopt.readthedocs.io/), which finite-burn targeting uses and which the docs build needs to run the tutorials. cyipopt has no prebuilt wheels on PyPI, so pip compiles it against the IPOPT C library. Install that first:
+```
+# macOS
+brew install pkgconf ipopt
+# Debian / Ubuntu
+sudo apt install build-essential pkg-config coinor-libipopt-dev
+```
+On Windows, use a conda environment and install cyipopt together with IPOPT from conda-forge with `conda install -c conda-forge cyipopt`. Without IPOPT, `pip install -e . --group dev` installs everything else.
+
 The developer environment includes the following additional dependencies:
 
 **Rust Compilation**:
@@ -31,6 +40,9 @@ The developer environment includes the following additional dependencies:
 
 **Testing**:
 - [pytest](https://docs.pytest.org/en/stable/): testing suite architecture
+
+**Optimization** (`[ipopt]` extra):
+- [cyipopt](https://cyipopt.readthedocs.io/): Python bindings to the IPOPT nonlinear solver
 
 The following sections require the packages installed with the dev environment to function.
 

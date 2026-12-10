@@ -5,8 +5,3 @@ repos:
     rev: 0.8.2
     hooks:
       - id: nbstripout
-
-  # - repo: https://github.com/fsfe/reuse-tool
-  #   rev: v4.0.3
-  #   hooks:
-  #     - id: reuse

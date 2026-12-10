@@ -8,6 +8,8 @@ from typing import Tuple
 import scarabaeus.utils.NumpyWrapper as np
 import spiceypy as spice
 import sys
+import copy
+from functools import lru_cache
 
 if sys.version_info >= (3, 11):
     from typing import Self
@@ -17,22 +19,47 @@ unitless = Units.get_units("unitless")
 
 # class definition
 class Frame:
-    """ SPICE defined reference frame.
+    """ A coordinate frame: SPICE-defined axes and, optionally, an origin.
+
+        ``Frame("J2000", origin=earth)`` is a full coordinate frame: J2000 axes
+        with their origin at Earth, a different frame from J2000 about Mars.
+        ``Frame("J2000")`` has no origin: axes only, the frame for free
+        vectors (directions, forces, accelerations, displacements, a delta-v),
+        which have no point of application.
+
+        A position expressed in a frame is measured from its origin. A velocity
+        is relative to the origin, as seen in the axes: in a rotating frame such
+        as ``IAU_EARTH`` it includes the frame-rotation term (SPICE's
+        convention). Any axes can take any origin, e.g. IAU_EARTH axes about the
+        Moon.
+
+        SPICE describes the same thing as a pair, a frame name (the axes) and
+        an observer (the origin), and gives every frame a centre of its own
+        (``frinfo``) that it uses internally. That centre is not this frame's
+        origin; it is kept private (``_spice_center``), and only
+        :class:`~scarabaeus.SpiceManager` translates between the two
+        conventions.
 
         Parameters
         ----------
         name : str
-            SPICE recognised frame name (e.g. ``'J2000'``, ``'ITRF93'``,
-            ``'ECLIPJ2000'``).
+            SPICE recognised frame name for the axes (e.g. ``'J2000'``,
+            ``'ITRF93'``, ``'ECLIPJ2000'``).
+        origin : Body, str or int, optional
+            The frame's origin, as a Body, SPICE name or NAIF id. Defaults to
+            ``None``: axes only.
 
         See Also
         --------
-        scarabaeus.ArrayWFrame : 
+        scarabaeus.ArrayWFrame : an array expressed in a Frame.
 
         Notes
         -----
-        If SPICE has no record of the given name, the frame-id and class attributes are 
-        set to ``None`` rather than raising an error.
+        ``==`` compares axes and origin (a body given by name or by NAIF id
+        compares equal); :meth:`same_axes` compares orientation only.
+
+        If SPICE has no record of ``name``, the constructor raises
+        ``ValueError``.
 
         References
         ----------
@@ -41,35 +68,30 @@ class Frame:
 
         Examples
         --------
-        Create the J2000 frame and examine its properties:
+        J2000 axes, and J2000 about Earth:
 
         >>> import scarabaeus as scb
         >>> J2000 = scb.Frame('J2000')
-        >>> J2000.disp_properties()
-        ========================================
-        Frame Properties
-        ========================================
-        Frame Name:     J2000
-        Frame ID:       1
-        Origin Name:    SOLAR SYSTEM BARYCENTER
-        Origin ID:      0
-        Frame Class:    1
-        Class ID:       1
-        ========================================
+        >>> J2000_EARTH = J2000.with_origin('EARTH')
+        >>> J2000_EARTH
+        J2000 @ EARTH
+        >>> J2000_EARTH == J2000, J2000_EARTH.same_axes(J2000)
+        (False, True)
     """
 
     _common_frames_cache = None
 
     # region Constructor
-    def __init__(self, name: str):
+    def __init__(self, name: str, origin: "scb.Body | str | int | None" = None):
         self._name = name
+        self._origin = origin
 
         # Generate additional properties of the frame
         try:
             self._frame_id = scb.SpiceManager.frame_name_to_frame_id(self.name)
-            origin, frame_class, class_id = spice.frinfo(self.frame_id)
+            spice_center, frame_class, class_id = spice.frinfo(self.frame_id)
         except Exception as e:
-            origin = None
+            spice_center = None
             frame_class = None
             class_id = None
             print(f"Error retrieving frame information: {e}")
@@ -77,8 +99,8 @@ class Frame:
                 f"'{name}' is not in the list of regonized frames. Please create a new frame"
             )
 
-        self._origin = origin
-        self._origin_name = scb.SpiceManager.get_name_from_id(self._origin)
+        # SPICE's own centre for the frame; SpiceManager's business, not the origin
+        self._spice_center = spice_center
         self._frame_class = frame_class
         self._class_id = class_id
 
@@ -94,14 +116,9 @@ class Frame:
         return self._frame_id
 
     @property
-    def origin(self) -> int:
-        """ The origin of the frame (SPICE compatible). """
+    def origin(self):
+        """ The frame's origin (Body, SPICE name or NAIF id), or None for axes only. """
         return self._origin
-
-    @property
-    def origin_name(self) -> str:
-        """ The name of the origin of the frame (SPICE compatible). """
-        return self._origin_name
 
     @property
     def frame_class(self) -> int:
@@ -117,19 +134,46 @@ class Frame:
 
     # region Methods
     def __repr__(self):
-        return f"{self._name} ({self._origin} - {self._origin_name})"
+        if self._origin is None:
+            return self._name
+        return f"{self._name} @ {Frame._origin_label(self._origin)}"
 
-    def __eq__(self, other) -> bool:
-        """ Two frames are equal when SPICE resolves them to the same frame ID,
-            so separately built ``Frame('J2000')`` objects can be combined in
-            :class:`~scarabaeus.ArrayWFrame` arithmetic.
-        """
+    def __eq__(self, other):
+        """ Same axes and same origin (names and ids of one body are equal), so
+            separately built ``Frame('J2000')`` objects are equal and combine in
+            :class:`~scarabaeus.ArrayWFrame` arithmetic. """
         if not isinstance(other, Frame):
             return NotImplemented
-        return self._frame_id == other._frame_id
+        return self.same_axes(other) and Frame._origin_key(self._origin) == Frame._origin_key(other._origin)
 
-    def __hash__(self) -> int:
-        return hash(self._frame_id)
+    def __hash__(self):
+        return hash((self._frame_id, Frame._origin_key(self._origin)))
+
+    def __setstate__(self, state):
+        # Frames pickled before the origin was ours kept SPICE's centre in
+        # ``_origin`` (beside ``_origin_name``): that was never an origin.
+        if "_origin_name" in state:
+            state = dict(state)
+            state["_spice_center"] = state.pop("_origin")
+            state.pop("_origin_name")
+            state["_origin"] = None
+        self.__dict__.update(state)
+
+    def same_axes(self, other: "Frame") -> bool:
+        """ Whether ``other`` has the same axes (orientation), whatever the origins. """
+        return isinstance(other, Frame) and self._frame_id == other._frame_id
+
+    def with_origin(self, origin: "scb.Body | str | int | None") -> Self:
+        """ These axes with another origin (``None`` for axes only).
+
+            Returns ``self`` when ``origin`` is the very object already held,
+            otherwise a shallow copy with the new origin.
+        """
+        if Frame._origin_key(origin) == Frame._origin_key(self._origin) and origin is self._origin:
+            return self
+        new = copy.copy(self)
+        new._origin = origin
+        return new
 
     def disp_properties(self) -> None:
         """ Displays the frame object properties. """
@@ -138,8 +182,7 @@ class Frame:
         print("=" * 40)
         print(f"Frame Name:     {self._name}")
         print(f"Frame ID:       {self._frame_id}")
-        print(f"Origin Name:    {self._origin_name}")
-        print(f"Origin ID:      {self._origin}")
+        print(f"Origin:         {Frame._origin_label(self._origin)}")
         print(f"Frame Class:    {self._frame_class}")
         print(f"Class ID:       {self._class_id}")
         print("=" * 40)
@@ -196,32 +239,51 @@ class Frame:
         return dcm
 
     @staticmethod
+    def _origins_of(source_frame: "Frame", target_frame: "Frame") -> Tuple[str, str]:
+        """ The two frames' origins, as SPICE names; both must have one. """
+        for frame in (source_frame, target_frame):
+            if frame.origin is None:
+                raise ValueError(
+                    f"Frame {frame.name} has no origin: give it one, e.g. "
+                    f"Frame('{frame.name}', origin='EARTH') or frame.with_origin(...)."
+                )
+        return (
+            scb.SpiceManager._naif_name(source_frame.origin),
+            scb.SpiceManager._naif_name(target_frame.origin),
+        )
+
+    @staticmethod
     def get_relative_pos(
         source_frame: Self, target_frame: Self, epoch: EpochArray
-    ) -> ArrayWUnits:
-        """ Get the translation vector between origin of reference frames
-            given the source and target frames at a given epoch.
+    ) -> "scb.ArrayWFrame":
+        """ The target frame's origin relative to the source frame's origin,
+            in the target frame's axes, at a given epoch: labelled with the
+            target axes about the source origin. Both frames need an origin.
 
             Parameters
             ----------
             source_frame : Frame
-                The source frame which the translation vector needs to be computed from.
-
+                Frame whose origin the vector is measured from.
             target_frame : Frame
-                The target frame which the translation vector needs to be computed to.
-
+                Frame whose origin the vector points to, and whose axes it is
+                expressed in.
             epoch : EpochArray
-                The ephemeris time at which the transformation holds.
+                The epoch(s), in TDB.
 
             Returns
             -------
-            vec : ArrayWUnits
-                The requested translation vector between origins.
+            vec : ArrayWFrame
+                The position of the target origin, in ``target_frame``'s
+                axes about ``source_frame.origin``.
+
+            Raises
+            ------
+            ValueError
+                If the epoch is not TDB, or either frame has no origin.
         """
         if epoch.system != "TDB":
             raise ValueError("Epoch array must be in TDB (ephemeris time)")
-        source_origin = source_frame.origin_name
-        target_origin = target_frame.origin_name
+        source_origin, target_origin = Frame._origins_of(source_frame, target_frame)
         target_orientation = target_frame.name
         epoch_et = epoch.times.values
         t_AWU = scb.SpiceManager.get_pos(
@@ -231,36 +293,43 @@ class Frame:
             obsvr_bdy=source_origin,
             ab_correct="None",
         )
-        t_AWF = scb.ArrayWFrame(t_AWU, target_frame)
+        # The target origin as seen from the source origin, in the target axes
+        t_AWF = scb.ArrayWFrame(t_AWU, target_frame.with_origin(source_frame.origin))
         return t_AWF
 
     @staticmethod
     def get_relative_vel(
         source_frame: Self, target_frame: Self, epoch: EpochArray
-    ) -> ArrayWUnits:
-        """ Get the translation vector between origin of reference frames
-            given the source and target frames at a given epoch.
+    ) -> "scb.ArrayWFrame":
+        """ The velocity of the target frame's origin relative to the source
+            frame's origin, in the target frame's axes, at a given epoch:
+            labelled with the target axes about the source origin. Both frames
+            need an origin.
 
             Parameters
             ----------
             source_frame : Frame
-                The source frame which the translation vector needs to be computed from.
-
+                Frame whose origin the vector is measured from.
             target_frame : Frame
-                The target frame which the translation vector needs to be computed to.
-
+                Frame whose origin the vector points to, and whose axes it is
+                expressed in.
             epoch : EpochArray
-                The ephemeris time at which the transformation holds.
+                The epoch(s), in TDB.
 
             Returns
             -------
-            vec : ArrayWUnits
-                The requested translation vector between origins.
+            vec : ArrayWFrame
+                The velocity of the target origin, in ``target_frame``'s
+                axes about ``source_frame.origin``.
+
+            Raises
+            ------
+            ValueError
+                If the epoch is not TDB, or either frame has no origin.
         """
         if epoch.system != "TDB":
             raise ValueError("Epoch array must be in TDB (ephemeris time)")
-        source_origin = source_frame.origin_name
-        target_origin = target_frame.origin_name
+        source_origin, target_origin = Frame._origins_of(source_frame, target_frame)
         target_orientation = target_frame.name
         epoch_et = epoch.times.values
         t_AWU = scb.SpiceManager.get_vel(
@@ -270,7 +339,8 @@ class Frame:
             obsvr_bdy=source_origin,
             ab_correct="None",
         )
-        t_AWF = scb.ArrayWFrame(t_AWU, target_frame)
+        # The target origin as seen from the source origin, in the target axes
+        t_AWF = scb.ArrayWFrame(t_AWU, target_frame.with_origin(source_frame.origin))
         return t_AWF
 
     @staticmethod
@@ -279,6 +349,7 @@ class Frame:
     ) -> ArrayWUnits:
         """Get the (4, 4) transformation matrix that combines rotation and
         translation between the source and target frames at a given epoch.
+        Both frames need an origin (see :meth:`get_relative_pos`).
 
         Parameters
         ----------
@@ -291,8 +362,17 @@ class Frame:
 
         Returns
         -------
-        T : ArrayWUnits
-            The requested (4, 4) transformation matrix T.
+        T : list of ArrayWUnits
+            One (4, 4) matrix ``[[R, -t], [0, 1]]`` per epoch, with ``R`` from
+            :meth:`get_DCM` and ``t`` from :meth:`get_relative_pos` (the target
+            origin seen from the source origin, in target axes). ``T @ [p, 1]``
+            takes a point ``p`` about the source origin in source axes to the
+            same point about the target origin in target axes.
+
+        Raises
+        ------
+        ValueError
+            If the epoch is not TDB, or either frame has no origin.
         """
         if epoch.system != "TDB":
             raise ValueError("Epoch array must be in TDB (ephemeris time)")
@@ -313,7 +393,9 @@ class Frame:
             # Generate the values
             T_values = np.zeros((4, 4))  # Initialize a 4x4 matrix with zeros
             T_values[:3, :3] = R  # Top-left 3x3 is the rotation matrix
-            T_values[:3, 3] = t.quantity.values  # Top-right 3x1 is the translation vector
+            # A point p about the source origin is R p - t about the target
+            # origin, t being the target origin seen from the source one
+            T_values[:3, 3] = -np.asarray(t.quantity.values, dtype=float).ravel()
             T_values[3, 3] = 1  # Bottom-right is 1 for homogeneous coordinates
 
             # create AWU
@@ -537,3 +619,32 @@ class Frame:
         scb.SpiceManager._write_tk_frame(
             file_name, frame_name, frame_id, center_id, relative_frame, matrix
         )
+
+    # region Helpers
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _origin_name_key(name: str):
+        """NAIF id for a body name or numeric string, else the upper-cased name."""
+        try:
+            return int(spice.bods2c(name))
+        except Exception:
+            return name.strip().upper()
+
+    @staticmethod
+    def _origin_key(origin):
+        """Comparable key for an origin given as a Body, NAIF id or name."""
+        if origin is None:
+            return None
+        spice_id = getattr(origin, "spice_id", None)
+        if spice_id is not None:
+            return Frame._origin_name_key(str(spice_id))
+        name = getattr(origin, "name", origin)
+        if isinstance(name, (int, np.integer)):
+            return int(name)
+        return Frame._origin_name_key(str(name))
+
+    @staticmethod
+    def _origin_label(origin):
+        """A readable name for an origin given as a Body, NAIF id or name."""
+        return getattr(origin, "name", origin)
+    # endregion Helpers

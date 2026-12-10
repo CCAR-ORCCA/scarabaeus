@@ -132,6 +132,15 @@ class LKF(FilterOD):
     **and** future — to refine the estimate at each epoch, reducing uncertainty
     particularly over coast arcs between tracking passes.
 
+    With consider parameters the recursion runs on :math:`P_{xx}` and the
+    sensitivity is smoothed alongside,
+    :math:`S_k^s = \\hat{S}_{x,k} + G_k (S_{k+1}^s - \\bar{S}_{x,k+1})\\,\\Phi_{c}`,
+    so the smoothed consider covariance is
+    :math:`P_{xx,k}^s + S_k^s P_{cc} S_k^{sT}`. On a sequence the smoothed
+    solution crosses each node backward in the joint covariance of the
+    estimated and considered states, recovering the states the next leg
+    dropped (see :meth:`_smoother`).
+
     Parameters
     ----------
     propagator : Propagator or MissionSequence
@@ -376,6 +385,12 @@ class LKF(FilterOD):
         # Forward solution at each sequence node, in the previous leg's definition
         self._node_deviations = []
         self._node_covariances = []
+        # One record per timeline step for the backward smoother, and its
+        # output of the previous pass, which this pass makes stale
+        self._smoother_steps = []
+        self.smoothed_state_deviation = []
+        self.smoothed_covariance = []
+        self.smoothed_covariance_consider = []
 
         # Debug storage, one entry per measurement update. Reset on every pass
         # so the histories of earlier iterations do not pile up.
@@ -463,6 +478,21 @@ class LKF(FilterOD):
                 Sx_bar_k = (Phi_k @ Sx_hat_k1 + Psi_k) @ self._safe_inv(Phi_c_k)
                 Pcc_bar_k = Phi_c_k @ Pcc_bar_k1 @ Phi_c_k.T
 
+            # Add process noise only to x
+            if self.SNC_flag or self.DMC_flag:
+                # The noise of the interval ending at t_k, which lies on the
+                # leg the filter is leaving at an event epoch: it is added
+                # before the node mapping below, sized for the estimated
+                # states of that leg. The noise is not explained by the
+                # considered states: Sx is unchanged.
+                Pxx_bar_k += ProcessNoise.combined_covariance_at(
+                    self._process_noise_models(), k, Pxx_bar_k.shape[0]
+                )
+            # Prediction the smoother's gain divides by: at an event epoch the
+            # one before the node mapping, in the partition of Phi_k
+            Pxx_bar_pre = Pxx_bar_k.copy()
+            Sx_bar_pre = Sx_bar_k.copy() if self.has_consider else None
+
             if self.flag_node:
                 # Forward solution at the node in the previous leg's definition,
                 # taken before the partition is re-initialized for the new leg.
@@ -511,15 +541,6 @@ class LKF(FilterOD):
                     Sx_bar_k = Pxc_bar_k @ self._safe_inv(Pcc_bar_k)
                     Pxx_bar_k = Pc_bar_k - Sx_bar_k @ Pxc_bar_k.T
 
-            # Add process noise only to x
-            if self.SNC_flag or self.DMC_flag:
-                # Sized for the estimated states of the current leg (after any
-                # node mapping above). The noise is not explained by the
-                # considered states: Sx is unchanged.
-                Pxx_bar_k += ProcessNoise.combined_covariance_at(
-                    self._process_noise_models(), k, Pxx_bar_k.shape[0]
-                )
-
             if self.update_flag:
                 # Measurement covariance and partials
                 measurement_covariance = self._measurement_covariance(
@@ -566,11 +587,15 @@ class LKF(FilterOD):
                     # to the estimated partition. Slicing `dx_full[:n_est]`
                     # instead silently drops the augmented components whenever
                     # a leg carries consider parameters. The prediction to the
-                    # node uses the previous leg's partition (`Phi_k` has been
-                    # re-split for the new leg by now).
+                    # node used the previous leg's partition (dx_node_prev).
                     dx_bar_k = self._map_deviation_at_node(
                         counter_events, dx_node_prev
                     )
+                    # The new leg starts before its impulsive burn: carry the
+                    # deviation across the burn too, as the covariance is.
+                    # Considered states carry no deviation.
+                    Phi_node, _, _ = self._split_stm_phi_psi(STM_k)
+                    dx_bar_k = Phi_node @ dx_bar_k
                 else:
                     dx_bar_k = Phi_k @ dx_hat_k1
 
@@ -641,8 +666,9 @@ class LKF(FilterOD):
                 Pxc_hat_k = Sx_hat_k @ Pcc_bar_k
                 Pc_hat_k = Pxx_hat_k + Sx_hat_k @ Pcc_bar_k @ Sx_hat_k.T
                 P_full = np.block([[Pc_hat_k, Pxc_hat_k], [Pxc_hat_k.T, Pcc_bar_k]])
-                P_full_no_cons = np.block(
-                    [[Pxx_hat_k, Pxc_hat_k], [Pxc_hat_k.T, Pcc_bar_k]]
+                # no-consider: Pxx and Pcc, uncorrelated
+                P_full_no_cons = self._no_consider_covariance(
+                    self.idx_est, self.idx_con, Pxx_hat_k, Pcc_bar_k
                 )
                 self.covariance_history.append(P_full_no_cons)
             else:
@@ -658,6 +684,28 @@ class LKF(FilterOD):
             if self.has_consider:
                 Sx_hat_k1 = Sx_hat_k
                 Pcc_bar_k1 = Pcc_bar_k
+
+            # Step record for the backward smoother. Phi, Psi, Phi_c and the
+            # prediction map from the previous step in its leg's partition; at
+            # an event epoch STM_k is the new leg's first STM (its burn).
+            self._smoother_steps.append(
+                dict(
+                    time=current_time,
+                    leg=counter_events,
+                    node=self.flag_node,
+                    update=self.update_flag,
+                    STM=STM_k,
+                    Phi=Phi_k,
+                    Psi=Psi_k,
+                    Phi_c=Phi_c_k,
+                    Pxx_bar=Pxx_bar_pre,
+                    Sx_bar=Sx_bar_pre,
+                    Pxx_hat=Pxx_hat_k,
+                    Sx_hat=Sx_hat_k if self.has_consider else None,
+                    Pcc=Pcc_bar_k if self.has_consider else None,
+                    dx_hat=dx_hat_k if self.covariance_analysis is False else None,
+                )
+            )
 
             # Reset flags
             if self.flag_node:
@@ -726,9 +774,10 @@ class LKF(FilterOD):
         """
         Rauch-Tung-Striebel (RTS) backward smoother.
 
-        Must be called after :meth:`compute`.  Performs a single backward pass
-        through the filtered state and covariance histories to compute smoothed
-        estimates that use all available measurements (past and future).
+        Must be called after :meth:`compute`. Runs one backward pass over the
+        step records the forward pass leaves, so that every epoch of the
+        timeline gets an estimate that uses all the measurements, past and
+        future. Considered states and sequence trajectories are supported.
 
         Parameters
         ----------
@@ -742,161 +791,93 @@ class LKF(FilterOD):
         SolutionOD
             Solution object with smoothed state deviations
             (``deviation_smooth``), smoothed covariance history
-            (``covariance_smooth``), and smoothed postfit residuals
+            (``covariance_smooth``, and ``covariance_consider_smooth`` with
+            considered states), and smoothed postfit residuals
             (``postfits_smoother``).
-
-        Raises
-        ------
-        ValueError
-            If consider parameters or sequence mode are active (not supported).
 
         Notes
         -----
         The backward recursion runs from :math:`k = T-2` down to :math:`k = 0`.
-        The one-step-ahead predicted covariance is
+        :math:`\\bar{P}_{k+1}` is the forward prediction, process noise
+        included, and :math:`\\Phi_{k+1,k}` its transition matrix. The RTS
+        gain is
 
         .. math::
 
-            \\bar{P}_{k+1|k} = \\Phi_{k+1,k}\\, \\hat{P}_k\\, \\Phi_{k+1,k}^T + Q_{k+1}
+            G_k = \\hat{P}_k\\, \\Phi_{k+1,k}^T\\, \\bar{P}_{k+1}^{-1},
 
-        RTS smoother gain:
-
-        .. math::
-
-            G_k = \\hat{P}_k\\, \\Phi_{k+1,k}^T\\, \\bar{P}_{k+1|k}^{-1}
-
-        Smoothed state and covariance:
+        and the smoothed state and covariance are
 
         .. math::
 
             \\tilde{x}_k = \\hat{x}_k + G_k (\\tilde{x}_{k+1} - \\Phi_{k+1,k}\\hat{x}_k)
 
-            \\tilde{P}_k = \\hat{P}_k + G_k (\\tilde{P}_{k+1} - \\bar{P}_{k+1|k}) G_k^T
+            \\tilde{P}_k = \\hat{P}_k + G_k (\\tilde{P}_{k+1} - \\bar{P}_{k+1}) G_k^T.
 
-        Smoothing requires ``compute()`` to have been called first so that
-        ``state_deviation_history`` and ``covariance_history`` are populated.
+        **Considered states.** The smoothed error splits as the filtered one
+        does, :math:`\\epsilon_x = \\epsilon' + S \\epsilon_c`, with
+        :math:`\\epsilon'` independent of the considered errors
+        :math:`\\epsilon_c`. Run on the conditional covariances
+        :math:`P_{xx}`, the recursion above gives the covariance of
+        :math:`\\epsilon'` (the forward gain is the one of the estimate
+        conditioned on the considered states), and the sensitivity follows
+
+        .. math::
+
+            \\tilde{S}_k = \\hat{S}_k
+            + G_k (\\tilde{S}_{k+1} - \\bar{S}_{k+1})\\, \\Phi_{c,k+1,k},
+
+        so that the consider covariance is
+        :math:`\\tilde{P}_k + \\tilde{S}_k P_{cc,k} \\tilde{S}_k^T`.
+
+        **Sequences.** Within a leg the recursion is the one above. At an
+        event epoch the smoothed solution, after the new leg's burn and in its
+        definition, is taken back across the burn and the node in joint
+        covariance form (:meth:`_smoother_node_back`), which recovers the
+        states the new leg dropped from the forward solution at the node, and
+        split again in the previous leg's partition. The gain of that step
+        divides by the prediction to the node in the previous leg.
+
+        **Covariance analysis.** The gain and the covariance and sensitivity
+        recursions do not involve the state, so after a covariance analysis
+        only those are smoothed: ``deviation_smooth`` and
+        ``postfits_smoother`` stay empty.
         """
-        if self.has_consider:
-            raise ValueError(
-                "Smoother LKF does not support consider parameters in the current implementation."
-            )
-        if self.flag_sequence:
-            raise ValueError(
-                "Smoother LKF does not support sequence mode in the current implementation."
-            )
-
         if printOutput:
             print("")
             print("=" * 80)
             print("Performing LKF Backward Smoothing")
             print("=" * 80)
 
-        # Spacecraft epochs
-        spacecraft_times = self.measurement_data.get_spacecraft_times()
-        T = len(self.state_deviation_history)
-        n = self.n
-
-        # Rebuild filtered histories
-        x_filt = [x.copy() for x in self.state_deviation_history]
-        P_hist = self.covariance_history  # Already stored as matrices
-
-        # Allocate smoothed arrays
-        x_smooth = [None] * T
-        P_smooth = [None] * T
-
-        # Initialize last step
-        x_smooth[-1] = x_filt[-1]
-        P_smooth[-1] = P_hist[-1]
-
-        if printOutput:
-            print("\n" + "=" * 80)
-            print("Starting RTS smoother")
-            print("=" * 80)
+        steps = self._smoother_steps
+        T = len(steps)
+        last = steps[-1]
+        x, P, S = last["dx_hat"], last["Pxx_hat"], last["Sx_hat"]
+        smoothed = [None] * T
+        smoothed[-1] = (x, P, S)
 
         # Backward pass
         for k in range(T - 2, -1, -1):
-            # STM from k -> k+1
-            STM0 = self.trajectory.get_STM(epoch=spacecraft_times[k], idx=k)
-            STM1 = self.trajectory.get_STM(epoch=spacecraft_times[k + 1], idx=k + 1)
-            Phi = STM1 @ self._safe_inv(STM0)
+            nxt, rec = steps[k + 1], steps[k]
+            if nxt["node"]:
+                x, P, S = self._smoother_node_back(nxt, x, P, S)
 
-            # One-step-ahead covariance
-            P_bar = Phi @ P_hist[k] @ Phi.T
-            if self.SNC_flag or self.DMC_flag:
-                P_bar += ProcessNoise.combined_covariance_at(
-                    self._process_noise_models(), k + 1, n
-                )
+            # RTS gain G = P_hat Phi^T P_bar^-1, from a solve with P_bar
+            Phi, P_hat, P_bar = nxt["Phi"], rec["Pxx_hat"], nxt["Pxx_bar"]
+            try:
+                G = np.linalg.solve(P_bar, Phi @ P_hat).T
+            except np.linalg.LinAlgError:
+                G = P_hat @ Phi.T @ self._safe_inv(P_bar)
 
-            # RTS gain
-            G = P_hist[k] @ Phi.T @ self._safe_inv(P_bar)
+            if not self.covariance_analysis:
+                x = rec["dx_hat"] + G @ (x - Phi @ rec["dx_hat"])
+            P = P_hat + G @ (P - P_bar) @ G.T
+            P = 0.5 * (P + P.T)
+            if S is not None:
+                S = rec["Sx_hat"] + G @ (S - nxt["Sx_bar"]) @ nxt["Phi_c"]
+            smoothed[k] = (x, P, S)
 
-            # Smooth state and covariance
-            x_smooth[k] = x_filt[k] + G @ (x_smooth[k + 1] - Phi @ x_filt[k])
-            P_smooth[k] = P_hist[k] + G @ (P_smooth[k + 1] - P_bar) @ G.T
-
-            # Print progress
-            if printOutput:
-                # Extract information for printout
-                block = self.measurement_data.get_combined_for_t2(spacecraft_times[k])
-                block = block[spacecraft_times[k]]
-                sigmas = block["sigma"]
-                partials = block["partials"][:, : self.n]
-                residuals = block["residuals"]
-
-                prefit = residuals
-                H = partials
-                postfilt = prefit - H @ x_filt[k]
-                postfitsm = prefit - H @ x_smooth[k]
-                epoch = spacecraft_times[k]
-                prog = (
-                    (epoch - spacecraft_times[0])
-                    / (spacecraft_times[-1] - spacecraft_times[0])
-                    * 100
-                )
-
-                print(
-                    f"[{epoch:.2f} TDB | {prog:5.1f}%] "
-                    f"‖prefit‖={np.linalg.norm(prefit):.4e}   "
-                    f"‖postfit‖={np.linalg.norm(postfilt):.4e}   "
-                    f"‖postfit_s‖={np.linalg.norm(postfitsm):.4e}   "
-                    f"tr(P_s)={np.trace(P_smooth[k]):.4e}"
-                )
-
-        # Rebuild smoothed postfit residuals
-        postfit_residuals_sm = []
-        for k in range(T):
-            block = self.measurement_data.get_combined_for_t2(spacecraft_times[k])
-            block = block[spacecraft_times[k]]
-            sigmas = block["sigma"]
-            partials = block["partials"][:, : self.n]
-            residuals = block["residuals"]
-            instruments = block["instruments"]
-            measurement_types = block["measurement_types"]
-            dataset_names = block["dataset_names"]
-            t2_all = block["t2"]
-
-            # Compute smoothed postfit residuals
-            H = partials
-            postfit = residuals - H @ x_smooth[k]
-            postfit_residuals_sm.append(
-                [
-                    postfit,
-                    sigmas,
-                    instruments,
-                    measurement_types,
-                    dataset_names,
-                    t2_all,
-                ]
-            )
-
-        # Store smoothed results in filter object for SolutionOD to extract
-        self.smoothed_state_deviation = x_smooth
-        self.smoothed_covariance = P_smooth  # Store as list of matrices
-        self.postfit_residuals_smooth = self._unwrap_residuals(
-            postfit_residuals_sm,
-            self.measurement_data.dataset_names,
-            epoch_attr="postfit_epochs_smooth",
-        )
+        self._store_smoothed_history(steps, smoothed, printOutput)
 
         # Return SolutionOD object (it will extract smoothed data)
         return SolutionOD(self)

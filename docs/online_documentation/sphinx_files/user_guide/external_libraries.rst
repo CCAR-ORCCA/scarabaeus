@@ -79,13 +79,6 @@ Two integrators are used in SCB:
 
 - Hypothesis: `Online documentation <https://hypothesis.readthedocs.io/en/latest/>`__
 
-----------------
-:bold:`Database`
-----------------
-
-- PyMongo: to interact with the database `Online documentation <https://pymongo.readthedocs.io/en/stable/>`__
-
-- Pandas: to interact with the database `Online documentation <https://pandas.pydata.org/docs/index.html>`__
 
 -------------------------
 :bold:`Others from ORCCA`
@@ -99,6 +92,5 @@ Two integrators are used in SCB:
 :bold:`External Software`
 -------------------------
 
-- MongoDB: to handle the database `Online documentation <https://www.mongodb.com/>`__
 
 - Visual Studio Code (VSC): code editor `Online documentation <https://code.visualstudio.com/>`__

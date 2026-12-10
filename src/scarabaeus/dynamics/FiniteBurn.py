@@ -10,15 +10,18 @@ from scarabaeus import (
     StateArray,
     Maneuver,
     CelestialBody,
+    DynamicalUtils,
 )
 from autograd.numpy.numpy_boxes import ArrayBox
 import scarabaeus.utils.NumpyWrapper as np
 import re
+import warnings
+
 
 # ------------------#
 #  Generate Units  #
 # ------------------#
-km, sec, rad, N, m, kN, kg = Units.get_units(["km", "sec", "rad", "N", "m", "kN", "kg"])
+km, sec, rad, N, m, kN, kg, unitless = Units.get_units(["km", "sec", "rad", "N", "m", "kN", "kg", "unitless"])
 
 
 # --------------------#
@@ -68,6 +71,22 @@ class FiniteBurn(DynamicModel):
         \\sin\\delta
         \\end{bmatrix}.
 
+    The angles and :math:`\\hat{\\mathbf{u}}` are in the thrust frame chosen
+    by ``frame``. In ``"inertial"`` (the default) that is ``base_frame``
+    itself. In ``"CVN"`` it is the velocity-aligned triad of
+    :meth:`~scarabaeus.DynamicalUtils.cvn` (Y along the velocity, Z along the
+    orbit normal, X completing the set), built from the state relative to the
+    propagation origin, and the direction is rotated to ``base_frame`` by the
+    CVN to inertial DCM :math:`C`:
+
+    .. math::
+
+        \\mathbf{a}(t)
+        = \\frac{k_{\\mathrm{thrust}}\\,T(t)}{m(t)}\\,C\\,\\hat{\\mathbf{u}}(t)
+
+    so ``dRA`` turns the thrust about the orbit normal and ``dDEC`` tilts it
+    out of the orbit plane.
+
     The nominal angles :math:`(\\alpha_0,\\delta_0)` are obtained in one of two
     ways:
 
@@ -88,7 +107,16 @@ class FiniteBurn(DynamicModel):
         Maneuver definition providing thrust magnitude and direction
         polynomials. Required fields are ``thrust`` and either the ``ra`` and
         ``dec`` polynomials, or the ``ux``, ``uy``, ``uz`` direction-component
-        polynomials.
+        polynomials, in the thrust frame.
+    frame : str, optional
+        Thrust frame the maneuver direction and the RA/DEC biases are given
+        in, one of :attr:`THRUST_FRAMES` matched without regard to case:
+        ``"inertial"`` (``base_frame``, the default) or ``"CVN"``.
+
+    Raises
+    ------
+    InvalidThrustFrameError
+        If ``frame`` is not one of :attr:`THRUST_FRAMES`.
 
     See Also
     --------
@@ -119,8 +147,11 @@ class FiniteBurn(DynamicModel):
     The model provides analytic partial derivatives:
     :math:`\\partial\\mathbf{a}/\\partial k_{\\mathrm{thrust}}` of shape (3, 1)
     and :math:`\\partial\\mathbf{a}/\\partial[d\\alpha,\\ d\\delta]` of shape
-    (3, 2). The acceleration is position-independent, so
-    :meth:`_compute_partial_by_position` returns zeros.
+    (3, 2). In the inertial thrust frame the acceleration does not depend on
+    the spacecraft state, so :meth:`_compute_partial_by_position` and
+    :meth:`_compute_partial_by_velocity` return zeros. In CVN the frame
+    follows the orbit, so both carry the rotation of the frame, and
+    :attr:`depends_on_velocity` asks the propagator for the velocity block.
 
     The RA/DEC bias parameterization becomes ill-conditioned near the poles
     (:math:`\\cos\\delta \\to 0`). If near-polar thrusting is expected, a local
@@ -154,6 +185,23 @@ class FiniteBurn(DynamicModel):
         a = fb.compute_acceleration(position=r_sc, current_state=current_state, epoch=t, body=sc)
     """
 
+    # Thrust frames the direction can be given in, canonical spelling.
+    THRUST_FRAMES = ("inertial", "CVN")
+
+    # ---------------#
+    # region Errors #
+    # ---------------#
+
+    class InvalidThrustFrameError(ValueError):
+        """``frame`` is not one of :attr:`FiniteBurn.THRUST_FRAMES`.
+
+        The thrust direction is given either in the propagation frame
+        (``"inertial"``) or in the velocity-aligned ``"CVN"`` triad.
+        """
+
+    # endregion Errors #
+    # ------------------#
+
     # --------------------#
     # region Constructor #
     # --------------------#
@@ -163,11 +211,21 @@ class FiniteBurn(DynamicModel):
         spacecraft: Spacecraft,
         base_frame: Frame,
         maneuver: Maneuver,
+        frame: str = "inertial",
     ):
         # take in arguments
         self.maneuver = maneuver
         self._ref_frame = base_frame
         self._spacecraft = spacecraft
+
+        frames = {name.lower(): name for name in self.THRUST_FRAMES}
+        key = str(frame).strip().lower()
+        if key not in frames:
+            raise self.InvalidThrustFrameError(
+                f"FiniteBurn frame {frame!r} is not supported; use one of "
+                f"{', '.join(self.THRUST_FRAMES)}."
+            )
+        self._frame = frames[key]
 
         # Estimable burn parameters are read from the propagated state on every
         # evaluation (see _get_param). These maps stay as an override hook for
@@ -193,6 +251,22 @@ class FiniteBurn(DynamicModel):
         Spacecraft providing the mass model used to convert thrust to acceleration.
         """
         return self._spacecraft
+
+    @property
+    def frame(self) -> str:
+        """
+        Thrust frame the maneuver direction and the RA/DEC biases are given in,
+        ``"inertial"`` or ``"CVN"``.
+        """
+        return self._frame
+
+    @property
+    def depends_on_velocity(self) -> bool:
+        """
+        True when the thrust frame is CVN, which follows the velocity, so the
+        acceleration has a non-zero velocity partial.
+        """
+        return self._frame == "CVN"
 
     @property
     def k_thrust_map(self) -> dict[int, float]:
@@ -238,8 +312,18 @@ class FiniteBurn(DynamicModel):
     def estimable_parameter_names(self) -> tuple[str, ...]:
         """
         Names of estimable parameters handled by this model.
+
+        Base names: each may carry a maneuver index (``k_thrust1``,
+        ``u_vec2``, ...). ``u_vec`` and ``dRA`` / ``dDEC`` are alternative
+        ways of estimating the pointing and do not go on the same leg (see
+        :meth:`_pointing_u_vec`).
+
+        Returns
+        -------
+        tuple of str
+            ``("k_thrust", "dRA", "dDEC", "u_vec")``.
         """
-        return ("k_thrust", "dRA", "dDEC")
+        return ("k_thrust", "dRA", "dDEC", "u_vec")
 
     # endregion => Properties  #
     # -------------------------#
@@ -471,6 +555,135 @@ class FiniteBurn(DynamicModel):
             self._radec_epoch = epoch
         return self._radec_cache
 
+    def _state_u_vec(self, current_state: dict, body: Body):
+        """
+        The burn leg's ``u_vec`` state entry for this owner, if it carries one.
+
+        Each burn leg carries its own direction state, ``u_vec`` or an indexed
+        ``u_vec1``, ``u_vec2``, ...; a leg only ever sees its own. Whether the
+        burn is pointed along it is decided by :meth:`_pointing_u_vec`.
+
+        Parameters
+        ----------
+        current_state : dict
+            The propagated state, keyed by ``(name, spice_id)``.
+        body : Body
+            Owner of the burn.
+
+        Returns
+        -------
+        numpy.ndarray or ArrayBox or None
+            ``(3,)`` direction in the thrust frame (not necessarily unit
+            length), still traced when the state is, or ``None`` when the leg
+            has no ``u_vec`` entry.
+        """
+        spice_id = getattr(body, "spice_id", None)
+        if spice_id is None:
+            return None
+        value = current_state.get(("u_vec", spice_id))
+        if value is None:
+            for key, val in current_state.items():
+                if (
+                    isinstance(key, tuple)
+                    and len(key) == 2
+                    and key[1] == spice_id
+                    and self._base_param_name(key[0]) == "u_vec"
+                ):
+                    value = val
+                    break
+        if value is None:
+            return None
+        return value.values if hasattr(value, "values") else value
+
+    def _has_pointing_bias(self, current_state: dict, body: Body) -> bool:
+        """
+        True when the burn's pointing is corrected through ``dRA`` / ``dDEC``.
+
+        That is, the state carries a ``dRA*`` or ``dDEC*`` entry for this owner,
+        or a caller pushed one into :attr:`dra_map` / :attr:`ddec_map`.
+
+        Parameters
+        ----------
+        current_state : dict
+            The propagated state, keyed by ``(name, spice_id)``.
+        body : Body
+            Owner of the burn.
+
+        Returns
+        -------
+        bool
+        """
+        spice_id = getattr(body, "spice_id", None)
+        if spice_id is None:
+            return False
+        if spice_id in self._dra_map or spice_id in self._ddec_map:
+            return True
+        return any(
+            isinstance(key, tuple)
+            and len(key) == 2
+            and key[1] == spice_id
+            and self._base_param_name(key[0]) in ("dRA", "dDEC")
+            for key in current_state
+        )
+
+    def _pointing_u_vec(self, current_state: dict, body: Body):
+        """
+        The ``u_vec`` state the burn is pointed along, or ``None``.
+
+        The pointing is resolved in this order:
+
+        1. ``dRA`` / ``dDEC`` in the state (or pushed by a caller): the
+           maneuver's ra/dec plus those biases; a ``u_vec`` state is then not
+           used for the pointing.
+        2. otherwise the leg's ``u_vec`` state, so an estimated or optimized
+           direction takes effect;
+        3. otherwise the maneuver's ra/dec.
+
+        Parameters
+        ----------
+        current_state : dict
+            The propagated state.
+        body : Body
+            Owner of the burn.
+
+        Returns
+        -------
+        numpy.ndarray or ArrayBox or None
+            The ``(3,)`` direction for case 2, ``None`` for cases 1 and 3.
+        """
+        if self._has_pointing_bias(current_state, body):
+            return None
+        return self._state_u_vec(current_state, body)
+
+    def _pointing_ra_dec(self, current_state: dict, body: Body, epoch: float):
+        """
+        Nominal thrust RA/DEC, before ``dRA`` / ``dDEC`` are added.
+
+        From the leg's ``u_vec`` state when :meth:`_pointing_u_vec` picks it,
+        otherwise from the maneuver.
+
+        Parameters
+        ----------
+        current_state : dict
+            The propagated state.
+        body : Body
+            Owner of the burn.
+        epoch : float
+            Epoch, in TDB seconds, used for the maneuver's pointing.
+
+        Returns
+        -------
+        tuple
+            ``(ra, dec)`` in radians, before ``dRA`` / ``dDEC`` are added.
+        """
+        u = self._pointing_u_vec(current_state, body)
+        if u is None:
+            return self._nominal_ra_dec(epoch)
+        u_norm = np.sqrt(u[0] ** 2 + u[1] ** 2 + u[2] ** 2)
+        if not isinstance(u_norm, np.autograd_types) and u_norm == 0:
+            raise ValueError("FiniteBurn: u_vec state has zero norm; cannot derive RA/DEC.")
+        return np.arctan2(u[1], u[0]), np.arcsin(u[2] / u_norm)
+
     def _thrust_at(self, epoch: float) -> ArrayWUnits:
         """
         Nominal thrust magnitude at ``epoch``, memoized per epoch.
@@ -494,6 +707,68 @@ class FiniteBurn(DynamicModel):
             self._thrust_cache = self._evaluate_polynomial(self.maneuver.thrust, epoch)
             self._thrust_epoch = epoch
         return self._thrust_cache
+
+    def _thrust_dcm(
+        self, position, current_state: dict, body: Body, derivatives: bool = False
+    ) -> tuple:
+        """
+        Thrust frame to ``base_frame`` rotation and, optionally, its derivatives.
+
+        Parameters
+        ----------
+        position : numpy.ndarray or ArrayBox
+            ``(3,)`` position relative to the propagation origin, km.
+        current_state : dict
+            The propagated state, from which the velocity is read in CVN.
+        body : Body
+            The spacecraft.
+        derivatives : bool, optional
+            Also return the derivatives. Defaults to ``False``.
+
+        Returns
+        -------
+        tuple
+            ``(C, D_r, D_v)`` as returned by
+            :meth:`~scarabaeus.DynamicalUtils.cvn`. In the inertial frame ``C``
+            is the identity and ``D_r`` and ``D_v`` are ``None``.
+        """
+        if self._frame != "CVN":
+            return np.eye(3), None, None
+        velocity = DynamicalUtils.velocity_from_state(current_state, body)
+        return DynamicalUtils.cvn(position, velocity, derivatives=derivatives)
+
+    def _thrust_acceleration_in_frame(
+        self, current_state: dict, epoch: float, body: Body
+    ) -> ArrayWUnits:
+        """
+        Burn acceleration expressed in the thrust frame, before rotation.
+
+        Parameters
+        ----------
+        current_state : dict
+            The propagated state, from which ``k_thrust``, ``dRA`` and ``dDEC``
+            are read.
+        epoch : float
+            Epoch at which the thrust, mass and nominal angles are evaluated, in
+            TDB seconds.
+        body : Body
+            Owner of the burn parameters.
+
+        Returns
+        -------
+        ArrayWUnits
+            ``(3,)`` acceleration in the thrust frame, km/s^2.
+        """
+        T = self._thrust_at(epoch)
+        m_sc = self._spacecraft.mass(epoch)
+        T_over_m = (T / m_sc).convert_to(km / sec**2)  # km/s^2
+        k_thrust, dRA, dDEC = (
+            DynamicalUtils._raw(self._get_param(current_state, body, name, default))
+            for name, default in (("k_thrust", 1.0), ("dRA", 0.0), ("dDEC", 0.0))
+        )
+        ra0, dec0 = self._pointing_ra_dec(current_state, body, epoch)
+        u_hat = DynamicalUtils._raw(self._u_hat_from_ra_dec(ra0 + dRA, dec0 + dDEC))
+        return T_over_m * ArrayWUnits(k_thrust * u_hat, unitless)
 
     def _compute_nominal_ra_dec(self, epoch: float) -> tuple[float, float]:
         """
@@ -522,9 +797,18 @@ class FiniteBurn(DynamicModel):
             RA/DEC cannot be defined.
         """
         if hasattr(self.maneuver, "ra") and hasattr(self.maneuver, "dec"):
-            ra0 = self._evaluate_polynomial(self.maneuver.ra, epoch).values
-            dec0 = self._evaluate_polynomial(self.maneuver.dec, epoch).values
-            return ra0, dec0
+            if self.maneuver.ra is None or self.maneuver.dec is None:
+                pass
+            else:
+                ra_awu  = self._evaluate_polynomial(self.maneuver.ra,  epoch)
+                dec_awu = self._evaluate_polynomial(self.maneuver.dec, epoch)
+                ra0  = float(ra_awu.values)
+                dec0 = float(dec_awu.values)
+                ra_unit = str(ra_awu.units[0] if isinstance(ra_awu.units, (list, np.ndarray)) else ra_awu.units)
+                if 'deg' in ra_unit:
+                    ra0  = np.radians(ra0)
+                    dec0 = np.radians(dec0)
+                return ra0, dec0
 
         # fallback: derive from ux,uy,uz
         ux = float(self._evaluate_polynomial(self.maneuver.ux, epoch).values)
@@ -580,12 +864,13 @@ class FiniteBurn(DynamicModel):
         - dDEC: declination offset (default 0.0 rad)
 
         The thrust direction is specified in RA/DEC coordinates and combined with
-        the nominal thrust direction to obtain the final acceleration vector.
+        the nominal thrust direction to obtain the final acceleration vector, in
+        the thrust frame; a CVN direction is then rotated to ``base_frame``.
         """
 
         # thrust magnitude
-        T = self._thrust_at(epoch)  # N
-        m_sc = self._spacecraft.mass(epoch)  # kg
+        T = self._thrust_at(epoch)  # force
+        m_sc = self._spacecraft.mass(epoch)  # mass
 
         # estimable params (Cannonball-style)
         k_thrust = self._get_param(
@@ -594,13 +879,17 @@ class FiniteBurn(DynamicModel):
         dRA = self._get_param(current_state, body, "dRA", default=0.0)  # rad
         dDEC = self._get_param(current_state, body, "dDEC", default=0.0)  # rad
 
-        ra0, dec0 = self._nominal_ra_dec(epoch)
+        ra0, dec0 = self._pointing_ra_dec(current_state, body, epoch)
         ra = ra0 + dRA
         dec = dec0 + dDEC
 
         u_hat = self._u_hat_from_ra_dec(ra, dec)
+        if self._frame == "CVN":
+            dcm, _, _ = self._thrust_dcm(position, current_state, body)
+            u_hat = dcm @ u_hat
 
-        a_norm = (k_thrust * T.values) / m_sc.values  # kN/kg = km/s^2
+        a_norm = k_thrust * (T / m_sc).convert_to(km / sec**2).values  # km/s^2
+
         return a_norm * u_hat  # km/s^2
 
     def _compute_partial_by_position(
@@ -609,27 +898,78 @@ class FiniteBurn(DynamicModel):
         """
         Compute the partial of the burn acceleration with respect to position.
 
-        Finite-burn thrust does not depend on spacecraft position, so this
-        partial is identically zero.
+        In the inertial thrust frame the thrust does not depend on the
+        spacecraft position, so this partial is zero. In CVN the orbit normal
+        moves with the position, so with :math:`\\mathbf{a}_c` the acceleration
+        in the thrust frame
+
+        .. math::
+
+            \\frac{\\partial\\mathbf{a}}{\\partial\\mathbf{r}}
+            = \\sum_j a_{c,j}\\,\\frac{\\partial C_{:,j}}{\\partial\\mathbf{r}}
 
         Parameters
         ----------
         position : np.ndarray
-            Current position vector (3,) in km. Unused.
+            Current position vector (3,) in km, relative to the propagation
+            origin.
         current_state : dict
-            Current state parameters. Unused.
+            The propagated state, from which the velocity and the burn
+            parameters are read.
         epoch : float
-            Current epoch in TDB seconds. Unused.
+            Current epoch in TDB seconds.
         body : object
-            Target body. Unused.
+            Target body.
 
         Returns
         -------
         np.ndarray
-            (3, 3) zero matrix.
+            (3, 3) Jacobian, in 1/s^2.
         """
+        if self._frame != "CVN":
+            return np.zeros((3, 3))
+        _, D_r, _ = self._thrust_dcm(position, current_state, body, derivatives=True)
+        return DynamicalUtils.body_vector_jacobian(
+            self._thrust_acceleration_in_frame(current_state, epoch, body).values, D_r
+        )
 
-        return np.zeros((3, 3))
+    def _compute_partial_by_velocity(
+        self, position, current_state, epoch, body
+    ) -> np.ndarray:
+        """
+        Compute the partial of the burn acceleration with respect to velocity.
+
+        Non-zero only in CVN, where the thrust frame follows the velocity:
+
+        .. math::
+
+            \\frac{\\partial\\mathbf{a}}{\\partial\\mathbf{v}}
+            = \\sum_j a_{c,j}\\,\\frac{\\partial C_{:,j}}{\\partial\\mathbf{v}}
+
+        Parameters
+        ----------
+        position : np.ndarray
+            Current position vector (3,) in km, relative to the propagation
+            origin.
+        current_state : dict
+            The propagated state, from which the velocity and the burn
+            parameters are read.
+        epoch : float
+            Current epoch in TDB seconds.
+        body : object
+            Target body.
+
+        Returns
+        -------
+        np.ndarray
+            (3, 3) Jacobian, in 1/s.
+        """
+        if self._frame != "CVN":
+            return np.zeros((3, 3))
+        _, _, D_v = self._thrust_dcm(position, current_state, body, derivatives=True)
+        return DynamicalUtils.body_vector_jacobian(
+            self._thrust_acceleration_in_frame(current_state, epoch, body).values, D_v
+        )
 
     def _compute_partial_by_k_thrust(
         self,
@@ -664,15 +1004,17 @@ class FiniteBurn(DynamicModel):
         np.ndarray
             (3, 1) partial, in km/s^2.
         """
-        T = float(self._thrust_at(epoch).values)  # kN
-        m_sc = float(self._spacecraft.mass(epoch).values)
+        T = self._thrust_at(epoch)
+        m_sc = self._spacecraft.mass(epoch)
+        T_over_m = float((T / m_sc).convert_to(km / sec**2).values)  # km/s^2
 
-        ra0, dec0 = self._nominal_ra_dec(epoch)
+        ra0, dec0 = self._pointing_ra_dec(current_state, body, epoch)
         dRA = self._get_param(current_state, body, "dRA", default=0.0)
         dDEC = self._get_param(current_state, body, "dDEC", default=0.0)
 
         u_hat = self._u_hat_from_ra_dec(ra0 + dRA, dec0 + dDEC)
-        return ((T / m_sc) * u_hat).reshape(3, 1)
+        dcm, _, _ = self._thrust_dcm(position, current_state, body)
+        return (T_over_m * (dcm @ u_hat)).reshape(3, 1)
 
     def _compute_partial_by_ra_dec_bias(
         self,
@@ -715,24 +1057,26 @@ class FiniteBurn(DynamicModel):
             respect to ``dRA``, the second with respect to ``dDEC``.
         """
 
-        T = float(self._thrust_at(epoch).values)  # kN
-        m_sc = float(self._spacecraft.mass(epoch).values)
+        T = self._thrust_at(epoch)
+        m_sc = self._spacecraft.mass(epoch)
+        T_over_m = float((T / m_sc).convert_to(km / sec**2).values)  # km/s^2
 
         k_thrust = self._get_param(current_state, body, "k_thrust", default=1.0)
         dRA = self._get_param(current_state, body, "dRA", default=0.0)
         dDEC = self._get_param(current_state, body, "dDEC", default=0.0)
 
-        ra0, dec0 = self._nominal_ra_dec(epoch)
+        ra0, dec0 = self._pointing_ra_dec(current_state, body, epoch)
         ra = ra0 + dRA
         dec = dec0 + dDEC
 
-        a_scale = k_thrust * T / m_sc
+        a_scale = k_thrust * T_over_m
 
         du_dra = self._d_u_hat_d_ra(ra, dec)
         du_ddec = self._d_u_hat_d_dec(ra, dec)
 
         J = a_scale * np.column_stack([du_dra, du_ddec])  # (3,2)
-        return J
+        dcm, _, _ = self._thrust_dcm(position, current_state, body)
+        return dcm @ J
 
     # Keep your existing ones if you still use them elsewhere:
     def _compute_partial_by_thrust(
@@ -767,14 +1111,17 @@ class FiniteBurn(DynamicModel):
             (3,) partial, in km/s^2 per kN (that is, 1/kg).
         """
 
-        ra0, dec0 = self._nominal_ra_dec(epoch)
+        ra0, dec0 = self._pointing_ra_dec(current_state, body, epoch)
         dRA = self._get_param(current_state, body, "dRA", default=0.0)
         dDEC = self._get_param(current_state, body, "dDEC", default=0.0)
         u_hat = self._u_hat_from_ra_dec(ra0 + dRA, dec0 + dDEC)
 
-        m_sc = float(self._spacecraft.mass(epoch).values)
+        m_sc = self._spacecraft.mass(epoch)
+        # acceleration from 1 kN of thrust, i.e. km/s^2 per kN
+        per_kN = float((ArrayWUnits(1.0, kN) / m_sc).convert_to(km / sec**2).values)
         k_thrust = self._get_param(current_state, body, "k_thrust", default=1.0)
-        return (k_thrust / m_sc) * u_hat  # kN/kg = km/s^2, (3,)
+        dcm, _, _ = self._thrust_dcm(position, current_state, body)
+        return (k_thrust * per_kN) * (dcm @ u_hat)  # km/s^2 per kN, (3,)
 
     def _compute_partial_by_direction(
         self, position, current_state, epoch, body
@@ -785,7 +1132,8 @@ class FiniteBurn(DynamicModel):
 
         Treating the three components of :math:`\\hat{\\mathbf{u}}` as independent
         gives :math:`\\partial\\mathbf{a}/\\partial\\hat{\\mathbf{u}} =
-        (k_{\\mathrm{thrust}}\\,T/m)\\,\\mathbf{I}_3`.
+        (k_{\\mathrm{thrust}}\\,T/m)\\,C`, with :math:`C` the identity in the
+        inertial thrust frame and the CVN to inertial DCM in CVN.
 
         Parameters
         ----------
@@ -801,10 +1149,132 @@ class FiniteBurn(DynamicModel):
         Returns
         -------
         np.ndarray
-            (3, 3) diagonal matrix, in km/s^2.
+            (3, 3) matrix, in km/s^2.
         """
-        T = float(self._thrust_at(epoch).values)
-        m_sc = float(self._spacecraft.mass(epoch).values)
+        T = self._thrust_at(epoch)
+        m_sc = self._spacecraft.mass(epoch)
+        T_over_m = float((T / m_sc).convert_to(km / sec**2).values)  # km/s^2
         k_thrust = self._get_param(current_state, body, "k_thrust", default=1.0)
-        a_norm = (k_thrust * T) / m_sc
-        return a_norm * np.eye(3)
+        a_norm = k_thrust * T_over_m
+        dcm, _, _ = self._thrust_dcm(position, current_state, body)
+        return a_norm * dcm
+
+    def compute_partial_by_u_vec(
+        self, position: ArrayWUnits, current_state: dict, epoch: float, body: Body
+    ) -> ArrayWUnits:
+        """
+        Computes the partial derivative of the acceleration with respect to the control vector u = [ux, uy, uz].
+
+        Parameters
+        ----------
+        position : ArrayWUnits
+            Current position vector, used only by the CVN thrust frame.
+        current_state : dict
+            Current state parameters, used for ``k_thrust``, ``dRA`` and ``dDEC``
+            (and the velocity, in CVN).
+        epoch : float
+            Epoch at which to evaluate thrust, mass and direction.
+        body : Body
+            Body used for parameter lookup.
+
+        Returns
+        -------
+        ArrayWUnits
+            (3, 3) partial of the acceleration with respect to u, in km/s^2.
+
+        Notes
+        -----
+        The thrust acts along the unit vector u_hat = u / |u|, so only the part
+        of a change in u perpendicular to u_hat rotates the acceleration; a
+        change along u_hat only rescales u and leaves the acceleration unchanged:
+
+            da/du = (k_thrust * T / m) * C (I - u_hat u_hat^T) / |u|
+
+        u is the direction the burn's nominal pointing is taken from (see
+        :meth:`_pointing_u_vec`): the leg's ``u_vec`` state when the burn is
+        pointed along it, otherwise the maneuver's (ux, uy, uz) at ``epoch``.
+        In the second case, which includes every burn carrying ``dRA`` /
+        ``dDEC``, this is the sensitivity to the maneuver's direction, which is
+        what the optimizer's direction partials need; the ``u_vec`` state then
+        does not move the burn, so the OD filters refuse to estimate or
+        consider it (``FilterOD.UnusedBurnDirectionError``). u_hat is the
+        same direction ``compute_acceleration`` uses, in the thrust frame. C
+        rotates the thrust frame to ``base_frame``, as in
+        ``compute_acceleration``: the identity in the inertial frame, the CVN
+        to inertial DCM in CVN (see :meth:`_thrust_dcm`).
+
+        With nonzero ``dRA`` / ``dDEC`` the burn points along u's angles plus
+        the biases, so the partial is the chain rule through those angles,
+
+            da/du = (k_thrust * T / m) * C [du_hat/dra, du_hat/ddec] [dra/du; ddec/du]
+
+        which reduces to the projector form above when both biases are zero.
+        """
+        T = self._thrust_at(epoch)
+        m_sc = self._spacecraft.mass(epoch)
+        T_over_m = float((T / m_sc).convert_to(km / sec**2).values)  # km/s^2
+        k_thrust = self._get_param(current_state, body, "k_thrust", default=1.0)
+
+        ra0, dec0 = self._pointing_ra_dec(current_state, body, epoch)
+        dRA = self._get_param(current_state, body, "dRA", default=0.0)
+        dDEC = self._get_param(current_state, body, "dDEC", default=0.0)
+
+        # u: the u_vec state the burn is pointed along, else the maneuver's (ux, uy, uz)
+        u = self._pointing_u_vec(current_state, body)
+        if u is None:
+            u = [
+                float(self._evaluate_polynomial(self.maneuver.ux, epoch).values),
+                float(self._evaluate_polynomial(self.maneuver.uy, epoch).values),
+                float(self._evaluate_polynomial(self.maneuver.uz, epoch).values),
+            ]
+        u = np.asarray(u, dtype=float).reshape(3)
+        u_norm = float(np.linalg.norm(u))
+        if u_norm == 0:
+            u_norm = 1.0
+
+        if dRA == 0 and dDEC == 0:
+            # only the part of du perpendicular to u_hat turns the burn
+            u_hat = self._u_hat_from_ra_dec(ra0, dec0)
+            du_hat_du = (np.eye(3) - np.outer(u_hat, u_hat)) / u_norm
+        else:
+            # u_hat(ra(u) + dRA, dec(u) + dDEC): chain rule through the angles
+            ra, dec = ra0 + dRA, dec0 + dDEC
+            rho2 = u[0] ** 2 + u[1] ** 2
+            dra_du = np.array([-u[1], u[0], 0.0]) / rho2
+            ddec_du = (np.array([0.0, 0.0, u_norm**2]) - u[2] * u) / (u_norm**2 * np.sqrt(rho2))
+            du_hat_du = np.outer(self._d_u_hat_d_ra(ra, dec), dra_du) + np.outer(
+                self._d_u_hat_d_dec(ra, dec), ddec_du
+            )
+
+        # Thrust frame to base_frame, as compute_acceleration rotates u_hat
+        dcm, _, _ = self._thrust_dcm(getattr(position, "values", position), current_state, body)
+
+        a_norm = k_thrust * T_over_m  # km/s^2
+        partials = a_norm * dcm @ du_hat_du
+        return ArrayWUnits(partials, km / sec**2)
+
+    def compute_acceleration_u_vec(
+        self, position: ArrayWUnits, current_state: dict, epoch: float, body: Body
+    ) -> ArrayWUnits:
+        """
+        Computes the time derivative of the control vector u = [ux, uy, uz] (u_vec_dot).
+
+        The leg's ``u_vec`` state follows the maneuver's nominal pointing: its
+        rate is the rate of the nominal unit direction, so a burn whose pointing
+        changes with time keeps it when the acceleration reads ``u_vec`` from
+        the state, and a constant pointing gives exactly zero. Explicit
+        ``ux_dot`` / ``uy_dot`` / ``uz_dot`` polynomials on the maneuver are
+        used when present.
+        """
+        if all(hasattr(self.maneuver, n) for n in ("ux_dot", "uy_dot", "uz_dot")):
+            ux_dot = self._evaluate_polynomial(self.maneuver.ux_dot, epoch)
+            uy_dot = self._evaluate_polynomial(self.maneuver.uy_dot, epoch)
+            uz_dot = self._evaluate_polynomial(self.maneuver.uz_dot, epoch)
+            u_vec_dot = np.array([ux_dot.values, uy_dot.values, uz_dot.values])
+            return ArrayWUnits(u_vec_dot, sec**-1)
+
+        # central difference of the nominal unit direction, 1 s either side
+        h = 1.0
+        u_plus = self._u_hat_from_ra_dec(*self._compute_nominal_ra_dec(epoch + h))
+        u_minus = self._u_hat_from_ra_dec(*self._compute_nominal_ra_dec(epoch - h))
+        return ArrayWUnits((u_plus - u_minus) / (2.0 * h), sec**-1)

@@ -565,12 +565,39 @@ class CustomFilter(FilterOD):
             state=StateDefinition.from_components(components),
         )
 
+        reference_propagator = self.propagator
+        tspan = epochs if epochs is not None else reference_propagator.tspan
+
+        # n_densifier only resamples the grid DOP853 picks for a (t0, tf) span.
+        # Elsewhere it does not apply, and naming it would make the Propagator
+        # raise, so it is carried over only where it takes effect.
+        densified = (
+            isinstance(tspan, tuple) and reference_propagator.integrator == "DOP853"
+        )
+
         return Propagator(
-            primary_body=self.propagator.primary_body,
+            primary_body=reference_propagator.primary_body,
             state_vector=state_vector,
-            tspan=epochs if epochs is not None else self.propagator.tspan,
-            force_models=self.propagator.force_models,
+            tspan=tspan,
+            force_models=reference_propagator.force_models,
+            # Integrated exactly as the reference is: same frame, tolerances,
+            # integrator, output grid, mass flow, direction and stop event. The
+            # original-frame conversion is left off, since predict() and
+            # predict_measurements() read only the base-frame solution.
+            base_frame=reference_propagator.base_frame,
+            atol=reference_propagator.atol,
+            rtol=reference_propagator.rtol,
+            max_step=reference_propagator.max_step,
+            integrator=reference_propagator.integrator,
+            n_densifier=reference_propagator.n_densifier if densified else None,
+            look_event=reference_propagator.look_event,
+            mass_is_variable=reference_propagator.mass_is_variable,
+            backward=reference_propagator.backward,
             propagate_STM=False,
+            # Integrated in the reference propagator's coordinates: dropping its
+            # centers would integrate a relative orbit about the origin instead,
+            # at the precision the centers exist to recover.
+            integration_centers=reference_propagator.integration_centers,
             # The force models are shared, not copied: an initialized model holds
             # a Rust ephemeris cache that cannot be deep-copied. They are re-bound
             # to this state, so the reference propagator must be re-initialised

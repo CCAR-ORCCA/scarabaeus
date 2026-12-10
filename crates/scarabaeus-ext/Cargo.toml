@@ -1,0 +1,17 @@
+[package]
+name = "scarabaeus-ext"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_scarabaeus"
+crate-type = ["cdylib", "rlib"]
+test = false
+
+[dependencies]
+scarabaeus-core = { path = "../scarabaeus-core" }
+pyo3 = "0.22"
+numpy = "0.22"
+
+[features]
+extension-module = ["pyo3/extension-module"]

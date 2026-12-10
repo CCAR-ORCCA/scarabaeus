@@ -26,9 +26,8 @@ existing functionality does not cover it.
 
 ### 1. Set up a development environment
 
-Fork the [GitHub repository](https://github.com/CCAR-ORCCA/scarabaeus), then follow the
-[Developer Installation](docs/online_documentation/sphinx_files/user_guide/install.rst)
-instructions on your fork (clone → venv → `pip install -e . --group dev` → `maturin develop` → `pre-commit install`).
+Follow the [Developer Installation](docs/online_documentation/sphinx_files/user_guide/install.rst)
+instructions (clone → venv → IPOPT library → `pip install -e ".[ipopt]" --group dev` → `maturin develop` → `pre-commit install`).
 
 For a complete guide see [DEVELOPMENT.md](DEVELOPMENT.md).
 

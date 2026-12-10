@@ -172,75 +172,6 @@ class OceanLoadingInfo:
         ascending powers of TT Julian centuries from J2000.
     """
 
-# DSN frequency-band dataclass
-@dataclass(frozen=True)
-class DSNBand:
-    """ The band-dependent numbers a two-way radiometric observable needs.
-
-        One of these per DSN frequency band. Collected here so the turnaround
-        ratio and range-unit scale are defined once per band rather than as
-        literals in each measurement model.
-
-        Attributes
-        ----------
-        name : str
-            Band letter, ``'X'`` or ``'S'``.
-        uplink_multiplier : int
-            Multiple of the DSN reference frequency the uplink carrier sits at:
-            749 for X band, 221 for S band.
-        downlink_multiplier : int
-            Same for the downlink: 880 for X band, 240 for S band.
-        turnaround_num, turnaround_den : int
-            The transponder turnaround ratio :math:`M_2 = f_{down}/f_{up}` as a
-            fraction, 880/749 for X-up/X-down and 240/221 for S-up/S-down. Kept
-            as two integers because that is how the tracking files carry it and
-            because the ratio is exact.
-        exciter_scalar_num, exciter_scalar_den : float
-            The exciter scalars a tracking file carries, from which the range
-            unit follows as ``((den / num) / 16) ** -1``. That works out to
-            ``uplink_multiplier_S / (2 * uplink_multiplier)``, i.e. 221/1498 for
-            X band and 1/2 for S band, so that the range unit is the same
-            physical quantity in either band: the product of the range unit and
-            the uplink frequency is band-invariant at 1.055181 GHz.
-        ru_reference_frequency : ArrayWUnits
-            Reference frequency used to convert a spacecraft transponder delay
-            from range units to seconds, as ``delay_RU / (range_unit *
-            ru_reference_frequency)`` [1/s].
-
-            This is NOT the uplink frequency, and substituting the uplink
-            frequency is measurably wrong: doing so makes the delay 18% longer,
-            1.4 km of two-way range, and drives the sequential-ranging residuals
-            on real tracking data from 55-206 RU up to 2330-2694 RU. The X-band
-            value is the one the models used as a literal and is what fits the
-            data; why a downlink-scale reference is the right one here is an
-            open question, and the S-band entry simply scales it by the
-            downlink multipliers, 240/880, so it is unverified against data.
-        uplink_frequency : ArrayWUnits
-            Representative uplink carrier frequency [1/s]. The two defaults are
-            one band apart in the same channel, 7.1523135969977 GHz for X band
-            and 2.110362223 GHz for S band, their ratio being exactly
-            749/221. A real pass carries its own, so this only seeds simulated
-            auxiliary data.
-    """
-    name: str
-    uplink_multiplier: int
-    downlink_multiplier: int
-    turnaround_num: int
-    turnaround_den: int
-    exciter_scalar_num: float
-    exciter_scalar_den: float
-    uplink_frequency: ArrayWUnits
-    ru_reference_frequency: ArrayWUnits
-
-    @property
-    def range_unit(self) -> float:
-        """ The range unit implied by the exciter scalars, ``RU``.
-
-            One range unit of observed count corresponds to a round-trip phase
-            of this many cycles of the uplink carrier.
-        """
-        return ((self.exciter_scalar_den / self.exciter_scalar_num) / 16) ** -1
-
 
 #----------------------#
 # Define all constants #
@@ -482,121 +413,6 @@ class Constants:
             Technical Note 36, eq. 5.32.
     """
     # endregion Solid tide
-    # region Radiometric
-    DSN_BANDS = {
-        "X": DSNBand(name                 = 'X',
-                     uplink_multiplier    = 749,
-                     downlink_multiplier  = 880,
-                     turnaround_num       = 880,
-                     turnaround_den       = 749,
-                     exciter_scalar_num   = 221.0,
-                     exciter_scalar_den   = 23968.0,
-                     uplink_frequency     = ArrayWUnits(7.1523135969977e09, 1 / sec),
-                     ru_reference_frequency = ArrayWUnits(8445.767679e06, 1 / sec)),
-        "S": DSNBand(name                 = 'S',
-                     uplink_multiplier    = 221,
-                     downlink_multiplier  = 240,
-                     turnaround_num       = 240,
-                     turnaround_den       = 221,
-                     exciter_scalar_num   = 221.0,
-                     exciter_scalar_den   = 7072.0,
-                     uplink_frequency     = ArrayWUnits(2.110362223e09, 1 / sec),
-                     ru_reference_frequency = ArrayWUnits(8445.767679e06 * 240 / 880, 1 / sec)),
-    }
-    """ DSN frequency-band parameters, keyed by band letter, each a
-        :class:`~scarabaeus.utils.Constants.DSNBand`.
-
-        Supported bands are ``'X'`` and ``'S'``. ``'X'`` holds the values the
-        measurement models used as literals before they were collected here, so
-        it is the default everywhere and reproduces the previous numbers exactly.
-
-        .. [1] Moyer, T. D., Formulation for Observed and Computed Values of Deep
-            Space Network Data Types for Navigation, JPL Publication 00-7,
-            Monograph 2, Deep Space Communications and Navigation Series,
-            Chapter 13.
-        .. [2] DSN Telecommunications Link Design Handbook, 810-005, Module 201,
-            Frequency and Channel Assignments.
-    """
-
-    RANGE_MODULO_DEFAULT = 1073741824
-    """ Default sequential-ranging code modulo, :math:`2^{30}`.
-
-        The observable wraps at this count, so a range change larger than the
-        modulo is ambiguous. Carried per observation in the auxiliary data
-        because a pass may use a shorter code.
-    """
-
-    RAMP_RATE_DEFAULT = ArrayWUnits(0.2826, 1 / sec**2)
-    """ Default uplink frequency ramp rate used when simulating a ramp table.
-
-        A representative DSN ramp slope, not a physical constant: real passes
-        carry their measured rate in the ramp table.
-    """
-
-    RAMP_MARGIN_DEFAULT = ArrayWUnits(3600.0, sec)
-    """ Default span a simulated ramp table extends before the first and after
-        the last observation.
-
-        The uplink transmit time precedes the first tag by the round-trip light
-        time, so a table that starts at the first tag raises
-        :class:`~scarabaeus.measurements.RampTableManager.RampTableManager.RampCoverageError`.
-        One hour clears a spacecraft out to the asteroid belt.
-    """
-
-    RAMP_ENTRIES_DEFAULT = 12
-    """ Default number of entries of a simulated ramp table. """
-
-    RAMP_TYPE_DEFAULT = 1
-    """ Default ramp type of a simulated ramp table, the SFDU 9 ``ramp_type``
-        code of a ramped segment.
-    """
-
-    DOPPLER_COUNT_INTERVAL_DEFAULT = ArrayWUnits(60.0, sec)
-    """ Default Doppler count interval, :math:`T_c`.
-
-        The count time of simulated Doppler and the bin width
-        ``compress_doppler_to_60s`` compresses real Doppler to.
-    """
-
-    TRANSPONDER_DELAY_DEFAULT = 1.0e-5
-    """ Default spacecraft transponder delay [RU] of simulated auxiliary data.
-
-        Representative, not physical: real passes carry the calibrated delay.
-    """
-
-    RCV_TIME_TAG_DELAY_DEFAULT = ArrayWUnits(8.0e-4, sec)
-    """ Default receive time-tag delay of simulated auxiliary data.
-
-        Representative, not physical: real passes carry the station value.
-    """
-
-    UL_STATION_CAL_DEFAULT = 5000.0
-    """ Default uplink station calibration [RU] of simulated auxiliary data.
-
-        Representative, not physical: real passes carry the station value.
-    """
-
-    DL_STATION_CAL_DEFAULT = 850000.0
-    """ Default downlink station calibration [RU] of simulated auxiliary data.
-
-        Representative, not physical: real passes carry the station value.
-    """
-
-    RANGING_TYPE_DEFAULT = 0
-    """ Default SFDU 7 ``rng_type`` code of simulated sequential ranging. """
-
-    RANGING_VERSION_DEFAULT = 2
-    """ Default SFDU 7 ``version_num`` of simulated sequential ranging. """
-
-    SOLAR_CORONA_DELAY_COEFF = 1.3446e-19
-    """ Coefficient of the solar-corona group delay, in us GHz^2 m^2:
-        delay [us] = ``SOLAR_CORONA_DELAY_COEFF`` * STEC [electrons/m^2] / f^2 [GHz^2].
-
-        .. [1] Ho, C. M. (2010). 106, Rev. B, Solar Corona and Solar Wind
-            Effects. DSN Telecommunications Link Design Handbook, Eq. (1).
-    """
-    # endregion Radiometric
-
     # region Unit conversions
     km_to_m = float(ArrayWUnits(1.0, km).convert_to(m).values)
     """ Metres per kilometre.
@@ -632,39 +448,15 @@ class Constants:
 
     # endregion Unit conversions
 
-    # region Measurement processing
-    SCHEDULE_EDGE_TOLERANCE = ArrayWUnits(0.01, sec)
-    """ Slack when deciding whether a scheduled grid point reaches the end of
-        the schedule, a UTC midnight or an hour-of-day bound.
+    # region Frame checks
+    fixed_frame_sample_ets = (0.0, 315576000.0)
+    """ Epochs (TDB seconds past J2000) at which two frames are compared.
 
-        A grid at a fixed TDB cadence drifts against the UTC calendar by the
-        TDB-UTC periodic terms (< 2 ms), on top of the ET float rounding.
+        :meth:`~scarabaeus.SpiceManager.frames_fixed_relative` decides whether
+        two frames' axes are fixed relative to each other from their state
+        transformation at these epochs: J2000 and 2010 Jan 1, ten years apart.
     """
-
-    PASS_GAP_DEFAULT = ArrayWUnits(21600.0, sec)
-    """ Default gap that splits measurements into passes for the Huber/MAD
-        outlier filter of
-        :class:`~scarabaeus.orbitDetermination.MeasurementEditing.MeasurementEditing`.
-
-        Longer than any gap inside one tracking pass: over a 6.2 h pass the
-        ranging has a median gap of 523 s and a largest one of 3300 s, the
-        Doppler 60 s and 2498 s. A 300 s gap would cut that pass into 38
-        pieces.
-    """
-
-    PASS_MIN_POINTS_DEFAULT = 5
-    """ Fewest points a pass segment may have before the Huber/MAD filter
-        merges it into its neighbour rather than detrending it on its own: a
-        fit to a near-empty segment absorbs the outliers it should flag.
-    """
-
-    ISOLATION_FOREST_MIN_POINTS = 8
-    """ Fewest active, finite points the isolation-forest outlier filter runs
-        on. Below this it flags only the non-finite points.
-    """
-
-
-    # endregion Measurement processing
+    # endregion Frame checks
 
     # region Major Planets
     SUN = PCInfo(name              = 'Sun',
@@ -958,6 +750,38 @@ class Constants:
             Values of Deep Space Network Data Types for Navigation. JPL Publication
             00-7, Monograph 2, Deep Space Communications and Navigation Series,
             Eq. 8-55.
+    """
+
+    ET_TAI_BODIES = (
+        (str(JUPITER.barycenter_id), JUPITER.GM_barycenter),
+        (str(SATURN.barycenter_id), SATURN.GM_barycenter),
+    )
+    """ Default bodies of the Jupiter and Saturn terms of the ET-TAI series, as
+        ``(spice_id, GM)`` pairs.
+
+        Each pair adds
+        :math:`\\frac{1}{c^2} \\frac{\\mu_b}{\\mu_S + \\mu_b} \\dot{\\mathbf{R}}_b^S \\cdot \\mathbf{R}_b^S`
+        to ET - TAI, with :math:`\\mathbf{R}_b^S` the heliocentric state of the
+        body [1]_. The term stands for the Sun's motion about the solar-system
+        barycentre caused by the body.
+
+        Jupiter and Saturn are taken at their system barycentres with the system
+        GM, so that only the planetary ephemeris is needed, not the satellite
+        kernels. The planet centres (``"599"`` and ``"699"`` with
+        :attr:`JUPITER` and :attr:`SATURN` ``GM``) are the other choice, and
+        what the series used before. Between 2015 and 2035 the two choices differ
+        in ET - TAI by at most 26 ns, mostly Jupiter. The difference changes by
+        up to 4.3e-13 s per second, so the round-trip light time moves by up to
+        1.5 ns per hour of round trip, 0.46 m of round-trip path. Against the
+        Fairhead-Bretagnon TDB - TT series, the centres add 3 to 7 ns lines
+        at the synodic periods of Io, Europa, Ganymede, Callisto and Titan,
+        the planet's motion about its own system barycentre. The barycentres
+        leave those lines below 1.6 ns.
+
+        .. [1] Moyer, T.D. (2000). Formulation for Observed and Computed
+            Values of Deep Space Network Data Types for Navigation. JPL Publication
+            00-7, Monograph 2, Deep Space Communications and Navigation Series,
+            Eq. 2-26.
     """
 
     # endregion Light-time

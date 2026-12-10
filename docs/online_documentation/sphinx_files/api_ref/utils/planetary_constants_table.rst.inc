@@ -8,30 +8,12 @@ Physical Constants
    * - Name
      - Value
      - Units
-   * - ``DOPPLER_COUNT_INTERVAL_DEFAULT``
-     - 60.0
-     - sec
    * - ``G``
      - 6.6743e-20
      - km^3/(kg*sec^2)
    * - ``L_tilde_GR``
      - 1.480827e-08
      - unitless
-   * - ``PASS_GAP_DEFAULT``
-     - 21600.0
-     - sec
-   * - ``RAMP_MARGIN_DEFAULT``
-     - 3600.0
-     - sec
-   * - ``RAMP_RATE_DEFAULT``
-     - 0.2826
-     - sec^-2
-   * - ``RCV_TIME_TAG_DELAY_DEFAULT``
-     - 0.0008
-     - sec
-   * - ``SCHEDULE_EDGE_TOLERANCE``
-     - 0.01
-     - sec
    * - ``Stefan_Boltzmann``
      - 5.670374419e-08
      - kg/sec^3

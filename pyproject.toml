@@ -6,7 +6,7 @@ build-backend = "maturin"
 
 [project]
 name = "scarabaeus"
-version = "2026.0.0"
+version = "2026.2.0"
 description = "Open-source Python framework for spacecraft navigation and orbit determination"
 license = { file = "LICENSE" }
 requires-python = ">=3.11.9"
@@ -16,8 +16,8 @@ dependencies = [
     "spiceypy",
     "pyerfa>=2.0",
     "matplotlib",
+    "plotly",
     "scipy",
-    "pymongo", "ssh_pymongo", "paramiko==3.5.1",
     "pandas",
     "trimesh",
     "mpld3",
@@ -29,9 +29,14 @@ dependencies = [
     "ipykernel", "pyproject-local-kernel", "ipympl",
 ]
 
+[project.optional-dependencies]
+# cyipopt builds against the IPOPT C library, which must be installed first
+# (e.g. `brew install ipopt` or `conda install -c conda-forge ipopt`).
+ipopt = ["cyipopt"]
+
 [dependency-groups]
 dev = [
-    "pre-commit", "nbstripout", "reuse",
+    "pre-commit", "nbstripout",
     "numpydoc", "sphinx-design", "sphinx-copybutton", "pydata_sphinx_theme",
     "sphinxext-opengraph", "nbsphinx", "sphinx-collections", "sphinx-gallery",
     "sphinx-tabs", "myst-parser", "sphinx-autobuild",
@@ -50,11 +55,15 @@ module-name = "scarabaeus.rust"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["-s", "-ra", "-v", "--cov", "--cov-report=term-missing", "--cov-report=xml:tests/python_tests/reports/coverage.xml", "--cov-report=html:tests/python_tests/reports/coverage", "--junit-xml=tests/python_tests/reports/junit.xml"]
+addopts = [
+        "-s", "-ra", "-v", 
+        "--cov=scarabaeus", 
+        "--cov-report=", 
+        "--cov-report=xml:tests/reports/coverage.xml",
+    ]
 timeout = 30
 
 [tool.coverage.run]
-source_pkgs = ["scarabaeus"]
 omit = [
     "src/scarabaeus_rust/*",
     "tests/*",

@@ -45,8 +45,22 @@ class SphericalHarmonicsGravity(DynamicModel):
     :math:`\\bar{P}_{nm}` are the normalized associated Legendre polynomials,
     and :math:`\\bar{C}_{nm}`, :math:`\\bar{S}_{nm}` are the normalized
     spherical harmonic coefficients.  The acceleration is
-    :math:`\\mathbf{a} = \\nabla U`, computed in the body-fixed frame via
-    the Pines/Eckman recurrence and rotated to the propagation frame.
+    :math:`\\mathbf{a} = \\nabla U`, computed in the body-fixed frame and
+    rotated to the propagation frame. The body-fixed sums use the normalized
+    Cunningham recurrence [2]_ in the form of Montenbruck and Gill [3]_: the
+    complex solid harmonics
+
+    .. math::
+
+        B_{nm} = V_{nm} + i\\,W_{nm}
+        = \\left(\\frac{R_e}{r}\\right)^{n+1} \\bar{P}_{nm}(\\sin\\phi)\\, e^{im\\lambda}
+
+    are built up to degree :math:`N + 2` by the sectorial and vertical
+    recurrences. The acceleration is the normalized form of Montenbruck and
+    Gill's eq. (3.33), which uses the degree :math:`n + 1` terms; the position
+    Jacobian uses the degree :math:`n + 2` terms, with
+    :math:`\\partial \\ddot{y}/\\partial y` set by Laplace's equation (the
+    gradient has zero trace).
 
     The body-fixed frame orientation is defined by the IAU pole model:
 
@@ -98,6 +112,12 @@ class SphericalHarmonicsGravity(DynamicModel):
         from the point-mass list for exactly this reason. When the field body
         *is* the origin the expansion is returned as-is.
 
+        A field body integrated in the state (one of ``propagated_bodies``)
+        goes without the indirect term. Its own force models hold no pull of
+        the body on itself, so its motion leaves out the origin's reaction to
+        it; subtracting that reaction from the other bodies alone would give
+        their motion relative to the field body a spurious monopole.
+
         A :class:`~scarabaeus.StateArray` is also accepted, in which case its
         ``origin`` is used. That is the historical form of this argument and is
         kept so existing call sites keep working.
@@ -115,6 +135,12 @@ class SphericalHarmonicsGravity(DynamicModel):
     base_frame : Frame, optional
         Frame of the propagator. If ``base_frame = None``, defaults to the J2000 frame.
 
+    propagated_bodies : list of Body, optional
+        Bodies whose position is integrated in the state vector. When the
+        harmonics body is among them its position is read from the state
+        rather than the ephemeris, and the indirect term is left out (see
+        ``origin``). Defaults to ``None``.
+
     See Also
     --------
     scarabaeus.StateArray : Represents state vectors with origins and reference frames.
@@ -122,7 +148,7 @@ class SphericalHarmonicsGravity(DynamicModel):
 
     Notes
     -----
-    The spherical harmonic model accounts for deviations from a perfect sphere, ypically used for planetary bodies.
+    The spherical harmonic model accounts for deviations from a perfect sphere, typically used for planetary bodies.
 
     Coefficients can be loaded in normalized or unnormalized form.
 
@@ -131,6 +157,11 @@ class SphericalHarmonicsGravity(DynamicModel):
     References
     ----------
     .. [1] Kaula, W. M. (1966). Theory of Satellite Geodesy.
+    .. [2] Cunningham, L. E. (1970). On the computation of the spherical
+        harmonic terms needed during the numerical integration of the orbital
+        motion of an artificial satellite. Celestial Mechanics, 2(2), 207-216.
+    .. [3] Montenbruck, O., & Gill, E. (2000). Satellite Orbits: Models,
+        Methods and Applications. Springer, Sec. 3.2.
 
     Examples
     --------
@@ -268,6 +299,17 @@ class SphericalHarmonicsGravity(DynamicModel):
         self._sph_body_is_propagated = any(
             str(getattr(candidate, "name", "")).upper() == str(sph_name).upper()
             for candidate in (propagated_bodies or [])
+        )
+
+        # Whether the pull of the field body on the origin (the indirect term)
+        # is subtracted. It is for a body read from the ephemeris. A body
+        # integrated in the state is moved by its own force models, which hold
+        # no pull of the body on itself and so leave the origin's reaction to
+        # it out of its motion; subtracting it from every other body alone
+        # would put a spurious -mu R/|R|^3 in their motion relative to the
+        # field body. It is left out for every propagated body instead.
+        self._sph_has_indirect_term = (
+            not self._sph_body_is_origin and not self._sph_body_is_propagated
         )
 
         if not self._sph_body_is_origin:
@@ -537,7 +579,8 @@ class SphericalHarmonicsGravity(DynamicModel):
                 Snm[degree, order] += dS
         return Cnm, Snm
 
-    def _compute_partial_by_love_k(self, degree, order, position, current_state, epoch):
+    def _compute_partial_by_love_k(self, degree, order, position, current_state, epoch,
+                                   body=None):
         r"""Acceleration sensitivity to one potential Love number, km/s^2.
 
         Parameters
@@ -552,6 +595,9 @@ class SphericalHarmonicsGravity(DynamicModel):
             Filter state.
         epoch : float
             TDB seconds past J2000.
+        body : Body, optional
+            The body at ``position``; carries its position residual when it is
+            integrated relative to the harmonics body. Defaults to ``None``.
 
         Returns
         -------
@@ -586,10 +632,10 @@ class SphericalHarmonicsGravity(DynamicModel):
         # chain rule is a single term rather than a sum over the field.
         delta_C, delta_S = self._tide_delta(epoch, current_state, unit_love=True)[key]
         total = self._compute_partial_by_C(
-            position, current_state, epoch)[:, key[0], key[1]] * delta_C
+            position, current_state, epoch, body)[:, key[0], key[1]] * delta_C
         if key[1] > 0:
             total = total + self._compute_partial_by_S(
-                position, current_state, epoch)[:, key[0], key[1]] * delta_S
+                position, current_state, epoch, body)[:, key[0], key[1]] * delta_S
         return np.asarray(total, dtype=float).reshape(3, 1)
 
     @property
@@ -1006,6 +1052,7 @@ class SphericalHarmonicsGravity(DynamicModel):
         epoch: float,
         R_b2rf=None,
         current_state=None,
+        body=None,
     ) -> np.ndarray:
         """
         Express an evaluation position relative to the harmonics body, in its
@@ -1024,6 +1071,12 @@ class SphericalHarmonicsGravity(DynamicModel):
         current_state : dict, optional
             The propagated state, keyed by ``(name, spice_id)``; needed when the
             harmonics body is integrated in the state. Defaults to ``None``.
+        body : Body, optional
+            The body at ``position``. When it is integrated relative to the
+            harmonics body, its position residual in ``current_state`` restores
+            the digits the heliocentric ``position`` rounded off (see
+            :meth:`~scarabaeus.DynamicModel._relative_position`). Defaults to
+            ``None``.
 
         Returns
         -------
@@ -1044,7 +1097,13 @@ class SphericalHarmonicsGravity(DynamicModel):
         if self._sph_body_is_origin:
             r_eval_sph = position
         else:
-            r_eval_sph = position - self._sph_body_position(current_state, epoch)
+            r_eval_sph = self._relative_position(
+                position,
+                body,
+                self._sph_body_position(current_state, epoch),
+                self._sph_body_spice_id,
+                current_state,
+            )
 
         # Rotate into SPH body-fixed frame
         if R_b2rf is not None:
@@ -1183,6 +1242,61 @@ class SphericalHarmonicsGravity(DynamicModel):
         Rz_psi = _np.array([[cw, sw, 0.0], [-sw, cw, 0.0], [0.0, 0.0, 1.0]])
         return (Rz_psi @ Rx_theta @ Rz_phi).T
 
+    def _iau_angles_deg(self, current_state: dict, epoch: float):
+        """
+        Return the IAU pole angles of the harmonics body when its pole is estimated.
+
+        The angles are those of
+        :meth:`~scarabaeus.BodyOrientation.iau_angles` from the PCK
+        coefficients, with every ``("pole_ra", spice_id)``,
+        ``("pole_dec", spice_id)``, ``("pole_pm", spice_id)`` or
+        ``("pole_w0", spice_id)`` in ``current_state`` in place of its PCK
+        value.
+
+        Parameters
+        ----------
+        current_state : dict or None
+            The propagated state, keyed by ``(name, spice_id)``.
+        epoch : float
+            Epoch, in TDB seconds past J2000.
+
+        Returns
+        -------
+        tuple of float or None
+            ``(ra_deg, dec_deg, w_deg)``: :math:`\\alpha`, :math:`\\delta` and
+            :math:`W`, in deg. ``None`` when no pole parameter is in
+            ``current_state`` or no PCK pole coefficients were loaded, where the
+            rotation is SPICE's.
+        """
+        if (
+            self._iau_ra_coeffs is None
+            or self._sph_body_spice_id is None
+            or current_state is None
+        ):
+            return None
+
+        values = {}
+        for name in BodyOrientation.IAU_POLE_PARAMETERS:
+            key = (name, self._sph_body_spice_id)
+            if key in current_state:
+                val = current_state[key]
+                values[name] = float(val.values if hasattr(val, "values") else val)
+
+        if not values:
+            return None
+
+        # At least one pole parameter is estimated: the secular IAU angles at
+        # this epoch (PCK bodvrd coefficients) with the estimated ones in place.
+        # epoch is SPICE ET: seconds past J2000 TDB (verified by callers).
+        angles, _ = BodyOrientation.iau_angles(
+            epoch,
+            None,
+            (self._iau_ra_coeffs, self._iau_dec_coeffs, self._iau_pm_coeffs),
+            **values,
+        )
+        ra_deg, dec_deg, w_deg = np.rad2deg(angles)
+        return ra_deg, dec_deg, w_deg
+
     def _get_R_b2rf_effective(self, current_state: dict, epoch: float):
         """
         Return the body-fixed to reference-frame rotation of the harmonics body.
@@ -1195,6 +1309,7 @@ class SphericalHarmonicsGravity(DynamicModel):
         rotation is built in two steps:
 
         1. Body-fixed to J2000 with :meth:`_build_R_b2j_iau` from the angles of
+           :meth:`_iau_angles_deg`, i.e.
            :meth:`~scarabaeus.BodyOrientation.iau_angles`. The secular PCK
            angles :math:`\\alpha = \\alpha_0 + \\alpha_1 T + \\alpha_2 T^2`,
            :math:`\\delta = \\delta_0 + \\delta_1 T + \\delta_2 T^2` and
@@ -1224,36 +1339,12 @@ class SphericalHarmonicsGravity(DynamicModel):
         ref_frame = self._ref_frame.name
 
         # No estimation — delegate entirely to SPICE pxform.
-        if (
-            self._iau_ra_coeffs is None
-            or self._sph_body_spice_id is None
-            or current_state is None
-        ):
+        angles_deg = self._iau_angles_deg(current_state, epoch)
+        if angles_deg is None:
             return self._spice_xfrm_cached(body_frame, ref_frame, epoch)
-
-        values = {}
-        for name in BodyOrientation.IAU_POLE_PARAMETERS:
-            key = (name, self._sph_body_spice_id)
-            if key in current_state:
-                val = current_state[key]
-                values[name] = float(val.values if hasattr(val, "values") else val)
-
-        if not values:
-            return self._spice_xfrm_cached(body_frame, ref_frame, epoch)
-
-        # At least one pole parameter is estimated: the secular IAU angles at
-        # this epoch (PCK bodvrd coefficients) with the estimated ones in place.
-        # epoch is SPICE ET: seconds past J2000 TDB (verified by callers).
-        angles, _ = BodyOrientation.iau_angles(
-            epoch,
-            None,
-            (self._iau_ra_coeffs, self._iau_dec_coeffs, self._iau_pm_coeffs),
-            **values,
-        )
-        ra_deg, dec_deg, w_deg = np.rad2deg(angles)
 
         # Step 1: body-fixed -> J2000 from IAU Euler angles.
-        R_b2j2000 = SphericalHarmonicsGravity._build_R_b2j_iau(ra_deg, dec_deg, w_deg)
+        R_b2j2000 = SphericalHarmonicsGravity._build_R_b2j_iau(*angles_deg)
 
         # Step 2: J2000 -> reference frame via SPICE pxform.
         if ref_frame.upper() == "J2000":
@@ -1318,7 +1409,7 @@ class SphericalHarmonicsGravity(DynamicModel):
         # Rotation: use estimated pole if in state, otherwise SPICE
         R_b2rf = self._get_R_b2rf_effective(current_state, epoch)
 
-        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state)
+        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state, body)
         if self.__dict__.get("_fuse_jacobian", False):
             # A position partial has been requested before (STM run):
             # compute it on the same Bnm pass — with the NOMINAL
@@ -1355,8 +1446,9 @@ class SphericalHarmonicsGravity(DynamicModel):
         # ThreeBodyGravity used to supply this, back when the field body was
         # also left in the point-mass list and its attraction was consequently
         # counted twice. It is carried here now, alongside the direct term it
-        # belongs with.
-        if not self._sph_body_is_origin:
+        # belongs with. A field body integrated in the state goes without it
+        # (see _sph_has_indirect_term).
+        if self._sph_has_indirect_term:
             r_origin_sph = self._sph_body_position(current_state, epoch)
             r_norm = float(np.linalg.norm(r_origin_sph))
             if r_norm > 0.0:
@@ -1407,7 +1499,7 @@ class SphericalHarmonicsGravity(DynamicModel):
         # so the same-step call lands in the cache below (already rotated into
         # the reference frame).
         self._fuse_jacobian = True
-        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state)
+        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state, body)
         cached = self.__dict__.get("_jac_rf_cache")
         if cached is not None and cached[0] == r_bf.tobytes():
             # Bnm side effects were already set by the fused accel call
@@ -1458,34 +1550,65 @@ class SphericalHarmonicsGravity(DynamicModel):
         acceleration it causes — the term the flyby geometry is most
         sensitive to.
 
-        The indirect term subtracted in :meth:`compute_acceleration` depends on
-        ``r_sph_body`` alone, so it adds its own monopole Jacobian here. It has
-        no counterpart in :meth:`_compute_partial_by_position`, which is
-        untouched by it.
+        :meth:`compute_acceleration` subtracts no indirect term for a
+        harmonics body integrated in the state, so nothing else depends on
+        ``r_sph_body``.
         """
         if not self._sph_body_is_propagated:
             return None
 
-        partial = -self._compute_partial_by_position(
-            position, current_state, epoch, body
-        )
+        return -self._compute_partial_by_position(position, current_state, epoch, body)
 
-        if not self._sph_body_is_origin:
-            r_origin_sph = self._sph_body_position(current_state, epoch)
-            r_norm = float(np.linalg.norm(r_origin_sph))
-            if r_norm > 0.0:
-                partial = partial - self._mu * (
-                    np.eye(3) / r_norm**3
-                    - 3.0 * np.outer(r_origin_sph, r_origin_sph) / r_norm**5
-                )
+    def _compute_partial_by_translation(
+        self,
+        position: np.ndarray,
+        current_state: dict,
+        epoch: float,
+        body,
+        translated,
+    ) -> np.ndarray:
+        """
+        Compute the acceleration's change when a set of bodies moves as one.
 
-        return partial
+        Parameters
+        ----------
+        position : np.ndarray
+            3x1 position of the evaluation body w.r.t. the propagation origin.
+        current_state : dict
+            Current full-state representation from the integrator.
+        epoch : float
+            Epoch at which the partial is evaluated.
+        body : Body
+            The propagated body.
+        translated : collection of int
+            SPICE IDs of the propagated bodies translated together, the
+            evaluation body among them.
+
+        Returns
+        -------
+        np.ndarray
+            The 3x3 Jacobian, in units of :math:`\\frac{1}{s^2}`: the sum of
+            the partials with respect to the position of every body in
+            ``translated``.
+
+        Notes
+        -----
+        The field depends on the evaluation point only through its position
+        relative to the harmonics body. When that body moves along, the
+        relative position does not change and the sum is exactly zero, which
+        is what the difference of the two position partials would only reach
+        to rounding. Otherwise it is :meth:`_compute_partial_by_position`.
+        """
+        if self._sph_body_is_propagated and self._sph_body_spice_id in translated:
+            return np.zeros((3, 3))
+        return self._compute_partial_by_position(position, current_state, epoch, body)
 
     def _compute_partial_by_C(
         self,
         position: np.ndarray,
         current_state: dict,
         epoch,
+        body=None,
     ) -> np.ndarray:
         """
         Computes the partial derivatives of the spherical harmonic acceleration with respect to the C coefficients.
@@ -1505,6 +1628,10 @@ class SphericalHarmonicsGravity(DynamicModel):
         epoch : float
             Epoch at which the transformation is performed.
 
+        body : Body, optional
+            The body at ``position``; carries its position residual when it is
+            integrated relative to the harmonics body. Defaults to ``None``.
+
         Returns
         -------
         partials_a_by_C : np.ndarray
@@ -1515,7 +1642,7 @@ class SphericalHarmonicsGravity(DynamicModel):
 
         # Rotation: use estimated pole if in state, otherwise SPICE
         R_b2rf = self._get_R_b2rf_effective(current_state, epoch)
-        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state)
+        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state, body)
         partials_bf, bnm_real, bnm_imag = self._rust_core.compute_partial_by_c_bf(
             r_bf, self._mu
         )
@@ -1528,6 +1655,7 @@ class SphericalHarmonicsGravity(DynamicModel):
         position: np.ndarray,
         current_state: dict,
         epoch,
+        body=None,
     ) -> np.ndarray:
         """
         Computes the partial derivatives of the spherical harmonic acceleration with respect to the S coefficients.
@@ -1547,6 +1675,10 @@ class SphericalHarmonicsGravity(DynamicModel):
         epoch : float
             Epoch at which the transformation is performed.
 
+        body : Body, optional
+            The body at ``position``; carries its position residual when it is
+            integrated relative to the harmonics body. Defaults to ``None``.
+
         Returns
         -------
         partials_a_by_S : np.ndarray
@@ -1557,7 +1689,7 @@ class SphericalHarmonicsGravity(DynamicModel):
 
         # Rotation: use estimated pole if in state, otherwise SPICE
         R_b2rf = self._get_R_b2rf_effective(current_state, epoch)
-        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state)
+        r_bf = self._rf_transform(position, epoch, R_b2rf, current_state, body)
         partials_bf, bnm_real, bnm_imag = self._rust_core.compute_partial_by_s_bf(
             r_bf, self._mu
         )
@@ -1636,8 +1768,8 @@ class SphericalHarmonicsGravity(DynamicModel):
     #
     # The pole turns the field about the harmonics body, so only the direct
     # term moves, evaluated at the position relative to that body; the
-    # indirect term compute_acceleration subtracts for a non-origin body
-    # does not depend on the pole.
+    # indirect term compute_acceleration subtracts for a body read from the
+    # ephemeris does not depend on the pole.
     # ------------------------------------------------------------------
 
     _G_Z = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
@@ -1677,9 +1809,11 @@ class SphericalHarmonicsGravity(DynamicModel):
         r_rf = position
         if not self._sph_body_is_origin:
             r_origin_sph = self._sph_body_position(current_state, epoch)
-            r_rf = position - r_origin_sph
+            r_rf = self._relative_position(
+                position, body, r_origin_sph, self._sph_body_spice_id, current_state
+            )
             r_norm = float(np.linalg.norm(r_origin_sph))
-            if r_norm > 0.0:
+            if self._sph_has_indirect_term and r_norm > 0.0:
                 a_rf = a_rf + self._mu_from_state(current_state) * r_origin_sph / r_norm**3
 
         R = self._get_R_b2rf_effective(current_state, epoch)

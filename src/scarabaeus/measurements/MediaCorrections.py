@@ -25,7 +25,7 @@ PathLike = Union[str, Path]
 # Generate common units and frames
 spc_pos_units, spc_time_units, spc_angle_units = Units.get_units(["km", "sec", "rad"])
 meter = Units.get_units(["m"])
-nanosec, microsec = Units.get_units(["nsec", "microsec"])
+microsec, Hz, GHz = Units.get_units(["microsec", "Hz", "GHz"])
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 
@@ -134,6 +134,23 @@ class MediaCorrections(Measurement):
     .. [1] NTRS 19950013586, DSN station numbering.
     .. [2] "TRK-2-23, Media Calibration Interface", DSN No. 820-013.
     """
+
+    SOLAR_CORONA_DELAY_COEFF = 1.3446e-19
+    """Coefficient of the solar-corona group delay, in us GHz^2 m^2:
+    delay [us] = ``SOLAR_CORONA_DELAY_COEFF`` * STEC [electrons/m^2] / f^2 [GHz^2].
+
+    The default of :meth:`_compute_SC_lt`, and the starting
+    :attr:`~scarabaeus.Measurement.solar_corona_coefficient` of a radiometric
+    model.
+
+    .. [1] Ho, C. M. (2010). 106, Rev. B, Solar Corona and Solar Wind
+        Effects. DSN Telecommunications Link Design Handbook, Eq. (1).
+    """
+
+    # Rows of each media table per (site, wet/dry) query, keyed on the id of
+    # the table and holding the table itself so the id cannot be reused (see
+    # _media_table_rows)
+    _media_table_rows_cache: Dict[int, tuple] = {}
 
     # ---------------------#
     # region   Exceptions #
@@ -1003,6 +1020,62 @@ class MediaCorrections(Measurement):
         utc_str = f"{yyyy} {MONTH_ABBR[mm-1]} {dd:02d} {time} UTC"
         return SpiceManager.str2et(utc_str)
 
+    @staticmethod
+    def _media_table_rows(
+        dict_input: dict, site_query: str, wetdry_query: Optional[str]
+    ) -> tuple:
+        """
+        Indices of the rows of a media table that belong to one site and mode.
+
+        :meth:`get_media_data_for_et` runs up to five times per observation, and
+        scanning every row of the table for the site was most of its cost. The
+        rows are found once per table and query, and kept against the table
+        object, which :meth:`_load_media_file` shares between calls. A table
+        whose row count changes is indexed again.
+
+        Parameters
+        ----------
+        dict_input : dict
+            Table-like dictionary with row-aligned lists, holding ``'dsn'`` and,
+            when *wetdry_query* is given, ``'wet_or_dry'``.
+        site_query : str
+            DSN site code to keep (e.g., "C40").
+        wetdry_query : str or None
+            Mode to keep ("WET"/"DRY"), compared case-insensitively. ``None``
+            keeps every row of the site.
+
+        Returns
+        -------
+        tuple of int
+            Indices of the kept rows, in table order.
+        """
+        dsn_col = dict_input["dsn"]
+        num_rows = len(dsn_col)
+
+        cache = MediaCorrections._media_table_rows_cache
+        entry = cache.get(id(dict_input))
+        if entry is None or entry[0] is not dict_input or entry[1] != num_rows:
+            entry = (dict_input, num_rows, {})
+            cache[id(dict_input)] = entry
+
+        rows = entry[2]
+        wetdry_up = None if wetdry_query is None else str(wetdry_query).upper()
+        key = (site_query, wetdry_up)
+        if key not in rows:
+            if wetdry_up is None:
+                rows[key] = tuple(
+                    i for i in range(num_rows) if dsn_col[i] == site_query
+                )
+            else:
+                wetdry_col = dict_input["wet_or_dry"]
+                rows[key] = tuple(
+                    i
+                    for i in range(num_rows)
+                    if dsn_col[i] == site_query
+                    and str(wetdry_col[i]).upper() == wetdry_up
+                )
+        return rows[key]
+
     def get_media_data_for_et(
         dict_input: dict, site_query: str, wetdry_query: Optional[str], query_et: float
     ) -> Optional[dict]:
@@ -1042,18 +1115,10 @@ class MediaCorrections(Measurement):
 
         have_wetdry = ("wet_or_dry" in dict_input) and (wetdry_query is not None)
 
-        # ---- Row selection indices ----
-        dsn_col = dict_input["dsn"]
-        if have_wetdry:
-            wetdry_col = dict_input["wet_or_dry"]
-            wetdry_up = str(wetdry_query).upper()
-            keep_idx = [
-                i
-                for i in range(num_rows)
-                if dsn_col[i] == site_query and str(wetdry_col[i]).upper() == wetdry_up
-            ]
-        else:
-            keep_idx = [i for i in range(num_rows) if dsn_col[i] == site_query]
+        # ---- Row selection indices, found once per table and query ----
+        keep_idx = MediaCorrections._media_table_rows(
+            dict_input, site_query, wetdry_query if have_wetdry else None
+        )
 
         if not keep_idx:
             return None
@@ -1092,10 +1157,8 @@ class MediaCorrections(Measurement):
         The delays produced by this class are in metres, while the rest of the
         measurement pipeline works in km, so every use has to cross that
         boundary. Doing it here, once, keeps the factor out of the measurement
-        models and lets the unit system verify it: ``ArrayWUnits`` division does
-        not reconcile prefixes, so dividing a value in metres by ``c`` in km/sec
-        silently yields a result 1000x too large, labelled ``sec``. The explicit
-        ``convert_to`` below is what prevents that.
+        models and lets the unit system carry it instead of a hand-written
+        1000.
 
         Parameters
         ----------
@@ -1116,54 +1179,15 @@ class MediaCorrections(Measurement):
         # returns without unwrapping it first, and a bare number still works.
         delay = delay_m if isinstance(delay_m, ArrayWUnits) else ArrayWUnits(delay_m, meter)
 
-        # Convert explicitly before dividing. ArrayWUnits multiplication and
-        # division combine raw values and compose the unit labels separately
-        # (see ArrayWUnits.__mul__), so they do not apply the scale factor
-        # between prefixes: metres divided by c in km/sec yields a result 1000x
-        # too large that is still labelled sec. Addition catches a mismatch like
-        # this and raises; multiplication and division do not.
+        # Put the delay in the pipeline's position units first. Dividing metres
+        # by c in km/sec directly would give the same light time (ArrayWUnits
+        # keeps the scale of a dimension that cancels), labelled msec.
         delay = delay.convert_to(spc_pos_units)
 
         # km / (km/sec) -> sec, then read the value back out in the units this
         # function promises rather than trusting whatever label came through.
         light_time = delay / constants.c
         return ArrayWUnits.get_value_in_target_units(light_time, spc_time_units)
-
-    def chao_mapping_at_epoch(
-        self, query_time_et: float, target_spice_id: str
-    ) -> tuple[float, float]:
-        """
-        Dry and wet Chao tropospheric mapping functions evaluated at the target's
-        elevation angle at ``query_time_et``.
-
-        This uses the *identical* elevation computation as :meth:`computed_rtlt_delays`
-        (same ``SpiceManager.get_elevation_angle`` call and ``abcorr``), so the mapping
-        returned here is exactly the partial :math:`\\partial \\Delta T_\\rho / \\partial \\Delta \\rho_z` of the delay
-        produced by the forward model at that epoch (Moyer 10-7). It lets the
-        measurement partials evaluate each light-path leg (downleg at t3, upleg at t1)
-        at its own elevation, rather than approximating both legs by a single value.
-
-        Parameters
-        ----------
-        query_time_et : float
-            Reception or transmission epoch [ET seconds].
-        target_spice_id : str
-            SPICE name/ID of the tracked target.
-
-        Returns
-        -------
-        (R_dry, R_wet) : tuple[float, float]
-            Chao dry and wet mapping functions at the leg elevation.
-        """
-        elevation_angle_awu = SpiceManager.get_elevation_angle(
-            target=target_spice_id,
-            et=query_time_et,
-            station=self.instrument.name,
-            abcorr="LT",
-        )
-        E = ArrayWUnits.get_value_in_target_units(elevation_angle_awu, spc_angle_units)
-        R_dry, R_wet = MediaCorrections.chao_mapping(E)
-        return float(R_dry), float(R_wet)
 
     @staticmethod
     def _zenith_mapping(E: float, frequency: float | None) -> tuple[float, float]:
@@ -1439,18 +1463,12 @@ class MediaCorrections(Measurement):
             )
             # mapping component (in m) - Compute the dry and wet mappings based on elevation angle
             dry_mapping, wet_mapping = MediaCorrections.chao_mapping(E)
-            # Optional additive corrections to the zenith dry/wet delays [m].
-            # These are the solve-for tropospheric parameters Δρ_z_dry / Δρ_z_wet
-            # (Moyer 10-7): the filter applies its estimate here, and they default
-            # to zero (no change to the modelled media).
-            z_dry_off = getattr(self, "zenith_dry_offset", 0.0)
-            z_wet_off = getattr(self, "zenith_wet_offset", 0.0)
             # Add up coefficient sums for seasonal and non-seasonal
             p_dry = (
-                delta_dry_seasonal + delta_dry_non_seasonal + z_dry_off
+                delta_dry_seasonal + delta_dry_non_seasonal
             ) * dry_mapping  # Moyer 10-2
             p_wet = (
-                delta_wet_seasonal + delta_wet_non_seasonal + z_wet_off
+                delta_wet_seasonal + delta_wet_non_seasonal
             ) * wet_mapping  # Moyer 10-3
             p_total_tropo = p_dry + p_wet
 
@@ -1468,9 +1486,7 @@ class MediaCorrections(Measurement):
                 else 0.0
             )
             delta_iono_p2 = ((2295 * 1e6) / frequency) ** 2  # Constant from Moyer 10-11
-            # Optional multiplicative scale on the ionosphere model (solve-for
-            # iono_delay_bias, Moyer 10-11). Defaults to 1 (no change).
-            p_total_iono = delta_iono_p1 * delta_iono_p2 * getattr(self, "iono_scale", 1.0)
+            p_total_iono = delta_iono_p1 * delta_iono_p2
 
         # Estimated zenith delays, applied whether or not a media data file is
         # loaded: they are solve-for parameters in their own right, not a
@@ -1530,6 +1546,7 @@ class MediaCorrections(Measurement):
         sun_to_gs_tx: np.ndarray,
         frequency: np.ndarray,
         radii_SC_threshold: float = 100,
+        coefficient: float = None,
     ) -> np.ndarray:
         """
         Compute Solar Corona delays
@@ -1547,6 +1564,10 @@ class MediaCorrections(Measurement):
 
         radii_SC_threshold: float
             Minimum Sun radii threshold to perform SC computation. Default to 50 Sun's Radii.
+
+        coefficient: float, optional
+            Coefficient of [1] Eq. (1) [us GHz^2 m^2]. Defaults to
+            :attr:`SOLAR_CORONA_DELAY_COEFF`.
 
         Returns
         -------
@@ -1607,11 +1628,10 @@ class MediaCorrections(Measurement):
             )  # Total STEC on one-way path between GS-to-SC or SC-to_GS (according to sun_to_gs_tx input)
             # Convert STEC to group delay, [1] Eq. (1), which takes the
             # frequency in GHz and gives the delay in microseconds.
-            # GHz is cycles per nanosecond. (Units parses "GHz" with the prefix
-            # on the second, 1/(1e9 s), so converting Hz to GHz directly is
-            # wrong by 1e18.)
-            f_GHz = frequency * float(ArrayWUnits(1.0, nanosec).convert_to(spc_time_units).values)
-            dt_SC_us = ArrayWUnits(constants.SOLAR_CORONA_DELAY_COEFF / f_GHz**2 * STEC_tot, microsec)
+            f_GHz = frequency * float(ArrayWUnits(1.0, Hz).convert_to(GHz).values)
+            if coefficient is None:
+                coefficient = MediaCorrections.SOLAR_CORONA_DELAY_COEFF
+            dt_SC_us = ArrayWUnits(coefficient / f_GHz**2 * STEC_tot, microsec)
             dt_SC_lt = float(dt_SC_us.convert_to(spc_time_units).values)  # [s]
 
         return dt_SC_lt

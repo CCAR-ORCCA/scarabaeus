@@ -447,7 +447,10 @@ class SRIFB(FilterOD):
                     Sxc = -self._safe_inv(Rxx_hat_k) @ Rxc_hat_k
                     Pc = Pxx_hat_leg + Sxc @ Pcc_bar_0 @ Sxc.T
                     Pxc = Sxc @ Pcc_bar_0
-                    P_full_0 = np.block([[Pxx_hat_leg, Pxc], [Pxc.T, Pcc_bar_0]])
+                    # no-consider: Pxx and Pcc, uncorrelated
+                    P_full_0 = self._no_consider_covariance(
+                        self.idx_est, self.idx_con, Pxx_hat_leg, Pcc_bar_0
+                    )
 
                     dx_full_0 = np.zeros((prev_n, 1))
                     dx_full_0[self.idx_est, :] = dx_hat_leg
@@ -473,8 +476,7 @@ class SRIFB(FilterOD):
                 dx_node = curr_STM_prev_leg @ dx_full_0
                 # Covariance of the errors at the node: with consider states the
                 # joint one, whose estimated block is the consider-inflated Pc.
-                # P_full_0 pairs the conditional Pxx with Pxc and Pcc and need
-                # not be positive definite.
+                # P_full_0 drops the leg's correlation with them.
                 P_node = (
                     curr_STM_prev_leg
                     @ (P_cons_full_0 if self.has_consider else P_full_0)
@@ -530,6 +532,7 @@ class SRIFB(FilterOD):
         # definition: SolutionOD maps final estimates back through it
         self._node_deviations = deviation_node_legs
         self._node_covariances = covariance_node_legs
+        self._node_informations = information_node_legs
 
         # Deviation and covariance last leg, after processing k measurements
         nx = self.n_est if self.has_consider else self.n
@@ -550,7 +553,10 @@ class SRIFB(FilterOD):
             full_dev = np.zeros((self.n, 1))
             full_dev[self.idx_est, :] = dx_hat
 
-            P_full = np.block([[Pxx_hat, Pxc], [Pxc.T, Pcc]])
+            # no-consider: Pxx and Pcc, uncorrelated
+            P_full = self._no_consider_covariance(
+                self.idx_est, self.idx_con, Pxx_hat, Pcc
+            )
             P_cons_full = np.block([[Pc, Pxc], [Pxc.T, Pcc]])
 
             deviation_0_legs.append(full_dev)

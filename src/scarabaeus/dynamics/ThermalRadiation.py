@@ -52,8 +52,9 @@ class ThermalRadiation(DynamicModel):
 
             \\mathbf{a}_\\text{therm} = \\eta_\\text{therm} \\sum_i \\mathbf{a}_i
 
-        with :math:`\\eta_\\text{therm}` an estimable scale factor (default 1),
-        read from the state under ``("eta_thermal", spice_id)``.
+        with :math:`\\eta_\\text{therm}` a scale factor, read from the state
+        under ``("eta_thermal", spice_id)`` when it is estimated or considered and
+        otherwise equal to the model's own ``eta_thermal`` (default 1).
 
         **Temperatures.** A surface temperature is read from a table of
         temperature against off-Sun angle :math:`\\theta`, given at a few
@@ -140,6 +141,11 @@ class ThermalRadiation(DynamicModel):
             Propagation span in TDB seconds past J2000. When both are given and
             the frame is J2000, the Sun position is read from a Chebyshev
             ephemeris cache instead of SPICE.
+
+        eta_thermal : float, optional
+            Scale factor applied when the state holds no ``eta_thermal`` entry
+            for the spacecraft, i.e. when it is neither estimated nor
+            considered. A state entry takes precedence. Default ``1.0``.
 
         Notes
         -----
@@ -246,7 +252,12 @@ class ThermalRadiation(DynamicModel):
         thermal_model,
         t0: float = None,
         tf: float = None,
+        eta_thermal: float = 1.0,
     ):
+        # Scale factor applied when the state holds no eta_thermal entry, i.e.
+        # when it is neither estimated nor considered.
+        self._eta_thermal = eta_thermal
+
         # Origin and reference frame
         self._origin = origin
         self._origin_name = self._origin.name
@@ -334,6 +345,15 @@ class ThermalRadiation(DynamicModel):
     def spacecraft(self) -> Spacecraft:
         """ The emitting spacecraft. """
         return self._spacecraft
+
+    @property
+    def eta_thermal(self) -> float:
+        """
+        The scale factor used when the state holds no ``eta_thermal`` entry.
+
+        :type: float
+        """
+        return self._eta_thermal
 
     @property
     def origin(self) -> CelestialBody:
@@ -784,7 +804,8 @@ class ThermalRadiation(DynamicModel):
 
     def _get_scale(self, current_state: dict, body: Spacecraft):
         """
-        Scale factor ``eta_thermal`` for ``body``, 1 when not in the state.
+        Scale factor ``eta_thermal`` for ``body``: the state entry when there is
+        one, the model's own :attr:`eta_thermal` otherwise.
 
         Parameters
         ----------
@@ -801,11 +822,15 @@ class ThermalRadiation(DynamicModel):
         key = (self.PARAMETER_NAME, getattr(body, "spice_id", None))
         if key in current_state:
             return self._scalar_from_state(current_state[key])
-        return 1.0
+        return self._eta_thermal
 
     def _mass_value(self, epoch: float) -> float:
         """
-        Spacecraft mass at ``epoch`` in kg, memoized per epoch.
+        Spacecraft mass at ``epoch`` in kg.
+
+        :meth:`~scarabaeus.Body.mass` remembers the value at the last epoch
+        for the current mass profile, so the acceleration and its partials ask
+        for it at no extra cost within one step of the integrator.
 
         Parameters
         ----------
@@ -817,10 +842,7 @@ class ThermalRadiation(DynamicModel):
         float
             Spacecraft mass in kg.
         """
-        if self.__dict__.get("_mass_epoch") != epoch:
-            self._mass_cache = self._spacecraft.mass(epoch).values
-            self._mass_epoch = epoch
-        return self._mass_cache
+        return self._spacecraft.mass(epoch).values
 
     def _sun_to_origin(self, epoch: float) -> np.ndarray:
         """

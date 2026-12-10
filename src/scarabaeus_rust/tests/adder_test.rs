@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 // SPDX-License-Identifier: ISC
 
-use scarabaeus_rust::Adder;
+use rust::Adder;
 
 #[test]
 fn add_positive_numbers() {

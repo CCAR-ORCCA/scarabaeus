@@ -60,7 +60,8 @@ class Spacecraft(Body):
 
     instrument_list : list[Instrument], optional
         The Instrument objects attached to the spacecraft (cameras, antennas).
-        Defaults to ``[]``.
+        Each one's :attr:`Instrument.host <scarabaeus.Instrument.host>` is set
+        to this spacecraft. Defaults to ``None``, a new empty list.
 
     body_fixed_frame_id : int, optional
         The SPICE ID of the spacecraft-fixed frame. Defaults to ``None``.
@@ -97,6 +98,12 @@ class Spacecraft(Body):
         serialized only: the ``"nadirPointingSun"`` attitude always points
         :math:`-X` at the Sun. Defaults to ``None``.
 
+    mass_poly_deg : int, optional
+        The default degree of the polynomial
+        :meth:`~scarabaeus.Body.fit_mass_profile_from_data` fits, passed to
+        :class:`~scarabaeus.Body`. Defaults to ``None``, meaning
+        :attr:`Body.MASS_POLY_DEG <scarabaeus.Body.MASS_POLY_DEG>`.
+
     See Also
     --------
     scarabaeus.nPlateModel : Geometric surface model for SRP computation.
@@ -115,7 +122,8 @@ class Spacecraft(Body):
     A propagation with maneuvers integrates the mass and replaces
     ``tot_mass`` with a polynomial fit of the mass history, which
     :meth:`~scarabaeus.Body.mass` then evaluates;
-    :meth:`~scarabaeus.Body.reset_mass_history` restores ``tot_mass``.
+    :meth:`~scarabaeus.Body.reset_mass_history` restores ``tot_mass``, or the
+    mass last given to :meth:`~scarabaeus.Body.set_mass`.
     """
 
     # --------------------#
@@ -130,20 +138,26 @@ class Spacecraft(Body):
         ref_coeff: float = None,
         n_plate_model=None,
         thruster=None,
-        instrument_list: list = [],
+        instrument_list: list = None,
         body_fixed_frame_id=None,
         attitudeMode=None,
         fixedInertialAttitude=None,
         nadirPointingAxis=None,
+        mass_poly_deg: int = None,
     ):
         # parent class initialization
-        super().__init__(name, spice_id, tot_mass)
+        super().__init__(name, spice_id, tot_mass, mass_poly_deg)
 
         # define class properties
         self.area = area
         self._ref_coeff = ref_coeff
         self._n_plate_model = n_plate_model
-        self._instrument_list = instrument_list
+        # A new list per spacecraft: a shared default would hand one
+        # spacecraft's instruments to every other one
+        self._instrument_list = [] if instrument_list is None else instrument_list
+        # Each instrument learns the spacecraft it rides on
+        for instrument in self._instrument_list:
+            self._attach_instrument(instrument)
         self._thruster = thruster
         self.body_fixed_frame_id = body_fixed_frame_id
         self.attitudeMode = attitudeMode
@@ -202,6 +216,20 @@ class Spacecraft(Body):
         The reflectivity coefficient of the spacecraft.
         """
         return self._ref_coeff
+
+    @ref_coeff.setter
+    def ref_coeff(self, input_val):
+        # a plain number (or None for unset); stored as a float
+        if input_val is not None:
+            if isinstance(input_val, bool) or not isinstance(input_val, (int, float, np.integer, np.floating)):
+                raise TypeError(
+                    "Argument [ref_coeff] must be given as a number. "
+                    f"Received {type(input_val)}."
+                )
+            input_val = float(input_val)
+
+        # valid input -> assign property
+        self._ref_coeff = input_val
 
     @property
     def n_plate_model(self) -> nPlateModel:
@@ -387,7 +415,9 @@ class Spacecraft(Body):
         Parameters
         ----------
         instruments : list of Instrument
-            The instruments to be attached to the spacecraft.
+            The instruments to be attached to the spacecraft. Each one's
+            :attr:`Instrument.host <scarabaeus.Instrument.host>` is set to this
+            spacecraft.
 
         Returns
         -------
@@ -395,6 +425,25 @@ class Spacecraft(Body):
         """
         for instr in instruments:
             self._instrument_list.append(instr)
+            self._attach_instrument(instr)
+
+    def _attach_instrument(self, instrument) -> None:
+        """
+        Record this spacecraft as the host of an instrument.
+
+        Parameters
+        ----------
+        instrument : Instrument
+            Instrument riding on this spacecraft. Anything without the
+            ``_host`` slot of :class:`~scarabaeus.Instrument` is left as is.
+
+        Returns
+        -------
+        None
+        """
+        # Only Instrument objects carry the back-reference
+        if hasattr(instrument, "_host"):
+            instrument._host = self
 
     def get_dependent_spice_ids(self):
         """

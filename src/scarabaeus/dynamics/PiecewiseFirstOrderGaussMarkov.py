@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 from scarabaeus import (
+    ArrayWUnits,
+    Units,
     Body,
     EpochArray,
     StateArray,
@@ -13,29 +15,23 @@ import scarabaeus.utils.NumpyWrapper as np
 
 
 class PiecewiseFirstOrderGaussMarkov(DynamicModel):
-    """ Piecewise first-order exponentially correlated Gauss-Markov acceleration model
-    using a single stacked acceleration state.
+    """Piecewise first-order Gauss-Markov acceleration model using a single
+    stacked acceleration state.
 
-    The propagation arc is divided into :math:`N_b` fixed-length time batches.
-    Each batch :math:`k` carries an independent empirical acceleration
-    :math:`\\mathbf{a}^{(k)}` that decays exponentially within the batch:
+    The propagation arc is divided into :math:`N_b` batches of fixed length
+    :math:`L`. Batch :math:`k` carries an empirical acceleration
+    :math:`\\mathbf{a}^{(k)}`, and only the batch :math:`k^*` active at the
+    current epoch contributes to the translational dynamics:
 
     .. math::
 
-        \\dot{\\mathbf{a}}^{(k)} = -\\mathbf{B}^{(k)}\\,\\mathbf{a}^{(k)}
+        \\dot{\\mathbf r} = \\mathbf v, \\qquad
+        \\dot{\\mathbf v} = \\mathbf a_{\\mathrm{other}}
+        + \\mathbf T\\,\\mathbf a^{(k^*)}
 
-    Only the active batch :math:`k^*` at the current epoch contributes to the
-    translational dynamics:
-    :math:`\\ddot{\\mathbf{r}} = \\mathbf{a}_{\\mathrm{other}} +
-    \\mathbf T\\,\\mathbf{a}^{(k^*)}`, where :math:`\\mathbf T` rotates the
-    frame the components are expressed in (``frame``) into the propagation
-    frame.
-    The inverse correlation times :math:`\\beta_i^{(k)}` can be estimated as static
-    parameters via ``("beta_pfogm", spice_id)`` state entries.
-
-    The model partitions the propagation arc into fixed-length time batches and
-    assigns one 3D empirical acceleration state to each batch. The full augmented
-    acceleration state is stored as
+    where :math:`\\mathbf T` rotates the frame the components are expressed in
+    (``frame``) into the propagation frame. The batches are stacked in one
+    state,
 
     .. math::
 
@@ -46,12 +42,8 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         \\vdots \\\\
         \\mathbf a^{(N_b-1)}
         \\end{bmatrix}
-        \\in \\mathbb{R}^{3N_b}
-
-    where each batch state is
-
-    .. math::
-
+        \\in \\mathbb{R}^{3N_b},
+        \\qquad
         \\mathbf a^{(k)} =
         \\begin{bmatrix}
         a_x^{(k)} \\\\
@@ -59,28 +51,18 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         a_z^{(k)}
         \\end{bmatrix}
 
-    The translational dynamics are
+    Over its own window the active batch follows the drift of the Langevin
+    equation of a first-order Gauss-Markov process, and the other batches are
+    held:
 
     .. math::
 
-        \\dot{\\mathbf r} = \\mathbf v
-
-    .. math::
-
-        \\dot{\\mathbf v} = \\mathbf T\\,\\mathbf a^{(k^*)}
-
-    where :math:`k^*` is the active batch index at the current epoch.
-
-    Each batch follows first-order Gauss-Markov drift
-
-    .. math::
-
-        \\dot{\\mathbf a}^{(k)} = -\\mathbf B^{(k)} \\mathbf a^{(k)}
-
-    with
-
-    .. math::
-
+        \\dot{\\mathbf a}^{(k)} =
+        \\begin{cases}
+        -\\mathbf B^{(k)}\\,\\mathbf a^{(k)} & k = k^* \\\\
+        \\mathbf 0 & k \\neq k^*
+        \\end{cases}
+        \\qquad
         \\mathbf B^{(k)} =
         \\begin{bmatrix}
         \\beta_x^{(k)} & 0 & 0 \\\\
@@ -88,7 +70,17 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         0 & 0 & \\beta_z^{(k)}
         \\end{bmatrix}
 
-    The full stacked dynamics are therefore block diagonal.
+    The stacked Jacobian is therefore block diagonal, with
+    :math:`-\\mathbf B^{(k^*)}` at the active batch and zeros elsewhere, and
+    across the window :math:`[t_k, t_k + L]` of batch :math:`k` the acceleration
+    block of the state transition matrix is the identity except for
+    :math:`e^{-\\mathbf B^{(k)} (t - t_k)}` at that batch.
+
+    The decay rates :math:`\\beta_i^{(k)}` are given as ``default_beta``
+    (``pfogm_beta`` on :class:`~scarabaeus.ForceModelTranslation`), or carried
+    as a static ``("beta_pfogm", spice_id)`` state entry, which takes
+    precedence and can be estimated. Each batch is an estimated parameter of
+    its own, independent of the others a priori.
 
     Parameters
     ----------
@@ -99,26 +91,27 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         Spacecraft object associated with the propagated body.
     base_frame : Frame
         Reference frame of the propagator.
-    t0 : EpochArray or float
-        Reference epoch at which batch 0 starts, as an ``EpochArray`` or as raw
-        ephemeris seconds (TDB). It is the origin of the batch grid, not the
-        start of the current propagation: in a multi-leg
+    t0 : EpochArray
+        Reference epoch at which batch 0 starts. It is the origin of the batch
+        grid, not the start of the current propagation: in a multi-leg
         :class:`~scarabaeus.MissionSequence` every leg must be given the same
         ``t0`` so the batches tile the whole arc and a batch index means the
         same thing in every leg.
-    batch_length : float
-        Duration of each time batch, in seconds.
+    batch_length : ArrayWUnits
+        Duration :math:`L` of each batch, of dimension time.
     n_batches : int
         Number of piecewise time batches.
-    default_beta : np.ndarray, optional
-        Default 3-vector of inverse correlation coefficients
-        ``[beta_x, beta_y, beta_z]`` used for every batch when ``beta_pfogm``
-        is not provided in the state array.
+    default_beta : ArrayWUnits, optional
+        Decay rates :math:`\\beta_i^{(k)}`, of dimension 1/time: one for every
+        axis and batch, one per axis ``[beta_x, beta_y, beta_z]`` shared by the
+        batches, or one per axis and batch in the stacked order of
+        ``a_pfogm``. Used when ``beta_pfogm`` is not found in the state array;
+        without it the state must carry ``beta_pfogm``.
     frame : str, optional
-        Frame the components of every batch (and of their
-        :math:`\\boldsymbol\\beta`) are expressed in: ``"inertial"`` (the
-        propagation frame, the default), ``"RTN"`` (radial / along-track /
-        cross-track, the RTN triad) or ``"body_fixed"``.
+        Frame the components of every batch (and of their decay rates) are
+        expressed in: ``"inertial"`` (the propagation frame, the default),
+        ``"RTN"`` (radial / along-track / cross-track, the RTN triad) or
+        ``"body_fixed"``.
     body_fixed_frame : str or Frame, optional
         Frame the components are expressed in, for ``frame="body_fixed"``
         (for example ``'IAU_BENNU'``).
@@ -129,9 +122,17 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
     Raises
     ------
     ValueError
-        If ``batch_length <= 0`` or ``n_batches < 1``.
+        If ``n_batches < 1``.
     InvalidEpochError
-        If ``t0`` is neither an ``EpochArray`` nor a real number.
+        If ``t0`` is not an ``EpochArray``.
+    BatchLengthUnitsError
+        If ``batch_length`` is not one ArrayWUnits duration.
+    BetaUnitsError
+        If ``default_beta`` is not an ArrayWUnits of dimension 1/time.
+    BetaSizeError
+        If ``default_beta`` has neither 1, 3 nor 3 * n_batches components.
+    NonPositiveBetaError
+        If a decay rate or the batch length is not strictly positive.
     DynamicalUtils.InvalidFrameError
         If ``frame`` is not one of the supported frames.
     DynamicalUtils.MissingBodyFixedFrameError
@@ -139,7 +140,8 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
 
     See Also
     --------
-    scarabaeus.FirstOrderGaussMarkov : Single-arc variant of this model.
+    scarabaeus.FirstOrderGaussMarkov : Single-arc Gauss-Markov acceleration,
+        driven by process noise in the filters.
     scarabaeus.StateArray : State vector used to initialize the model.
     scarabaeus.Propagator : Propagator that integrates the augmented state.
     scarabaeus.DynamicModel : Abstract base class for all force model components.
@@ -150,18 +152,16 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
 
     - ``("a_pfogm", 3 * n_batches, "estimated", "dynamic", owner, value)``
 
-    Optionally, if the inverse correlation times are estimated:
+    Optionally, to estimate the decay rates, in the stacked order of
+    ``a_pfogm`` and of dimension 1/time:
 
     - ``("beta_pfogm", 3 * n_batches, "estimated", "static", owner, value)``
 
-    If ``beta_pfogm`` is not provided, ``default_beta`` is repeated for all batches.
-
-    Only the active batch contributes to :meth:`compute_acceleration`; all stacked
-    batch states evolve according to their own drift, giving block-diagonal Jacobians
-    and a simple selection matrix.
+    Only the active batch contributes to :meth:`compute_acceleration`, through
+    a selection matrix that picks it out of the stacked state.
 
     Every batch lives in the chosen frame: in ``"RTN"`` its components are
-    radial, along-track and cross-track, and the drift acts on those
+    radial, along-track and cross-track, and the decay acts on those
     components. Only the applied acceleration is rotated, so the selection
     matrix becomes :math:`\\mathbf T` at the active batch. The RTN triad is
     built from the state, which adds the position and velocity partials
@@ -170,24 +170,41 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
     """
 
     class InvalidEpochError(TypeError):
-        """Raised when ``t0`` is neither an ``EpochArray`` nor a real number."""
+        """Raised when ``t0`` is not an ``EpochArray``."""
+
+    class BetaUnitsError(ValueError):
+        """Raised when the decay rates are not an ArrayWUnits of dimension
+        1/time."""
+
+    class BatchLengthUnitsError(ValueError):
+        """Raised when the batch length is not one ArrayWUnits duration."""
+
+    class BetaSizeError(ValueError):
+        """Raised when the decay rates have neither 1, 3 nor 3 * n_batches
+        components."""
+
+    class NonPositiveBetaError(ValueError):
+        """Raised when a decay rate or the batch length is not strictly
+        positive."""
+
+    class MissingBetaError(ValueError):
+        """Raised when the decay rates are needed and neither the state
+        (``beta_pfogm``) nor the model (``default_beta``) gives them."""
 
     def __init__(
         self,
         origin: Body,
         spacecraft: Spacecraft,
         base_frame: Frame,
-        t0: EpochArray | float,
-        batch_length: float,
+        t0: EpochArray,
+        batch_length: ArrayWUnits,
         n_batches: int,
-        default_beta: np.ndarray | None = None,
+        default_beta: ArrayWUnits | None = None,
         frame: str = "inertial",
         body_fixed_frame=None,
         relative_body=None,
     ):
-        if batch_length <= 0.0:
-            raise ValueError("batch_length must be > 0.")
-        if n_batches < 1:
+        if int(n_batches) < 1:
             raise ValueError("n_batches must be >= 1.")
 
         self._origin = origin
@@ -200,19 +217,18 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         # Per-epoch SPICE lookups of the frame, kept by DynamicalUtils.
         self._frame_memo = {}
 
-        self._t0 = self._epoch_to_et(t0)
-        self._batch_length = float(batch_length)
+        # Batch grid and decay rates, kept internally in ephemeris seconds
+        # (TDB), seconds and inverse seconds; no rates when they come from the
+        # beta_pfogm state
         self._n_batches = int(n_batches)
-
-        self._default_beta = (
-            np.array(default_beta, dtype=float).reshape(3)
-            if default_beta is not None
-            else np.ones(3, dtype=float)
+        self._t0 = self._epoch_to_et(t0)
+        self._batch_length = self._duration_in_seconds(batch_length)
+        self._beta_stacked = (
+            self._rates_per_batch(default_beta) if default_beta is not None else None
         )
 
         # Cached initial values keyed by body spice_id
         self._a0_map: dict[int, np.ndarray] = {}
-        self._beta_map: dict[int, np.ndarray] = {}
 
         # Batch pinned for the integration arc in progress; see
         # :meth:`pin_batch_window`.
@@ -220,20 +236,17 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
 
 
     @staticmethod
-    def _epoch_to_et(t0: EpochArray | float) -> float:
+    def _epoch_to_et(t0: EpochArray) -> float:
         """
-        Normalise ``t0`` to raw ephemeris seconds (TDB).
+        Read the batch grid origin as raw ephemeris seconds (TDB).
 
-        Both forms are accepted because the two callers disagree: a script
-        configures the model with an ``EpochArray``, while
-        :class:`~scarabaeus.Propagator` binds its force models with the raw ET
-        float it hands the integrator. Batch windows are compared against that
-        same raw ET, so an ``EpochArray`` is read through ``.et`` rather than
+        Batch windows are compared against the raw ET the propagator hands the
+        integrator, so the epoch is read through ``.et`` rather than
         ``.times``, which follows the array's display system.
 
         Parameters
         ----------
-        t0 : EpochArray or float
+        t0 : EpochArray
             Reference epoch of batch 0.
 
         Returns
@@ -244,16 +257,116 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         Raises
         ------
         InvalidEpochError
-            If ``t0`` is neither an ``EpochArray`` nor a real number.
+            If ``t0`` is not an ``EpochArray``.
         """
-        if isinstance(t0, EpochArray):
-            return float(np.asarray(t0.et).ravel()[0])
-        if isinstance(t0, (int, float, np.floating, np.integer)):
-            return float(t0)
-        raise PiecewiseFirstOrderGaussMarkov.InvalidEpochError(
-            "t0 must be an EpochArray or ephemeris seconds (TDB) as a float; "
-            f"received {type(t0).__name__}."
-        )
+        if not isinstance(t0, EpochArray):
+            raise PiecewiseFirstOrderGaussMarkov.InvalidEpochError(
+                f"t0 must be an EpochArray; received {type(t0).__name__}."
+            )
+        return float(np.asarray(t0.et).ravel()[0])
+
+    @staticmethod
+    def _duration_in_seconds(batch_length: ArrayWUnits) -> float:
+        """
+        Read the batch length in seconds.
+
+        Parameters
+        ----------
+        batch_length : ArrayWUnits
+            Batch length, of dimension time.
+
+        Returns
+        -------
+        float
+            Batch length in seconds.
+
+        Raises
+        ------
+        BatchLengthUnitsError
+            If ``batch_length`` is not one ArrayWUnits duration.
+        NonPositiveBetaError
+            If the batch length is not strictly positive.
+        """
+        cls = PiecewiseFirstOrderGaussMarkov
+        if not isinstance(batch_length, ArrayWUnits):
+            raise cls.BatchLengthUnitsError(
+                "Give the batch length with units, as an ArrayWUnits of "
+                f"dimension time, not {batch_length!r}."
+            )
+        try:
+            length = ArrayWUnits.values_in(
+                batch_length, Units.get_units("sec")
+            ).reshape(-1)
+        except ValueError as error:
+            raise cls.BatchLengthUnitsError(
+                f"The batch length is of dimension time: {error}"
+            ) from error
+        if length.size != 1:
+            raise cls.BatchLengthUnitsError(
+                f"The batch length is one duration, got {length.size} values."
+            )
+        if not length[0] > 0:
+            raise cls.NonPositiveBetaError(
+                "The batch length must be strictly positive."
+            )
+        return float(length[0])
+
+    def _rates_per_batch(self, beta: ArrayWUnits) -> np.ndarray:
+        """
+        Spread the decay rates over the batches, in inverse seconds.
+
+        Parameters
+        ----------
+        beta : ArrayWUnits
+            Decay rates, of dimension 1/time, with 1, 3 or 3 * n_batches
+            components.
+
+        Returns
+        -------
+        np.ndarray
+            (n_batches, 3) matrix whose k-th row holds the rates of batch k.
+
+        Raises
+        ------
+        BetaUnitsError
+            If ``beta`` is not an ArrayWUnits of dimension 1/time.
+        BetaSizeError
+            If ``beta`` has neither 1, 3 nor 3 * n_batches components.
+        NonPositiveBetaError
+            If a rate is not strictly positive.
+        """
+        cls = PiecewiseFirstOrderGaussMarkov
+        if not isinstance(beta, ArrayWUnits):
+            raise cls.BetaUnitsError(
+                "The decay rates are rates: give them with units, as an "
+                f"ArrayWUnits of dimension 1/time, not {beta!r}."
+            )
+        try:
+            rates = ArrayWUnits.values_in(
+                beta, Units.get_units("sec") ** -1
+            ).reshape(-1)
+        except ValueError as error:
+            raise cls.BetaUnitsError(
+                f"The decay rates are of dimension 1/time: {error}"
+            ) from error
+
+        n = self._n_batches
+        if rates.size == 1:
+            rates = np.full((n, 3), rates[0])
+        elif rates.size == 3:
+            rates = np.tile(rates, (n, 1))
+        elif rates.size == 3 * n:
+            rates = rates.reshape(n, 3)
+        else:
+            raise cls.BetaSizeError(
+                "The decay rates take 1, 3 or 3 * n_batches = "
+                f"{3 * n} components, got {rates.size}."
+            )
+        if not np.all(rates > 0):
+            raise cls.NonPositiveBetaError(
+                "The decay rates must be strictly positive."
+            )
+        return np.array(rates, dtype=float)
 
     @property
     def origin(self) -> Body:
@@ -298,12 +411,13 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
 
     @property
     def t0(self) -> float:
-        """Reference epoch of the first batch."""
+        """Reference epoch of the first batch, as raw ephemeris seconds (TDB),
+        the time axis the propagator integrates on."""
         return self._t0
 
     @property
     def batch_length(self) -> float:
-        """Duration of one batch."""
+        """Duration of one batch, in seconds, on the propagator time axis."""
         return self._batch_length
 
     @property
@@ -312,14 +426,14 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         return self._n_batches
 
     @property
-    def default_beta(self) -> np.ndarray:
-        """Default inverse correlation coefficients used when 'beta_pfogm' is not provided."""
-        return self._default_beta
-
-    @default_beta.setter
-    def default_beta(self, input_val):
-        """Set the default inverse correlation coefficients."""
-        self._default_beta = input_val
+    def default_beta(self) -> ArrayWUnits | None:
+        """Decay rates of every batch used when ``beta_pfogm`` is not in the
+        state, in the stacked order of ``a_pfogm``; None if not given."""
+        if self._beta_stacked is None:
+            return None
+        return ArrayWUnits(
+            self._beta_stacked.reshape(-1), Units.get_units("sec") ** -1
+        )
 
     def pin_batch_window(self, t_start: float, t_end: float) -> int | None:
         """
@@ -445,12 +559,6 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
             raise ValueError(f"Expected shape ({self._n_batches}, 3), got {x.shape}.")
         return x.reshape(3 * self._n_batches)
 
-    def _default_beta_stacked(self) -> np.ndarray:
-        """
-        Return the default stacked beta vector of length 3*n_batches.
-        """
-        return np.tile(self._default_beta, self._n_batches)
-
     def _get_a_pfogm(self, current_state: dict, body: Body) -> np.ndarray:
         """
         Resolve the current stacked GM acceleration state for the given body.
@@ -479,29 +587,39 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
 
     def _get_beta_pfogm(self, current_state: dict, body: Body) -> np.ndarray:
         """
-        Resolve the current stacked inverse correlation coefficients.
+        Resolve the stacked decay rates for the given body, in inverse seconds.
 
         Priority:
         1. current_state[('beta_pfogm', spice_id)]
-        2. cached StateArray value
-        3. fallback repeated default_beta
+        2. default_beta
+
+        Returns
+        -------
+        np.ndarray
+            Stacked rates of length 3*n_batches, in the order of ``a_pfogm``.
+
+        Raises
+        ------
+        MissingBetaError
+            If neither the state nor the model gives the rates.
         """
         spice_id = getattr(body, "spice_id", None)
-        if spice_id is None:
-            return self._default_beta_stacked()
-
         key = ("beta_pfogm", spice_id)
-        if key in current_state:
+        if spice_id is not None and key in current_state:
             val = current_state[key]
             arr = np.atleast_1d(val.values if hasattr(val, "values") else val).astype(
                 float
             )
             return self._reshape_stacked(arr).reshape(-1)
 
-        if spice_id in self._beta_map:
-            return self._beta_map[spice_id].copy()
-
-        return self._default_beta_stacked()
+        if self._beta_stacked is None:
+            raise self.MissingBetaError(
+                "The piecewise first-order Gauss-Markov acceleration has no "
+                "decay rates: carry ('beta_pfogm', spice_id) in the state, or "
+                "give them to ForceModelTranslation as pfogm_beta (an "
+                "ArrayWUnits of dimension 1/time)."
+            )
+        return self._beta_stacked.reshape(-1)
 
     def compute_acceleration(
         self,
@@ -675,15 +793,14 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         body: Body,
     ) -> np.ndarray:
         """
-        Compute the deterministic drift of the full stacked GM acceleration state.
+        Compute the drift of the full stacked acceleration state.
 
-        For each batch k,
+        The active batch :math:`k^*` decays and the others are held:
 
         .. math::
 
-            \\dot{\\mathbf a}^{(k)} = -\\mathbf B^{(k)} \\mathbf a^{(k)}
-
-        and the full stacked dynamics are block diagonal.
+            \\dot{\\mathbf a}^{(k)} = -\\delta_{k k^*}\\,
+            \\mathbf B^{(k)} \\mathbf a^{(k)}
 
         Returns
         -------
@@ -692,22 +809,16 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         """
         a_mat = self._reshape_stacked(self._get_a_pfogm(current_state, body))
         beta_mat = self._reshape_stacked(self._get_beta_pfogm(current_state, body))
-
         k = self._get_active_batch_index(epoch)
 
-        for batch in range(self.n_batches):
-            if batch == 0:
-                if batch == k:
-                    da_mat = np.array([-beta_mat[k] * a_mat[k]])
-                else:
-                    da_mat = np.array([0.0, 0.0, 0.0])
-            else:
-                if batch == k:
-                    da_mat = np.vstack([da_mat, -beta_mat[k] * a_mat[k]])
-                else:
-                    da_mat = np.vstack([da_mat, np.array([0.0, 0.0, 0.0])])
-
-        return da_mat
+        # Built by stacking rather than item assignment so autograd can trace it
+        rows = [
+            -beta_mat[batch] * a_mat[batch]
+            if batch == k
+            else np.zeros(3)
+            for batch in range(self._n_batches)
+        ]
+        return np.concatenate(rows)
 
     def _compute_partial_of_acceleration_state_by_acceleration_state(
         self,
@@ -717,29 +828,26 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         body: Body,
     ) -> np.ndarray:
         """
-        Jacobian of the stacked GM drift with respect to the stacked GM state.
-
-        Since each batch evolves independently,
+        Jacobian of the stacked drift with respect to the stacked state.
 
         .. math::
 
             \\frac{\\partial \\dot{\\mathbf a}_{pfogm}}
             {\\partial \\mathbf a_{pfogm}}
-            =
-            \\mathrm{blockdiag}(-\\mathbf B^{(0)}, -\\mathbf B^{(1)}, \\dots)
+            = \\mathrm{blockdiag}\\big(\\mathbf 0, \\dots,
+            -\\mathbf B^{(k^*)}, \\dots, \\mathbf 0\\big)
+
+        with :math:`-\\mathbf B^{(k^*)}` at the active batch.
 
         Returns
         -------
         np.ndarray
-            (3*n_batches) x (3*n_batches) block-diagonal Jacobian matrix.
+            (3*n_batches) x (3*n_batches) matrix.
         """
-        beta_flat = self._get_beta_pfogm(current_state, body)
-        J = np.zeros((3 * self._n_batches, 3 * self._n_batches))
-
+        beta_mat = self._reshape_stacked(self._get_beta_pfogm(current_state, body))
         k = self._get_active_batch_index(epoch)
-        beta_k = beta_flat[3 * k : 3 * (k + 1)]
-        J[3 * k : 3 * (k + 1), 3 * k : 3 * (k + 1)] = -np.diag(beta_k)
-
+        J = np.zeros((3 * self._n_batches, 3 * self._n_batches))
+        J[3 * k : 3 * (k + 1), 3 * k : 3 * (k + 1)] = -np.diag(beta_mat[k])
         return J
 
     def _compute_partial_of_acceleration_state_by_beta(
@@ -750,32 +858,26 @@ class PiecewiseFirstOrderGaussMarkov(DynamicModel):
         body: Body,
     ) -> np.ndarray:
         """
-        Jacobian of the stacked GM drift with respect to the stacked inverse
-        correlation coefficients.
+        Jacobian of the stacked drift with respect to the stacked decay rates.
 
-        For each batch k,
+        Only the active batch :math:`k^*` decays, so
 
         .. math::
 
-            \\frac{\\partial \\dot{\\mathbf a}^{(k)}}
-            {\\partial \\boldsymbol\\beta^{(k)}}
-            =
-            -\\mathrm{diag}(\\mathbf a^{(k)})
-
-        Therefore the full Jacobian is block diagonal.
+            \\frac{\\partial \\dot{\\mathbf a}_{pfogm}}
+            {\\partial \\boldsymbol\\beta_{pfogm}}
+            = \\mathrm{blockdiag}\\big(\\mathbf 0, \\dots,
+            -\\mathrm{diag}(\\mathbf a^{(k^*)}), \\dots, \\mathbf 0\\big)
 
         Returns
         -------
         np.ndarray
-            (3*n_batches) x (3*n_batches) block-diagonal Jacobian matrix.
+            (3*n_batches) x (3*n_batches) matrix.
         """
-        a_flat = self._get_a_pfogm(current_state, body)
-        J = np.zeros((3 * self._n_batches, 3 * self._n_batches))
-
+        a_mat = self._reshape_stacked(self._get_a_pfogm(current_state, body))
         k = self._get_active_batch_index(epoch)
-        a_k = a_flat[3 * k : 3 * (k + 1)]
-        J[3 * k : 3 * (k + 1), 3 * k : 3 * (k + 1)] = -np.diag(a_k)
-
+        J = np.zeros((3 * self._n_batches, 3 * self._n_batches))
+        J[3 * k : 3 * (k + 1), 3 * k : 3 * (k + 1)] = -np.diag(a_mat[k])
         return J
 
     def get_active_batch_bounds(self, epoch: float) -> tuple[int, float, float]:

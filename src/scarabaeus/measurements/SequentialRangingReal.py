@@ -3,6 +3,7 @@
 from scarabaeus import (
     constants,
     Measurement,
+    MeasurementOutliers,
     Units,
     Frame,
     ArrayWUnits,
@@ -13,7 +14,6 @@ from scarabaeus import (
     SpiceManager,
     RampTableManager,
     MediaCorrections,
-    Noise,
     StateDefinition,
 )
 from typing import Optional
@@ -21,6 +21,7 @@ from typing import Optional
 import scarabaeus.utils.NumpyWrapper as np
 import copy as copy
 import warnings
+from scarabaeus.measurements.TrackingAux import SequentialRangingAux
 
 # ------------------#
 #  Generate Units  #
@@ -100,93 +101,32 @@ class SequentialRangingReal(Measurement):
         *state_definition*. Defaults to ``None``.
     epoch_sec : EpochArray, optional
         Epoch expressed in seconds of day. Defaults to ``None``.
+    aux : SequentialRangingAux, optional
+        Auxiliary tracking data required by :meth:`computed_measurements`
+        (only optional when the model is used for observed measurements
+        alone): the TRK-2-34 [1]_ auxiliary quantities of each tracking pass.
+        :meth:`observed_measurements` reads it from the tracking file (each
+        SFDU record aligned to the measurement epochs by time tag), and
+        :meth:`default_seqranging_aux` builds one for synthetic measurements.
+        See :class:`~scarabaeus.SequentialRangingAux` for its fields: the range
+        unit ``RU`` (from the SFDU 7 exciter scalars) and modulo ``M`` [RU],
+        turnaround ratio ``M2_num``/``M2_den`` (SFDU 16), uplink frequency and
+        station calibrations (SFDU 7), time-tag delays and z-height
+        corrections (SFDUs 2 and 3), transponder and array delays, the ranging
+        type and version, the outlier flags and the SFDU 9 ramp table.
+        Defaults to ``None``.
     computed_measurements_dict : dict, optional
-        Auxiliary tracking-data dictionary required by
-        :meth:`computed_measurements` (only optional when the model is used
-        for observed measurements alone). Holds the TRK-2-34 [1]_ auxiliary
-        quantities of each tracking pass, typically extracted from the DSN
-        TRK-2-34 archive SFDU records — see the OSIRIS-REx real-measurement
-        tutorial (``advanced_RealMSR_OSIRIS_REx_OD``) for a worked example of
-        building it. Unless noted otherwise, each key maps to a list/array
-        with one entry per observation epoch:
-
-        * ``'RU'`` : seconds-to-Range-Unit conversion factor
-          (pre-frequency-multiplication), derived from the SFDU 7 exciter
-          scalars as ``16 * exc_scalar_num / exc_scalar_den``.
-        * ``'M'`` : sequential-ranging modulo [RU] (SFDU 7); computed range
-          observables are reported modulo this value.
-        * ``'M2_num'``, ``'M2_den'`` : numerator and denominator of the
-          spacecraft transponder turn-around ratio ``M2`` (SFDU 16).
-        * ``'ul_freq'`` : uplink frequency at the time tag [Hz]
-          (SFDU 7, TRK-2-34 3-70).
-        * ``'rcv_time_tag_delay'``, ``'transmit_time_tag_delay'`` : receiver
-          and transmitter time-tag delays [s] (TRK-2-34 3-10/3-11); ``-1``
-          marks an invalid entry and is treated as 0.
-        * ``'ul_zheight_corr'``, ``'dl_zheight_corr'`` : uplink and downlink
-          z-height corrections [s] (SFDUs 2 and 3); ``-99.0`` marks an
-          invalid entry and is treated as 0.
-        * ``'ul_stn_cal'``, ``'dl_stn_cal'`` : uplink and downlink
-          ground-station calibrations [RU] (SFDU 7, TRK-2-34 3-68).
-        * ``'scft_transpd_delay'`` : spacecraft transponder delay [RU],
-          scalar (mission constant).
-        * ``'scft_transpd_delay_s'`` : the same transponder delay expressed
-          in seconds, scalar.
-        * ``'array_delay'`` : arraying-equipment path delay [s], optional;
-          ``-1`` / ``-99`` mark invalid entries and are treated as 0.
-        * ``'exc_scalar_num'``, ``'exc_scalar_den'`` : exciter scalars
-          (SFDU 7), optional; written with generated measurements so that
-          ``'RU'`` can be read back.
-        * ``'rng_type'``, ``'version_num'`` : ranging type and format version
-          (SFDU 7), optional; carried into generated measurements.
-        * ``'ramp_sec'``, ``'ramp_day'``, ``'ramp_freq'``, ``'ramp_rate'``,
-          ``'ramp_type'`` : transmitter frequency ramp table (SFDU 9) —
-          seconds of day, day of year, ramp reference frequency [Hz], ramp
-          rate [Hz/s], and ramp type of each ramp record (one entry per ramp
-          record, not per observation).
-        * ``'ramp_year'`` : year of each ramp record (SFDU 9 ``year``),
-          optional; needed when the ramp table or a round trip crosses a new
-          year.
-
-        Defaults to ``None``.
-    partials_method : {"analytical", "fd"}, optional
-        Which H-tilde implementation to use. ``"analytical"`` (the default) uses
-        the Moyer partials, which differentiate the same light-time solution the
-        forward model produced and reuse its cached endpoints, for roughly 380x
-        less cost than ``"fd"`` on this model. ``"fd"`` finite-differences the
-        real forward model -- one full forward run per state component, slow,
-        but it differentiates exactly the observable being fitted. Defaults to
-        ``None``, i.e. ``"analytical"``.
-    eps_dict : dict, optional
-        Perturbation magnitudes for finite-difference partials. Spacecraft
-        entries are keyed ``dx`` to ``dvz``; station, Earth-orientation,
-        zenith-delay and electronic-delay entries are keyed by StateDefinition
-        parameter kind, e.g. ``gs_delta_location_CYL``, ``eop_delta_ut1`` or
-        ``transponder_delay_bias``, and are read only by
-        ``partials_method="fd"`` -- the analytical partials differentiate those
-        parameters in closed form. Omitted keys fall back to the in-code
-        defaults; see :attr:`~scarabaeus.Measurement.station_eps_defaults`.
-        Defaults to ``None``.
-    media_corrections : MediaCorrections, optional
-        Media-correction object (troposphere / ionosphere). Defaults to ``None``.
-    light_time_frame : {"barycentric", "geocentric"}, optional
-        Space-time frame of the round-trip light-time solution. ``"barycentric"``
-        (Moyer 2000, Sec. 8.3.6) is valid for any spacecraft. ``"geocentric"``
-        (Moyer 2000, Sec. 8.3.1) keeps only the Earth's relativistic delay and is
-        meant for spacecraft near the Earth; see
-        :meth:`~scarabaeus.Measurement._compute_geocentric_RTLT` for what it
-        neglects. Defaults to ``"barycentric"``.
-    rlt_bodies : tuple, optional
-        ``(spice_id, GM)`` pairs of the bodies other than the Sun in the
-        relativistic light-time term. Defaults to ``None``, i.e.
-        :attr:`Constants.RLT_BODIES`; an empty tuple leaves only the Sun. The
-        default takes Mars, Jupiter and Saturn at their barycentres, which is
-        not accurate enough for a Jupiter or Saturn orbiter: pass the planet
-        centres instead (see :attr:`Constants.RLT_BODIES`).
+        Deprecated: the same data as a dict, converted with
+        :meth:`SequentialRangingAux.from_dict` (the legacy key names
+        ``outlier_flag_sranging`` and ``year/doy/sec_SFDU7`` are accepted).
+        Pass *aux* instead. Defaults to ``None``.
     solar_corona : bool, optional
         Apply the solar-corona delay to the light time. Defaults to ``True``.
     electronic_delays : bool, optional
-        Apply the time-tag, z-height, spacecraft transponder and arraying
-        delays of ``computed_measurements_dict``. Defaults to ``True``.
+        Apply the time-tag, spacecraft transponder and arraying delays of
+        :attr:`aux`. The z-height corrections of :attr:`aux` are never
+        applied: the DSN has already taken them out of the range observable
+        (TRK-2-34 Note 76). Defaults to ``True``.
     light_time_settings : dict, optional
         Convergence settings of the light-time solution, any of the keys of
         :attr:`Measurement.LIGHT_TIME_SETTINGS`: ``"tolerance"`` [s],
@@ -194,6 +134,14 @@ class SequentialRangingReal(Measurement):
         take the default. Raise the tolerance for a spacecraft beyond about
         8 AU, where 1e-12 s is below the float spacing of the light time and a
         leg runs to ``max_iterations``. Defaults to ``None``, i.e. all defaults.
+    et_tai_bodies : tuple, optional
+        ``(spice_id, GM)`` pairs of the Jupiter and Saturn terms of the ET-TAI
+        series that converts the station's TAI epochs to TDB (Moyer 2000,
+        eq. 2-26), in either light-time frame. Defaults to ``None``, i.e.
+        :attr:`Constants.ET_TAI_BODIES`, the Jupiter and Saturn system
+        barycentres; an empty tuple drops the terms. Pass the planet centres to
+        reproduce the series of earlier versions; see
+        :attr:`Constants.ET_TAI_BODIES` for the difference.
 
     See Also
     --------
@@ -207,24 +155,35 @@ class SequentialRangingReal(Measurement):
            DSN No. 820-013, TRK-2-34, Rev. N.
     """
 
-    AUX_KEYS = Measurement.TrackingAuxKeys(
-        required=(
-            "RU", "M", "M2_num", "M2_den", "ul_freq",
-            "rcv_time_tag_delay", "transmit_time_tag_delay",
-            "ul_zheight_corr", "dl_zheight_corr", "ul_stn_cal", "dl_stn_cal",
-        ),
-        optional=(
-            "array_delay", "exc_scalar_num", "exc_scalar_den",
-            "rng_type", "version_num",
-        ),
-        record_fields={
-            "rng_modulo": "M",
-            "scft_transpd_turn_num": "M2_num",
-            "scft_transpd_turn_den": "M2_den",
-        },
-        outlier_flag="outlier_flag_sranging",
-    )
-    """Auxiliary-data layout of this model."""
+    AUX_CLASS = SequentialRangingAux
+    """Auxiliary-data class of this model."""
+
+    MEAS_NAME = "2W_sranging"
+    """Block of a tracking file holding the observations: the TRK-2-34 name
+    of two-way sequential ranging, so a simulated pass reads like a real one
+    and can share a file with the Doppler of the same station
+    (:meth:`~scarabaeus.Measurement.write_tracking_files`)."""
+
+    RANGE_MODULO = 1073741824
+    """Default sequential-ranging code modulo, :math:`2^{30}`, the starting
+    :attr:`range_modulo` of a model.
+
+    The observable wraps at this count, so a range change larger than the
+    modulo is ambiguous. Carried per observation in the auxiliary data
+    because a pass may use a shorter code.
+    """
+
+    RANGING_TYPE = 0
+    """Default SFDU 7 ``rng_type`` code of simulated sequential ranging, the
+    starting :attr:`ranging_type` of a model."""
+
+    RANGING_VERSION = 2
+    """Default SFDU 7 ``version_num`` of simulated sequential ranging, the
+    starting :attr:`ranging_version` of a model."""
+
+    # Units of the computed range (RU, dimensionless) and of the files the
+    # model writes
+    _MEAS_UNITS = unitless
 
     # -------------#
     # Constructor #
@@ -247,6 +206,8 @@ class SequentialRangingReal(Measurement):
         solar_corona: bool = True,
         electronic_delays: bool = True,
         light_time_settings: dict = None,
+        et_tai_bodies: tuple = None,
+        aux: SequentialRangingAux = None,
     ):
         super().__init__(name, instrument)
 
@@ -264,12 +225,24 @@ class SequentialRangingReal(Measurement):
         self.compute_partials = self._compute_partials
         self.eps_dict = eps_dict
         self.computed_measurements = self.computed_measurements
-        self._computed_measurements_dict = computed_measurements_dict
+        if computed_measurements_dict is not None:
+            if aux is not None:
+                raise TypeError(
+                    "Pass aux or the deprecated computed_measurements_dict, not both."
+                )
+            warnings.warn(
+                "The computed_measurements_dict argument is deprecated; pass "
+                "aux=SequentialRangingAux(...).", DeprecationWarning, stacklevel=2,
+            )
+            aux = SequentialRangingAux.from_dict(computed_measurements_dict, check_coverage=False)
+        self.aux = aux
         self._measurement_type = "SequentialRangingReal"
+        self._units_label = "RU"
         self._station_override = None
 
         # Light-time corrections
         self._rlt_bodies = rlt_bodies
+        self._et_tai_bodies = et_tai_bodies
         self._solar_corona = solar_corona
         self._electronic_delays = electronic_delays
 
@@ -281,6 +254,59 @@ class SequentialRangingReal(Measurement):
         self._light_time_frame = Measurement._resolve_light_time_frame(light_time_frame)
         self._light_time_settings = Measurement._resolve_light_time_settings(
             light_time_settings
+        )
+
+        cls = type(self)
+        self.range_modulo = cls.RANGE_MODULO
+        self.ranging_type = cls.RANGING_TYPE
+        self.ranging_version = cls.RANGING_VERSION
+
+    # ------------#
+    # Properties #
+    # ------------#
+    @property
+    def range_modulo(self) -> int:
+        """
+        Code modulo [RU] of the sequential ranging
+        :meth:`default_seqranging_aux` simulates, a positive whole number.
+        Starts as :attr:`RANGE_MODULO`.
+
+        A real pass keeps the modulo of its tracking file.
+        """
+        return self._range_modulo
+
+    @range_modulo.setter
+    def range_modulo(self, value: int) -> None:
+        self._range_modulo = Measurement._radiometric_default(
+            "range_modulo", value, integer=True, minimum=0, strict=True
+        )
+
+    @property
+    def ranging_type(self) -> int:
+        """
+        SFDU 7 ``rng_type`` code of the simulated sequential ranging. Starts
+        as :attr:`RANGING_TYPE`.
+        """
+        return self._ranging_type
+
+    @ranging_type.setter
+    def ranging_type(self, value: int) -> None:
+        self._ranging_type = Measurement._radiometric_default(
+            "ranging_type", value, integer=True, minimum=0
+        )
+
+    @property
+    def ranging_version(self) -> int:
+        """
+        SFDU 7 ``version_num`` of the simulated sequential ranging. Starts as
+        :attr:`RANGING_VERSION`.
+        """
+        return self._ranging_version
+
+    @ranging_version.setter
+    def ranging_version(self, value: int) -> None:
+        self._ranging_version = Measurement._radiometric_default(
+            "ranging_version", value, integer=True, minimum=0
         )
 
     # ---------#
@@ -336,8 +362,8 @@ class SequentialRangingReal(Measurement):
         Raises
         ------
         Measurement.AuxDataError
-            If ``computed_measurements_dict`` is missing, lacks a key, or holds
-            a per-epoch entry whose length differs from the epochs.
+            If :attr:`aux` is missing or describes another number of
+            observations than the epochs.
         Measurement.MissingSigmaError
             If ``noisy`` is True and the model has no ``sigma``.
         Measurement.StationKernelRequiredError
@@ -348,7 +374,7 @@ class SequentialRangingReal(Measurement):
             the epoch and the target, and chains the original error.
         RampTableManager.RampTableYearError
             If the ramp table or a round trip crosses a new year and
-            ``computed_measurements_dict`` has no ``'ramp_year'``.
+            :attr:`aux` has no ``ramp_year``.
         MediaCorrections.IncompleteTroposphereError
             If ``media_corrections`` has only one of the two troposphere files.
         Measurement.MissingPassIndexError
@@ -415,14 +441,22 @@ class SequentialRangingReal(Measurement):
         # Estimated electronic delays [s]: the station's at t1 and t3 and the
         # spacecraft's transponder delay at t2, one value for every pass.
         estimated_delays = self._estimated_electronic_delays(target)
+        # Estimated scale on the solar-corona delay, 1 when not estimated.
+        corona_scale = self._solar_corona_scale()
+        # PPN gamma of the light-time solution, Constants.gamma_GR when not estimated.
+        gamma = self._gamma_rel()
+        # Antenna phase center of the spacecraft and axis offset of the
+        # station, read once: both fixed over the arc
+        antenna_offset = self._antenna_offset_function(target)
+        axis_offset = self._axis_offset_solver_argument(self.instrument)
 
         # 2. Extract aux_dictionary quantities, one entry per epoch
         tt_et = np.atleast_1d(epoch_array.times.values)
         aux_dict = self._aux_per_epoch(len(tt_et))
-        RU = aux_dict["RU"]  # RU conversion factor (pre-frequency multiplication factor)
-        M = aux_dict["M"]  # Modulo M [RU]
-        M2_num = aux_dict["M2_num"]  # Spacecraft turn-around ratio (NUMERATOR)
-        M2_den = aux_dict["M2_den"]  # Spacecraft turn-around ratio (DENOMINATOR)
+        RU = aux_dict.RU  # RU conversion factor (pre-frequency multiplication factor)
+        M = aux_dict.M  # Modulo M [RU]
+        M2_num = aux_dict.M2_num  # Spacecraft turn-around ratio (NUMERATOR)
+        M2_den = aux_dict.M2_den  # Spacecraft turn-around ratio (DENOMINATOR)
         M2 = M2_num / M2_den  # Spacecraft turn-around ratio
 
         # 3. Compute receive time t3 (et, and y,d,s), and group the ramp table,
@@ -454,24 +488,27 @@ class SequentialRangingReal(Measurement):
             electronic_delays_dict = Measurement._generate_electronic_delays_dictionary(
                 aux_dict, i, enabled=self._electronic_delays
             )
-            # The estimated delays add to the tracking data's own, whether or
-            # not those are applied: t1 to the uplink z-height correction, t2
-            # to the transponder delay and t3 to the downlink z-height
+            # The tracking data's z-height corrections are not applied: the DSN
+            # has already taken them out of the range observable (TRK-2-34
+            # Note 76), so adding them again would move each station by its
+            # own z-height. Doppler, which the DSN does not correct, keeps them.
+            # The estimated delays still enter, whether or not the tracking
+            # data's own are applied: t1 as the uplink z-height correction, t2
+            # added to the transponder delay and t3 as the downlink z-height
             # correction. Those three enter only the uplink and downlink delays
             # of the light time; the time-tag delays would also move t3.
-            electronic_delays_dict["ul_zheight_corr"] = (
-                electronic_delays_dict["ul_zheight_corr"] + estimated_delays["t1"])
+            electronic_delays_dict["ul_zheight_corr"] = estimated_delays["t1"]
             electronic_delays_dict["scft_transpd_delay_s"] = (
                 electronic_delays_dict["scft_transpd_delay_s"] + estimated_delays["t2"])
-            electronic_delays_dict["dl_zheight_corr"] = (
-                electronic_delays_dict["dl_zheight_corr"] + estimated_delays["t3"])
+            electronic_delays_dict["dl_zheight_corr"] = estimated_delays["t3"]
             # Pack a dictionary for Solar Corona delays (a zero uplink
             # frequency turns the corona delay off; the ramp gives the
             # frequency at t1)
             solar_corona_dict = {
                 "M2": M2[i],
-                "ul_freq": aux_dict["ul_freq"][i] if self._solar_corona else 0.0,
+                "ul_freq": aux_dict.ul_freq[i] if self._solar_corona else 0.0,
                 "ramp": ramp_data,
+                "coefficient": self._solar_corona_coefficient,
             }
             # Generate the rtlt's
 
@@ -485,7 +522,11 @@ class SequentialRangingReal(Measurement):
                     delta_partials=delta,
                     station_correction=station_correction,
                     rlt_bodies=self._rlt_bodies,
+                    et_tai_bodies=self._et_tai_bodies,
                     light_time_settings=getattr(self, "_light_time_settings", None),
+                    gamma=gamma,
+                    antenna_offset=antenna_offset,
+                    axis_offset=axis_offset,
                 )
                 #
             except Exception as e:
@@ -504,15 +545,17 @@ class SequentialRangingReal(Measurement):
                     )
                 ) from e
             #
+            rtlt_i, sc_i = Measurement._apply_solar_corona_scale(rtlt_i, parts_i, corona_scale)
             rtlt.append(rtlt_i)
             t2.append(t2_i)
             t1.append(t1_i)
             # Endpoint detail for the analytical partials. The parts vector packs
             # the per-leg delay breakdown: [1] and [3] are the down- and up-leg GR
-            # (Shapiro) delays, [12] and [14] the down- and up-leg solar corona.
+            # (Shapiro) delays, [12] and [14] the down- and up-leg solar corona,
+            # cached unscaled as the partial of the light time by its scale.
             parts_i = np.asarray(parts_i).ravel()
             _gr_cache.append((float(parts_i[1]), float(parts_i[3])))
-            _sc_cache.append(float(parts_i[12]) + float(parts_i[14]))
+            _sc_cache.append(sc_i)
             update(i)
             #
         close()
@@ -580,18 +623,23 @@ class SequentialRangingReal(Measurement):
             # Endpoint transmit frequency for the analytical partials. Taken here
             # rather than in the media branch below so it is recorded whether or
             # not media corrections are applied; ul_freq is the unramped fallback.
-            _f_t1_cache.append(float(aux_int.get("f_iq1", aux_dict["ul_freq"][i])))
+            _f_t1_cache.append(float(aux_int.get("f_iq1", aux_dict.ul_freq[i])))
             #
             sranging_meas = (RU[i] * f_int) % M[i] + bias_RU[i]
 
-            # 7.2 Add the correction term as per [1], Note 39 # NOTE: electronic delays works better following Moyer instead of [1], including them in the precise_RTLT instead
-            # sranging_calib_corr_i = SequentialRangingReal._compute_sranging_correction(electronic_delays_dict, RU[i], aux_dict['ul_freq'][i]) # Method (2), compute the correction term
-            sranging_calib_corr_i = 0  # Method (1), do NOT compute the correction term, delays are already accounted in the precise RTLT
-            sranging_meas_corr = sranging_meas - sranging_calib_corr_i
+            # 7.2 Electronic delays. No calibration term is applied here: the
+            # range observable of a TRK-2-34 file is the measured range less
+            # the RU-domain correction of Note 76 (station calibrations less
+            # the time-tag and array delays, the z-height corrections and the
+            # file's transponder delay), so the DSN has already applied it.
+            # The delays that correction leaves in the observable (time tags,
+            # the transponder delay the file does not carry) are in the
+            # precise round-trip light time instead (Moyer). Applying the
+            # correction to the computed range as well would count it twice.
 
             # 7.3 Add media correction effects
             if media_corrections is None:
-                sranging_meas_list.append(sranging_meas_corr)
+                sranging_meas_list.append(sranging_meas)
             else:
                 if (
                     aux_int["n_segments"] >= 1
@@ -615,10 +663,7 @@ class SequentialRangingReal(Measurement):
                     )  # Moyer 10-27, [s]
                     # Add delay into measurement
                     p_total_RU = p_total_s * RU[i] * f_t1  # Moyer 13-127
-                    sranging_meas_media = (
-                        sranging_meas + p_total_RU - sranging_calib_corr_i
-                    )
-                    sranging_meas_list.append(sranging_meas_media)
+                    sranging_meas_list.append(sranging_meas + p_total_RU)
                     # Keep track of the media correction used
                     # .values because the media delays are unit-bearing now;
                     # ArrayWUnits refuses comparison against a bare number.
@@ -627,7 +672,7 @@ class SequentialRangingReal(Measurement):
                     if (p_iono_t3.values != 0.0) or (p_iono_t1.values != 0.0):
                         used_iono_flag[i] = 1
                 else:
-                    sranging_meas_list.append(sranging_meas_corr)
+                    sranging_meas_list.append(sranging_meas)
 
         # 7.4 Print which media corrections are being applied (tropo/iono) - for debugging purposes
         if media_corrections is not None:
@@ -653,11 +698,9 @@ class SequentialRangingReal(Measurement):
         # Noise, for simulating observations. Predicted measurements for a
         # filter are computed with noisy=False and are left untouched.
         if noisy:
-            meas_awu = meas_awu + Noise().generate_AWGN_with_units(
-                mu=0.0,
-                sigma=self.sigma.values,
-                units=self.sigma.units,
-                count=len(sranging_meas_list),
+            meas_awu = meas_awu + ArrayWUnits(
+                self._measurement_noise(meas_awu.units, len(sranging_meas_list)),
+                meas_awu.units,
             )
 
         # Publish the endpoint cache for the analytical (Moyer) partials. Keyed by
@@ -743,233 +786,6 @@ class SequentialRangingReal(Measurement):
     # endpoints rather than re-solving, which is what makes them ~two orders of
     # magnitude cheaper than the finite-difference path.
 
-    def _h_tilde_tropo_z_dry(
-        self,
-        E_t3: float,
-        E_t1: float,
-        RU: float,
-        f_t1: float,
-    ) -> float:
-        """
-        Partial of the sequential-ranging observable with respect to a dry zenith
-        troposphere delay correction.
-
-        Parameters
-        ----------
-        E_t3 : float
-            Elevation of the spacecraft at the station at reception :math:`t_3`
-            [rad].
-        E_t1 : float
-            Elevation at transmission :math:`t_1` [rad].
-        RU : float
-            Range-unit factor of the observation (:attr:`DSNBand.range_unit`).
-        f_t1 : float
-            Transmitter frequency at :math:`t_1` [Hz].
-
-        Returns
-        -------
-        float
-            :math:`\\partial\\rho_{RU} / \\partial\\Delta\\rho_{z,dry}` [RU/m].
-
-        Notes
-        -----
-        The zenith correction maps onto each leg through the Chao dry mapping
-        function :math:`R_{dry}` (Moyer eqs. 10-7 and 10-8) and is converted to range
-        units as in Moyer eq. 13-127:
-
-        .. math::
-
-            \\frac{\\partial\\rho_{RU}}{\\partial\\Delta\\rho_{z,dry}} =
-                \\frac{RU\\, f_{T}(t_1)}{c}
-                \\left( R_{dry}(E_{t_3}) + R_{dry}(E_{t_1}) \\right)
-
-        with :math:`c` in m/s and :math:`\\Delta\\rho_{z,dry}` the additive
-        correction to the modelled zenith dry delay [m].
-
-        References
-        ----------
-        .. [1] Moyer, T. D. (2000). *Formulation for Observed and Computed Values of
-           Deep Space Network Data Types for Navigation*. JPL Monograph 2,
-           eqs. 10-7, 10-8 and 13-127.
-        """
-        R_dry_t3, _ = MediaCorrections.chao_mapping(E_t3)
-        R_dry_t1, _ = MediaCorrections.chao_mapping(E_t1)
-        c_m_per_s = float(constants.c.values) * constants.km_to_m
-        return float(RU * f_t1 / c_m_per_s * (R_dry_t3 + R_dry_t1))
-
-    def _h_tilde_tropo_z_wet(
-        self,
-        E_t3: float,
-        E_t1: float,
-        RU: float,
-        f_t1: float,
-    ) -> float:
-        """
-        Partial of the sequential-ranging observable with respect to a wet zenith
-        troposphere delay correction.
-
-        Parameters
-        ----------
-        E_t3 : float
-            Elevation of the spacecraft at the station at reception :math:`t_3`
-            [rad].
-        E_t1 : float
-            Elevation at transmission :math:`t_1` [rad].
-        RU : float
-            Range-unit factor of the observation (:attr:`DSNBand.range_unit`).
-        f_t1 : float
-            Transmitter frequency at :math:`t_1` [Hz].
-
-        Returns
-        -------
-        float
-            :math:`\\partial\\rho_{RU} / \\partial\\Delta\\rho_{z,wet}` [RU/m].
-
-        Notes
-        -----
-        The same expression as :meth:`_h_tilde_tropo_z_dry` with the Chao wet
-        mapping function (Moyer eq. 10-10):
-
-        .. math::
-
-            \\frac{\\partial\\rho_{RU}}{\\partial\\Delta\\rho_{z,wet}} =
-                \\frac{RU\\, f_{T}(t_1)}{c}
-                \\left( R_{wet}(E_{t_3}) + R_{wet}(E_{t_1}) \\right)
-
-        References
-        ----------
-        .. [1] Moyer, T. D. (2000). *Formulation for Observed and Computed Values of
-           Deep Space Network Data Types for Navigation*. JPL Monograph 2,
-           eqs. 10-7, 10-10 and 13-127.
-        """
-        _, R_wet_t3 = MediaCorrections.chao_mapping(E_t3)
-        _, R_wet_t1 = MediaCorrections.chao_mapping(E_t1)
-        c_m_per_s = float(constants.c.values) * constants.km_to_m
-        return float(RU * f_t1 / c_m_per_s * (R_wet_t3 + R_wet_t1))
-
-    def _h_tilde_iono_bias(
-        self,
-        f_t3: float,
-        f_t1: float,
-        p_iono_t3: float,
-        p_iono_t1: float,
-        RU: float,
-        f_t1_hz: float,
-    ) -> float:
-        """
-        Partial of the sequential-ranging observable with respect to the ionosphere
-        scale factor :math:`b_{iono}`.
-
-        Parameters
-        ----------
-        f_t3 : float
-            Downleg frequency at reception :math:`t_3` [Hz]. Not used; the path
-            delays already carry it.
-        f_t1 : float
-            Uplink frequency at transmission :math:`t_1` [Hz]. Not used; see
-            ``f_t1_hz``.
-        p_iono_t3 : float
-            Nominal ionospheric path delay on the downleg [m].
-        p_iono_t1 : float
-            Nominal ionospheric path delay on the upleg [m].
-        RU : float
-            Range-unit factor of the observation (:attr:`DSNBand.range_unit`).
-        f_t1_hz : float
-            Transmitter frequency at :math:`t_1` [Hz] used for the conversion to
-            range units.
-
-        Returns
-        -------
-        float
-            :math:`\\partial\\rho_{RU} / \\partial b_{iono}` [RU].
-
-        Notes
-        -----
-        :math:`b_{iono}` multiplies the nominal ionospheric correction (nominally 1,
-        Moyer eq. 10-11), so the partial is the nominal correction itself, converted
-        to range units as in Moyer eq. 13-127:
-
-        .. math::
-
-            \\frac{\\partial\\rho_{RU}}{\\partial b_{iono}} =
-                \\frac{RU\\, f_{T}(t_1)}{c}
-                \\left( p_{iono}(t_3) + p_{iono}(t_1) \\right)
-
-        with :math:`c` in m/s. The sign is positive for ranging (group delay, Moyer
-        eq. 10-27) and negative for Doppler.
-
-        References
-        ----------
-        .. [1] Moyer, T. D. (2000). *Formulation for Observed and Computed Values of
-           Deep Space Network Data Types for Navigation*. JPL Monograph 2,
-           eqs. 10-11, 10-27 and 13-127.
-        """
-        # The nominal iono corrections are p_iono_t3 and p_iono_t1 [m].
-        c_m_per_s = float(constants.c.values) * constants.km_to_m
-        return float(RU * f_t1_hz / c_m_per_s * (p_iono_t3 + p_iono_t1))
-
-    def _get_elevation_rad(self, target_name: str, et: float, gs_name: str) -> float:
-        """
-        Elevation of the target at a ground station.
-
-        The elevation feeds the Chao mapping functions of the troposphere partials,
-        which are only meaningful above the horizon.
-
-        Parameters
-        ----------
-        target_name : str
-            SPICE name of the target.
-        et : float
-            Epoch [ET s].
-        gs_name : str
-            SPICE name of the ground station; its ``<gs_name>_TOPO`` frame must be
-            loaded.
-
-        Returns
-        -------
-        float
-            Elevation angle [rad], light-time corrected.
-
-        Raises
-        ------
-        RuntimeError
-            If SPICE cannot compute the elevation. This is a kernel problem
-            (station TOPO frame, ephemeris coverage), not a low-elevation pass,
-            so no elevation is substituted.
-
-        Warns
-        -----
-        UserWarning
-            If the target is at or below the station's horizon, where the
-            troposphere mapping partials are not reliable.
-        """
-        rad_units = Units.get_units("rad")
-        try:
-            E_awu = SpiceManager.get_elevation_angle(target_name, et, gs_name, abcorr="LT")
-            E = float(ArrayWUnits.get_value_in_target_units(E_awu, rad_units))
-        except Exception as err:
-            try:
-                utc = SpiceManager.et2utc(et)
-            except Exception:
-                utc = "unavailable"
-            raise RuntimeError(
-                f"{type(self).__name__}: elevation of {target_name} from "
-                f"{gs_name} could not be computed at {et} ET ({utc} UTC) for "
-                f"the troposphere partials in dataset '{self.name}'. Check that "
-                f"the {gs_name}_TOPO frame and the ephemeris covering this epoch "
-                f"are loaded.\n  cause : {type(err).__name__}: {err}"
-            ) from err
-        if E <= 0.0:
-            warnings.warn(
-                f"{type(self).__name__}: {target_name} is below the horizon at "
-                f"{gs_name} at {et} ET (elevation {np.degrees(E):.3f} deg) in "
-                f"dataset '{self.name}'. The troposphere mapping partials are not "
-                f"reliable there; this measurement is below any elevation mask "
-                f"and should be flagged.",
-                stacklevel=2,
-            )
-        return E
-
     def _compute_h_tilde_pos_moyer(
         self,
         n_hat_down: np.ndarray,
@@ -977,6 +793,7 @@ class SequentialRangingReal(Measurement):
         v_sc: np.ndarray,
         v_gs: np.ndarray,
         c: float,
+        attitude_jacobian: np.ndarray = None,
     ) -> list:
         """
         Exact two-way range position partial at the spacecraft reflection time
@@ -993,6 +810,10 @@ class SequentialRangingReal(Measurement):
             Station velocity at :math:`t_1` in the light-time frame [km/s].
         c : float
             Speed of light [km/s].
+        attitude_jacobian : np.ndarray, optional
+            :meth:`Measurement._antenna_offset_jacobian` at :math:`t_2`, shape
+            (3, 6), when the phase-center offset rotates with an attitude that
+            follows the spacecraft state. Defaults to None (no such offset).
 
         Returns
         -------
@@ -1011,8 +832,12 @@ class SequentialRangingReal(Measurement):
             \\frac{\\partial\\rho_{RU}}{\\partial\\mathbf{r}(t_2)} = F(t_1)\\,
                 \\frac{\\partial\\rho}{\\partial\\mathbf{r}_{SC}(t_2)}
 
-        :math:`\\rho` is geometric in the reflection-time position, so this is the only
-        non-zero state partial at :math:`t_2`. The gradient of
+        :math:`\\rho` is geometric in the reflection-time position of the phase
+        center, :math:`\\mathbf{r}_{SC} + C\\,\\mathbf{p}_b`. With an attitude that
+        follows the spacecraft state (``"nadirPointingSun"``) the offset moves
+        with it, so the gradient :math:`\\mathbf{g}` becomes
+        :math:`\\mathbf{g}\\,(I + J_r)`, :math:`J_r` the position block of
+        ``attitude_jacobian``. The gradient of
         :meth:`Measurement.rtlt_grad_pos_exact` includes the :math:`v/c` corrections
         of Moyer eqs. 12-12 and 12-17, with the station velocity in the upleg
         denominator, :math:`\\dot{p}_{12} = \\hat{\\mathbf{r}}_{12} \\cdot \\mathbf{v}_{GS}`.
@@ -1024,22 +849,45 @@ class SequentialRangingReal(Measurement):
            eqs. 12-12, 12-17, 12-23 and 13-128.
         """
         grad = Measurement.rtlt_grad_pos_exact(n_hat_down, n_hat_up, v_sc, v_gs, c)
+        # The phase center rides on a state-following attitude: g (I + J_r)
+        if attitude_jacobian is not None:
+            grad = grad + grad @ attitude_jacobian[:, 0:3]
         return list(grad * c / 2.0)
 
-    def _compute_h_tilde_vel_moyer(self) -> list:
+    def _compute_h_tilde_vel_moyer(
+        self,
+        n_hat_down: np.ndarray = None,
+        n_hat_up: np.ndarray = None,
+        v_sc: np.ndarray = None,
+        v_gs: np.ndarray = None,
+        c: float = None,
+        attitude_jacobian: np.ndarray = None,
+    ) -> list:
         """
-        Velocity partial of the range at the reflection time :math:`t_2`, which is
-        zero.
+        Velocity partial of the range at the reflection time :math:`t_2`.
+
+        Parameters
+        ----------
+        n_hat_down, n_hat_up, v_sc, v_gs, c
+            As in :meth:`_compute_h_tilde_pos_moyer`; used only with
+            ``attitude_jacobian``. Default to None.
+        attitude_jacobian : np.ndarray, optional
+            :meth:`Measurement._antenna_offset_jacobian` at :math:`t_2`, shape
+            (3, 6). Defaults to None, for which the partial is zero.
 
         Returns
         -------
         list of float
-            ``[0.0, 0.0, 0.0]``.
+            :math:`(c/2)\\, \\mathbf{g}\\, J_v` [-], with :math:`J_v` the velocity
+            block of ``attitude_jacobian``, or ``[0.0, 0.0, 0.0]`` without it.
 
         Notes
         -----
-        A round-trip light time depends only on the spacecraft position at
-        :math:`t_2`, not on its velocity (Moyer eq. 12-23). The velocity sensitivity at
+        A round-trip light time depends only on the position of the phase center
+        at :math:`t_2`, not on its velocity (Moyer eq. 12-23). The center of
+        mass gives no velocity term; the phase-center offset does when the
+        attitude is built from the spacecraft velocity (``"nadirPointingSun"``),
+        since :math:`C\\,\\mathbf{p}_b` then moves with it. The velocity sensitivity at
         the filter epoch comes from the STM mapping the filter applies downstream,
 
         .. math::
@@ -1047,9 +895,15 @@ class SequentialRangingReal(Measurement):
             H_{k,0} = \\left[ \\frac{\\partial\\rho}{\\partial\\mathbf{r}}, \\mathbf{0} \\right]
                 \\Phi(t_0, t_2)
 
-        so a non-zero velocity term here would count that mapping twice.
+        so a center-of-mass velocity term here would count that mapping twice;
+        the attitude term is a direct dependence the STM does not hold.
         """
-        return [0.0, 0.0, 0.0]
+        # Center of mass only: the light time does not see the velocity
+        if attitude_jacobian is None:
+            return [0.0, 0.0, 0.0]
+        # The attitude turns the offset with the velocity: g J_v
+        grad = Measurement.rtlt_grad_pos_exact(n_hat_down, n_hat_up, v_sc, v_gs, c)
+        return list(grad @ attitude_jacobian[:, 3:6] * c / 2.0)
 
     def _compute_analytical_partials(
         self, target: Spacecraft, epoch_array: EpochArray, frame: Frame = J2000
@@ -1172,13 +1026,22 @@ class SequentialRangingReal(Measurement):
                 self.instrument.name, t2 - rho_up / c_val, frame.name
             )
 
+            # Derivative of the phase-center offset by the spacecraft state at
+            # t2, None unless the attitude follows that state (nadirPointingSun)
+            attitude_jacobian = self._antenna_offset_jacobian(
+                target, float(np.asarray(t2).reshape(-1)[0]), frame.name)
+            # Light-time geometry the two state helpers share
+            geometry = (n_hat_down, n_hat_up, v_sc_t2, v_gs_t1, c_val)
+
             # Stack h_tilde based on StateVector components
             h_tilde = []
             target_sid = getattr(target, "spice_id", None)
 
             if self._state_definition is None:
-                h_tilde.extend(self._compute_h_tilde_pos_moyer(n_hat_down, n_hat_up, v_sc_t2, v_gs_t1, c_val))
-                h_tilde.extend(self._compute_h_tilde_vel_moyer())
+                h_tilde.extend(self._compute_h_tilde_pos_moyer(
+                    *geometry, attitude_jacobian=attitude_jacobian))
+                h_tilde.extend(self._compute_h_tilde_vel_moyer(
+                    *geometry, attitude_jacobian=attitude_jacobian))
             else:
                 for component_def in self._state_definition:
                     component = component_def[0]
@@ -1188,15 +1051,20 @@ class SequentialRangingReal(Measurement):
                     if state_allowed["position"][2].match(component):
                         if comp_body_sid == target_sid:
                             h_tilde.extend(self._compute_h_tilde_pos_moyer(
-                                n_hat_down, n_hat_up, v_sc_t2, v_gs_t1, c_val
-                            ))
+                                *geometry, attitude_jacobian=attitude_jacobian))
                         else:
                             h_tilde.extend([0.0] * 3)
 
                     elif state_allowed["velocity"][2].match(component):
-                        # Zero at t2 (ρ is geometric in position); the filter's
-                        # Φ(t0,t2) produces the epoch-velocity sensitivity.
-                        h_tilde.extend(self._compute_h_tilde_vel_moyer())
+                        # Zero at t2 for the center of mass (ρ is geometric in
+                        # position); the filter's Φ(t0,t2) produces the
+                        # epoch-velocity sensitivity. A nadirPointingSun attitude
+                        # turns the target's phase-center offset with its
+                        # velocity, which adds g J_v.
+                        h_tilde.extend(self._compute_h_tilde_vel_moyer(
+                            *geometry,
+                            attitude_jacobian=(attitude_jacobian
+                                               if comp_body_sid == target_sid else None)))
 
                     elif state_allowed["eta_srp"][2].match(component):
                         # No direct sensitivity: SRP moves the light time only through
@@ -1229,9 +1097,9 @@ class SequentialRangingReal(Measurement):
                             component, component_def[1], comp_body, epoch
                         )
                         if any(bias_partials):
-                            aux_dict = self.computed_measurements_dict
-                            idx = min(i, len(aux_dict["RU"]) - 1)
-                            RU_i = float(aux_dict["RU"][idx])
+                            aux_dict = self._aux
+                            idx = min(i, aux_dict.n_obs - 1)
+                            RU_i = float(aux_dict.RU[idx])
                             f_t1_i = float(self._last_f_t1[i])
                             scale_fac_i = 2.0 * RU_i * f_t1_i / c_val
                             bias_partials = [p / scale_fac_i for p in bias_partials]
@@ -1245,86 +1113,6 @@ class SequentialRangingReal(Measurement):
                     # ---------------------------------------------------- #
                     # Moyer correction partials (Ch. 10 + Eq. 13-127)       #
                     # ---------------------------------------------------- #
-                    elif state_allowed["tropo_z_dry"][2].match(component):
-                        # ∂ρ_RU/∂(Δρ_z_dry) = RU·f_T1/c·(R_dry(E_t3) + R_dry(E_t1))
-                        # Moyer 10-7/10-27/13-127. Downleg at t3 (reception), upleg at
-                        # t1 = t3 − ρ (transmission) — each at its own elevation.
-                        if (
-                            self._media_corrections is not None
-                            and comp_body is not None
-                            and self.instrument.spice_id == comp_body.spice_id
-                        ):
-                            aux_dict = self.computed_measurements_dict
-                            idx = min(i, len(aux_dict["RU"]) - 1)
-                            RU_i = float(aux_dict["RU"][idx])
-                            f_t1_i = float(self._last_f_t1[i])
-                            t3 = float(self._last_tt_et[i])
-                            t1 = t3 - float(self._last_rtlt[i])
-                            E_t3 = self._get_elevation_rad(target.name, t3, self.instrument.name)
-                            E_t1 = self._get_elevation_rad(target.name, t1, self.instrument.name)
-                            # _h_tilde_tropo_z_dry already returns the final ∂ρ_RU/∂param;
-                            # divide by scale_fac_i so the trailing ×scale_fac recovers it.
-                            scale_fac_i = 2.0 * RU_i * f_t1_i / c_val
-                            h_tilde.extend([
-                                self._h_tilde_tropo_z_dry(E_t3, E_t1, RU_i, f_t1_i) / scale_fac_i
-                            ])
-                        else:
-                            h_tilde.extend([0.0])
-
-                    elif state_allowed["tropo_z_wet"][2].match(component):
-                        # ∂ρ_RU/∂(Δρ_z_wet) = RU·f_T1/c·(R_wet(E_t3) + R_wet(E_t1))
-                        if (
-                            self._media_corrections is not None
-                            and comp_body is not None
-                            and self.instrument.spice_id == comp_body.spice_id
-                        ):
-                            aux_dict = self.computed_measurements_dict
-                            idx = min(i, len(aux_dict["RU"]) - 1)
-                            RU_i = float(aux_dict["RU"][idx])
-                            f_t1_i = float(self._last_f_t1[i])
-                            t3 = float(self._last_tt_et[i])
-                            t1 = t3 - float(self._last_rtlt[i])
-                            E_t3 = self._get_elevation_rad(target.name, t3, self.instrument.name)
-                            E_t1 = self._get_elevation_rad(target.name, t1, self.instrument.name)
-                            scale_fac_i = 2.0 * RU_i * f_t1_i / c_val
-                            h_tilde.extend([
-                                self._h_tilde_tropo_z_wet(E_t3, E_t1, RU_i, f_t1_i) / scale_fac_i
-                            ])
-                        else:
-                            h_tilde.extend([0.0])
-
-                    elif state_allowed["iono_delay_bias"][2].match(component):
-                        # ∂ρ_RU/∂b_iono = RU·f_T1/c·(p_iono_t3 + p_iono_t1)
-                        # Moyer 10-11/10-27/13-127. Downleg at t3 with f_t3 = f_t1·M2,
-                        # upleg at t1 with f_t1.  Sign: positive for ranging.
-                        if (
-                            self._media_corrections is not None
-                            and comp_body is not None
-                            and self.instrument.spice_id == comp_body.spice_id
-                        ):
-                            aux_dict = self.computed_measurements_dict
-                            idx = min(i, len(aux_dict["RU"]) - 1)
-                            RU_i = float(aux_dict["RU"][idx])
-                            f_t1_i = float(self._last_f_t1[i])
-                            M2_i = float(aux_dict["M2_num"][idx]) / float(aux_dict["M2_den"][idx])
-                            f_t3_i = f_t1_i * M2_i
-                            t3 = float(self._last_tt_et[i])
-                            t1 = t3 - float(self._last_rtlt[i])
-                            _, p_iono_t3 = self._media_corrections.computed_rtlt_delays(
-                                t3, str(target.spice_id), f_t3_i
-                            )
-                            _, p_iono_t1 = self._media_corrections.computed_rtlt_delays(
-                                t1, str(target.spice_id), f_t1_i
-                            )
-                            # .values: _h_tilde_iono_bias works in bare metres.
-                            p_iono_t3, p_iono_t1 = p_iono_t3.values, p_iono_t1.values
-                            scale_fac_i = 2.0 * RU_i * f_t1_i / c_val
-                            h_tilde.extend([self._h_tilde_iono_bias(
-                                f_t3_i, f_t1_i, p_iono_t3, p_iono_t1, RU_i, f_t1_i
-                            ) / scale_fac_i])
-                        else:
-                            h_tilde.extend([0.0])
-
                     elif state_allowed["gamma_rel"][2].match(component):
                         # ∂ρ_RU/∂γ = F[t1]·∂ρ/∂γ, with each leg's RLT/(1+γ) weighted
                         # by its Moyer 12-12/12-17 factor, since the Shapiro delay sits
@@ -1333,7 +1121,7 @@ class SequentialRangingReal(Measurement):
                         # (barycentric) or spacecraft (geocentric). [Moyer 8-55, 13-128]
                         # Pre-scale (c/2)·∂ρ/∂γ matches the geometric pos/vel convention
                         # so the trailing scale_fac (= 2·RU·f_T1/c) recovers RU.
-                        gamma = float(constants.gamma_GR.values)  # what the light time used
+                        gamma = self._gamma_rel()  # what the light time used
                         w_dn, w_up = Measurement.rtlt_leg_weights(
                             n_hat_down, n_hat_up, v_sc_t2, v_gs_t1, c_val
                         )
@@ -1369,11 +1157,11 @@ class SequentialRangingReal(Measurement):
                         if self._media_corrections is None or parameter is None:
                             h_tilde.extend([0.0] * component_def[1])
                         else:
-                            aux_dict = self.computed_measurements_dict
-                            idx = min(i, len(aux_dict["RU"]) - 1)
-                            RU_i = float(aux_dict["RU"][idx])
+                            aux_dict = self._aux
+                            idx = min(i, aux_dict.n_obs - 1)
+                            RU_i = float(aux_dict.RU[idx])
                             f_t1_i = float(self._last_f_t1[i])
-                            M2_i = float(aux_dict["M2_num"][idx]) / float(aux_dict["M2_den"][idx])
+                            M2_i = float(aux_dict.M2_num[idx]) / float(aux_dict.M2_den[idx])
                             f_t3_i = f_t1_i * M2_i
                             t3 = float(self._last_tt_et[i])
                             t1 = t3 - float(self._last_rtlt[i])
@@ -1395,6 +1183,26 @@ class SequentialRangingReal(Measurement):
                         h_tilde.extend([c_val / 2.0 * self._electronic_delay_partial(
                             component, comp_body, target)])
 
+                    elif state_allowed["antenna_phase_center_offset"][2].match(component):
+                        # The offset moves the spacecraft end by C(t2) p_b, so
+                        # the row is the position gradient times C(t2);
+                        # pre-scaled by c/2 like the position rows.
+                        g_sc = Measurement.rtlt_grad_pos_exact(
+                            n_hat_down, n_hat_up, v_sc_t2, v_gs_t1, c_val)
+                        h_tilde.extend(list(self._antenna_offset_partial(
+                            component, comp_body, target, g_sc,
+                            float(np.asarray(t2).reshape(-1)[0]), frame.name) * c_val / 2.0))
+
+                    elif state_allowed["gs_axis_offset"][2].match(component):
+                        # ∂ρ/∂b = -(f3 + f1)/c, the sines of the ray-to-axis
+                        # angles at reception and transmission (Moyer ch. 10);
+                        # pre-scaled by c/2 like the light-time rows.
+                        t3 = float(self._last_tt_et[i])
+                        t1 = t3 - float(self._last_rtlt[i])
+                        h_tilde.extend([self._axis_offset_partial(
+                            component, comp_body, t3, t1, n_hat_down, n_hat_up,
+                            frame.name, c_val) * c_val / 2.0])
+
                     else:
                         h_tilde.extend([0.0 for _ in range(component_def[1])])
 
@@ -1406,8 +1214,7 @@ class SequentialRangingReal(Measurement):
         # is ρ_RU = RU·∫f_T dt, so ∂ρ_RU/∂x = RU·f_T1·∂ρ/∂x and, since each
         # h_tilde entry is (c/2)·∂ρ/∂x, the trailing factor is scale_fac = 2·RU·f_T1/c.
         # (The previous constant 1000/RU assumed f_T1 = 500·c/RU², a ~4% approximation.)
-        aux_dict = self.computed_measurements_dict
-        RU_arr = aux_dict["RU"]
+        RU_arr = self._aux.RU
         out = []
         for ii in range(len(partials_list)):
             RU_i = float(RU_arr[min(ii, len(RU_arr) - 1)])
@@ -1496,64 +1303,27 @@ class SequentialRangingReal(Measurement):
         of :math:`M/2`, 8192 RU for :math:`M = 10^{20}`.
         """
         delta = np.asarray(delta, dtype=float)
-        M = self._aux_per_epoch(delta.size)["M"]
+        M = self._aux_per_epoch(delta.size).M
         return delta - M * np.floor(delta / M + 0.5)
 
-    @staticmethod
-    def _compute_sranging_correction(electronic_delays_dict, RU_i, ul_freq_i):
-        """
-        Generate the sequential ranging correction term as per [1], Note 39
-
-        Parameters
-        ----------
-        electronic_delays_dict : dict
-            Dictionary of electronic delays
-
-        RU_i : float
-            seconds-to-RU conversion factor (pre-frequency multiplier component)
-
-        ul_freq_i : float
-            frequency to use in the seconds-to-RU conversion factor
-
-        Returns
-        -------
-        sranging_calib_corr : float
-            Value of the 2-way sequential ranging correction term in [1], Note 39.
-
-        Notes
-        -----
-        [1]: "TRK-2-34, DSN Tracking System Data Archival Format", DSN No. 820-013, TRK-2-34, Rev. N
-
-        """
-        # Compute calibration correction terms by seconds and RU components
-        calib_corr_1 = (
-            electronic_delays_dict["ul_stn_cal"] + electronic_delays_dict["dl_stn_cal"]
-        )  # [RU]
-        calib_corr_2 = (
-            electronic_delays_dict["dl_zheight_corr"]
-            + electronic_delays_dict["ul_zheight_corr"]
-            - electronic_delays_dict["trn_tt_dly"]
-            - electronic_delays_dict["rcv_tt_dly"]
-            - electronic_delays_dict["array_delay"]
-        )  # [s]
-        sranging_calib_corr = (
-            calib_corr_1
-            + calib_corr_2 * (RU_i * ul_freq_i)
-            + electronic_delays_dict["scft_transpd_delay"]
-        )  # [RU]
-        return sranging_calib_corr
-    
-    @staticmethod
     def default_seqranging_aux(
+        self,
         tstart: EpochArray,
         tend: EpochArray,
         N: int = 1,
         ramp_margin: float = None,
         n_ramp: int = None,
         band: str = "X",
-    ) -> dict:
+    ) -> SequentialRangingAux:
         """
-        Default ``computed_measurements_dict`` for synthetic sequential ranging.
+        Default aux data for synthetic sequential ranging.
+
+        The simulated values are this model's radiometric defaults:
+        :attr:`dsn_bands`, :attr:`range_modulo`, :attr:`ranging_type`,
+        :attr:`ranging_version`, :attr:`ramp_rate`, :attr:`ramp_type`,
+        :attr:`transponder_delay`, :attr:`rcv_time_tag_delay`,
+        :attr:`ul_station_cal` and :attr:`dl_station_cal`. Set them on the model
+        before calling to change the simulated data.
 
         Parameters
         ----------
@@ -1564,99 +1334,53 @@ class SequentialRangingReal(Measurement):
             including year/doy/sec. Defaults to ``1``.
         ramp_margin : float, optional
             Seconds the ramp grid extends beyond the span at each end. Defaults to
-            :attr:`Constants.RAMP_MARGIN_DEFAULT`. The ramp grid runs wider than the
+            :attr:`ramp_margin`. The ramp grid runs wider than the
             observation span because the ramp is queried at the uplink transmit
             time, one round-trip light time before the first time tag.
         n_ramp : int, optional
-            Number of ramp-table entries. Defaults to
-            :attr:`Constants.RAMP_ENTRIES_DEFAULT`.
+            Number of ramp-table entries. Defaults to :attr:`ramp_entries`.
         band : str, optional
-            DSN band letter, ``"X"`` or ``"S"`` (case-insensitive), resolved by
-            :meth:`Measurement._resolve_dsn_band`. It sets the uplink frequency,
+            A key of :attr:`dsn_bands`, ``"X"`` or ``"S"`` by default
+            (case-insensitive), resolved by :meth:`Measurement._resolve_dsn_band`. It sets the uplink frequency,
             turnaround ratio, exciter scalar and range unit. Defaults to ``"X"``.
 
         Returns
         -------
-        SeqRanging_aux_data : dict
-            Aux values needed for computing measurements. Every per-observation
-            array is ``N`` long and every ramp array is ``n_ramp`` long; see
-            :meth:`Measurement._default_aux_grids`.
+        SequentialRangingAux
+            Aux data needed for computing measurements, checked to cover every
+            observation's uplink. Every per-observation array is ``N`` long and
+            every ramp array is ``n_ramp`` long; see
+            :meth:`Measurement._default_aux_grids` and
+            :meth:`SequentialRangingAux.defaults`.
         """
-        obs, ramp = SequentialRangingReal._default_aux_grids(
+        obs, ramp = self._default_aux_grids(
             tstart, tend, N, ramp_margin=ramp_margin, n_ramp=n_ramp
         )
-        (year, day, sec) = (obs["year"], obs["doy"], obs["sec"])
-        ramp_day, ramp_sec, ramp_year = ramp["day"], ramp["sec"], ramp["year"]
-        n_ramp = len(ramp_sec)
-        # A constant-rate ramp referenced to the first entry, so the
-        # piecewise-linear interpolant RampTableManager.integrate builds is
-        # continuous across the segment boundaries.
-        band_spec = Measurement._resolve_dsn_band(band)
-        ramp_f0 = band_spec.uplink_frequency.values
-        ramp_rate = constants.RAMP_RATE_DEFAULT.values
-        ramp_freq = (
-            ramp_f0 + ramp_rate * (ramp["et"] - ramp["et"][0])
-        ).tolist()
-        rcv_time_tag_delay = float(constants.RCV_TIME_TAG_DELAY_DEFAULT.values)
+        return SequentialRangingAux.defaults(
+            obs, ramp, self._resolve_dsn_band(band),
+            range_modulo=self._range_modulo,
+            ranging_type=self._ranging_type,
+            ranging_version=self._ranging_version,
+            ramp_rate=self._ramp_rate,
+            ramp_type=self._ramp_type,
+            transponder_delay=self._transponder_delay,
+            rcv_time_tag_delay=self._rcv_time_tag_delay,
+            ul_station_cal=self._ul_station_cal,
+            dl_station_cal=self._dl_station_cal,
+        )
 
-        SeqRanging_aux_data = {
-            #
-            # Sranging auxiliary data (from 2W_sranging, SFDU_7)
-            #
-            "RU": [band_spec.range_unit for _ in range(N)],
-            "M": [constants.RANGE_MODULO_DEFAULT for _ in range(N)],
-            "M2_num": [band_spec.turnaround_num for _ in range(N)],
-            "M2_den": [band_spec.turnaround_den for _ in range(N)],
-            "rng_type": [constants.RANGING_TYPE_DEFAULT for _ in range(N)],
-            "outlier_flag_sranging": [0 for _ in range(N)],
-            "year_SFDU7": year,
-            "doy_SFDU7": day,
-            "sec_SFDU7": sec,
-            "version_num" : [constants.RANGING_VERSION_DEFAULT for _ in range(N)],
-            #
-            # Delays auxiliary data (from 2W_sranging, SFDU_7)
-            #
-            "ul_freq": [band_spec.uplink_frequency.values for _ in range(N)],     
-            "ul_zheight_corr": [0.0 for _ in range(N)],
-            "dl_zheight_corr": [0.0 for _ in range(N)],
-            "scft_transpd_delay": constants.TRANSPONDER_DELAY_DEFAULT, # [RU]
-            "scft_transpd_delay_s": Measurement.transponder_delay_seconds(
-                constants.TRANSPONDER_DELAY_DEFAULT,
-                band_spec.ru_reference_frequency.values,
-                band_spec.range_unit),
-            "transmit_time_tag_delay": [0.0 for _ in range(N)],
-            "rcv_time_tag_delay": [rcv_time_tag_delay for _ in range(N)],
-            "array_delay": [0.0 for _ in range(N)],
-            "ul_stn_cal": [constants.UL_STATION_CAL_DEFAULT for _ in range(N)],
-            "dl_stn_cal": [constants.DL_STATION_CAL_DEFAULT for _ in range(N)],
-            "exc_scalar_num": [band_spec.exciter_scalar_num for _ in range(N)],
-            "exc_scalar_den": [band_spec.exciter_scalar_den for _ in range(N)],
-            #
-            # Ramp table auxiliary data (from SFDU_9)
-            #
-            "ramp_sec": ramp_sec,
-            "ramp_day": ramp_day,
-            "ramp_freq": ramp_freq,
-            "ramp_rate": [ramp_rate for _ in range(n_ramp)],
-            "ramp_type": [constants.RAMP_TYPE_DEFAULT for _ in range(n_ramp)],
-            # Year of each ramp record, so the table may cross a new year
-            "ramp_year": ramp_year,
-        }
-
-        Measurement.validate_aux(SeqRanging_aux_data, label="default_seqranging_aux")
-        return SeqRanging_aux_data
-
-    def _write_aux_data(self, dict_DB, dict_meas):
+    def _write_aux_data(self, dict_DB, dict_meas, rows=None):
         """
         Add this model's auxiliary data to a file being written.
 
         Called by :meth:`~scarabaeus.Measurement.write_observed_measurements`
         once it has built the measurement block, to fill in the fields that are
         specific to sequential ranging. Everything written comes from the
-        model's ``computed_measurements_dict``, which was filled either by
-        ``_read_aux`` from a real pass or by
+        model's :attr:`aux`, read either by ``_read_aux`` from a real pass or
+        built by
         :meth:`~scarabaeus.SequentialRangingReal.default_seqranging_aux` for a
-        simulated one.
+        simulated one, and is laid out by
+        :meth:`SequentialRangingAux.write_trk234`.
 
         Both arguments are modified in place.
 
@@ -1672,97 +1396,39 @@ class SequentialRangingReal(Measurement):
             The measurement block, one value per observation. Gains the ranging
             configuration (modulo, transponder turnaround ratio, type, version),
             the station delays and calibrations, the uplink frequency, the
-            exciter scalars and the spacecraft transponder delay.
+            exciter scalars, the spacecraft transponder delay and the outlier
+            flags.
+        rows : numpy.ndarray of int, optional
+            Which of the epochs the model was evaluated at the block holds,
+            when it holds only some (one pass of a file per pass): the aux
+            values of those rows are written, and the whole ramp table. None
+            for all of them.
 
         Raises
         ------
         TypeError
             If the model has no auxiliary data, via
             :meth:`~scarabaeus.Measurement.validate_aux`. Raised here rather
-            than surfacing as a less obvious error from the first key read.
-        ValueError
-            If the auxiliary data is ragged, via the same check.
+            than surfacing as a less obvious error from the first field read.
 
         Notes
         -----
         Every column added here has to be as long as the set of epochs being
         simulated, or
         :meth:`~scarabaeus.Measurement.write_observed_measurements` refuses to
-        write the file. The auxiliary dict describes whichever observations it
+        write the file. The auxiliary data describes whichever observations it
         was built for, which need not be the ones being written.
 
-        Two fields are handled specially, for reasons given at the code below:
-        the time columns are left as the caller wrote them, and the outlier
-        flags are taken from the auxiliary copy only when it describes these
+        Two fields are handled specially (see
+        :meth:`SequentialRangingAux.write_trk234`): the time columns are left
+        as the caller wrote them, and the outlier flags are the aux data's,
+        which hold the pass's one flag array, only when it describes these
         same observations.
         """
-        # Reported here rather than as 'NoneType is not subscriptable' from
-        # the first key read below.
-        Measurement.validate_aux(
-            self._computed_measurements_dict, label=self.name
-        )
-
-        dict_meas["rng_modulo"] = self._computed_measurements_dict["M"]
-        dict_meas["scft_transpd_turn_num"] = self._computed_measurements_dict["M2_num"]
-        dict_meas["scft_transpd_turn_den"] = self._computed_measurements_dict["M2_den"]
-        dict_meas["rng_type"] = self._computed_measurements_dict["rng_type"]
-        dict_meas["version_num"] = self._computed_measurements_dict["version_num"]
-
-        # year / doy / sec are deliberately NOT copied from the aux dict.
-        #
-        # Sequential ranging has no separate SFDU-7 block in the file: the
-        # SFDU-7 fields *are* the measurement block, which is why _read_aux
-        # reads them as trk_data[meas_name]["year"]. The keys do belong here --
-        # but write_observed_measurements has already written them, converted
-        # from the epochs actually simulated. The year_SFDU7/doy_SFDU7/sec_SFDU7
-        # copies describe whatever pass _read_aux was given, or
-        # default_seqranging_aux's own interval grid, neither of which is the
-        # grid being simulated. Overwriting with them silently retagged the
-        # measurements with the wrong times (observed_measurements rebuilds its
-        # epochs from these very columns), and could leave the block ragged.
-        # DopplerReal avoids this only because it has a real aux_SFDU_16 block
-        # to put its copies in.
-        #
-        # outlier_flag follows the aux copy when it describes these same
-        # observations: MeasurementSpec.flag keeps that copy in step with
-        # ObsData.meas_outliers (see AUX_KEYS), so a spec that was
-        # edited and then written back out saves the post-edit flags. When the
-        # lengths disagree the aux copy is about different observations, so the
-        # fresh zeros that write_observed_measurements already wrote stand.
-        aux_flags = self._computed_measurements_dict.get(
-            self.AUX_KEYS.outlier_flag
-        )
-        if aux_flags is not None and len(aux_flags) == len(dict_meas["outlier_flag"]):
-            dict_meas["outlier_flag"] = aux_flags
-        
-        dict_meas["ul_freq"] = self._computed_measurements_dict["ul_freq"]
-        dict_meas["ul_zheight_corr"] = self._computed_measurements_dict["ul_zheight_corr"]
-        dict_meas["dl_zheight_corr"] = self._computed_measurements_dict["dl_zheight_corr"]
-        dict_meas["transmit_time_tag_delay"] = self._computed_measurements_dict["transmit_time_tag_delay"]
-        dict_meas["rcv_time_tag_delay"] = self._computed_measurements_dict["rcv_time_tag_delay"]
-        dict_meas["array_delay"] = self._computed_measurements_dict["array_delay"]
-        dict_meas["ul_stn_cal"] = self._computed_measurements_dict["ul_stn_cal"]
-        dict_meas["dl_stn_cal"] = self._computed_measurements_dict["dl_stn_cal"]
-        dict_meas["exc_scalar_num"] = self._computed_measurements_dict["exc_scalar_num"]
-        dict_meas["exc_scalar_den"] = self._computed_measurements_dict["exc_scalar_den"]
-        # The transponder delay is a mission constant; a TRK-2-34 measurement
-        # record carries it on every row, and _read_aux reads it back from there.
-        if "scft_transpd_delay" in self._computed_measurements_dict:
-            dict_meas["scft_transpd_delay"] = [
-                float(np.squeeze(self._computed_measurements_dict["scft_transpd_delay"]))
-            ] * len(dict_meas["sec"])
-
-        aux_SFDU9 = {
-            "sec" : self._computed_measurements_dict["ramp_sec"],
-            "doy" : self._computed_measurements_dict["ramp_day"],
-            "ramp_freq" : self._computed_measurements_dict["ramp_freq"],
-            "ramp_rate" : self._computed_measurements_dict["ramp_rate"],
-            "ramp_type" :  self._computed_measurements_dict["ramp_type"]
-        }
-        if self._computed_measurements_dict.get(self.RAMP_YEAR_KEY) is not None:
-            aux_SFDU9["year"] = self._computed_measurements_dict[self.RAMP_YEAR_KEY]
-
-        dict_DB["aux_SFDU_9"] = aux_SFDU9
+        # Reported here rather than as 'NoneType has no attribute' from the
+        # first field read.
+        Measurement.validate_aux(self._aux, label=self.name)
+        self._aux_for_rows(rows).write_trk234(dict_DB, dict_meas)
 
     def _flag_invalid_rows(self, meas_values, meas_outliers, aux_dict):
         """Outlier flags with the rows whose range is not a phase in :math:`[0, M)`
@@ -1777,8 +1443,8 @@ class SequentialRangingReal(Measurement):
             The observed ranges as read, one per row [RU].
         meas_outliers : np.ndarray
             The outlier flags so far, 1 = reject.
-        aux_dict : dict
-            The model's auxiliary data; its ``"M"`` entry is the range ambiguity of
+        aux_dict : SequentialRangingAux
+            The model's auxiliary data; its ``M`` field is the range ambiguity of
             each row.
 
         Returns
@@ -1786,11 +1452,58 @@ class SequentialRangingReal(Measurement):
         np.ndarray
             A copy of ``meas_outliers`` with the invalid rows set to 1.
         """
-        M = np.asarray(aux_dict["M"], dtype=float)
+        M = np.asarray(aux_dict.M, dtype=float)
         valid = (meas_values >= 0.0) & (meas_values < M)
         flags = np.array(meas_outliers)
         flags[~valid] = 1
         return flags
+
+    def _offset_observations(self, values, offsets, aux_dict):
+        """Observed ranges with outlier offsets applied, wrapped into :math:`[0, M)`.
+
+        Called by :meth:`~scarabaeus.Measurement.add_outliers`. A sequential
+        range is a phase, so an offset range is reduced modulo the ambiguity
+        :math:`M` of its row; the rows not offset are returned as they are.
+
+        Parameters
+        ----------
+        values : np.ndarray
+            The observed ranges, shape ``(n_rows, 1)`` [RU].
+        offsets : np.ndarray
+            The offsets, zero on untouched rows, same shape [RU].
+        aux_dict : SequentialRangingAux
+            The model's auxiliary data; its ``M`` field is the range ambiguity
+            of each row.
+
+        Returns
+        -------
+        np.ndarray
+            The offset ranges, each in :math:`[0, M)` of its row.
+
+        Raises
+        ------
+        MeasurementOutliers.AliasedOffsetError
+            If an offset is :math:`M/2` or more in size. The residual is
+            wrapped into :math:`[-M/2, M/2)` (:meth:`_wrap_to_modulo`), so
+            such an offset would reach the filter as a different one.
+        """
+        n_rows = values.shape[0]
+        M = np.broadcast_to(np.asarray(aux_dict.M, dtype=float), (n_rows,))
+        offset = offsets[:, 0]
+        aliased = np.abs(offset) >= M / 2.0
+        if np.any(aliased):
+            rows = np.flatnonzero(aliased)
+            raise MeasurementOutliers.AliasedOffsetError(
+                f"'{self.name}': {rows.size} outlier offset(s) reach half the "
+                f"range ambiguity M (rows {rows[:10].tolist()}, largest "
+                f"|offset| / M = {float(np.max(np.abs(offset[rows]) / M[rows])):.3g}), "
+                "so they would wrap to a different residual. Lower the n_sigma "
+                "of the outliers."
+            )
+        shifted = np.array(values, dtype=float)
+        hit = offset != 0.0
+        shifted[hit, 0] = np.mod(values[hit, 0] + offset[hit], M[hit])
+        return shifted
 
     def _read_aux(self, trk_data, meas_name, sc_transponder_delay_RU=0.0,
                   band: str = "X"):
@@ -1798,10 +1511,10 @@ class SequentialRangingReal(Measurement):
         Collect the auxiliary data a sequential-ranging pass needs.
 
         Called by :meth:`~scarabaeus.Measurement.observed_measurements` on an
-        already-loaded tracking file. The returned dict is both handed back as
-        ``ObsData.aux_dict`` and installed on the model as its
-        ``computed_measurements_dict``, which is what the forward model reads,
-        so the two cannot fall out of step.
+        already-loaded tracking file. The returned
+        :class:`SequentialRangingAux` is both handed back as
+        ``ObsData.aux_dict`` and installed on the model as its :attr:`aux`,
+        which is what the forward model reads, so the two are one object.
 
         The observable cannot be reconstructed from the observations alone: the
         range unit, the transponder turnaround ratio, the station delays and
@@ -1814,7 +1527,7 @@ class SequentialRangingReal(Measurement):
             A loaded tracking-data file. Each quantity is read from the block
             named by *meas_name* when it is there, and otherwise from the
             auxiliary SFDU record that carries it (see
-            :meth:`~scarabaeus.Measurement._read_dsn_aux`): ``"aux_SFDU_7"``
+            :meth:`SequentialRangingAux.from_trk234`): ``"aux_SFDU_7"``
             for the ranging modulo and type, ``"aux_SFDU_16"`` for the
             transponder turnaround ratio, ``"aux_SFDU_2"`` and
             ``"aux_SFDU_3"`` for the zenith height corrections and time-tag
@@ -1824,8 +1537,10 @@ class SequentialRangingReal(Measurement):
             ``"2W_sranging"``.
         sc_transponder_delay_RU : float, optional
             The spacecraft transponder delay in range units. Defaults to
-            ``0.0``, which takes the delay the measurement block carries
-            (``scft_transpd_delay``), or no delay when it has none.
+            ``0.0``, which takes the delay a file written by scb carries, or no
+            delay when it has none. The TRK-2-34 ``scft_transpd_delay`` of a
+            DSN file is not applied: the DSN has already taken it out of the
+            range observable (TRK-2-34 Note 76).
         band : str, optional
             DSN band whose reference frequency converts the transponder delay
             to seconds, and whose range unit stands in when the file has no
@@ -1833,23 +1548,21 @@ class SequentialRangingReal(Measurement):
 
         Returns
         -------
-        dict
-            The auxiliary data, in three groups: the ranging configuration and
-            per-observation time tags, the station and spacecraft delays, and
-            the uplink ramp table from ``"aux_SFDU_9"``. The ramp entries are
-            one per segment; everything else is one per observation.
+        SequentialRangingAux
+            The auxiliary data: the ranging configuration and per-observation
+            time tags, the station and spacecraft delays, and the uplink ramp
+            table from ``"aux_SFDU_9"``. The ramp entries are one per segment;
+            everything else is one per observation.
 
         Raises
         ------
         Measurement.AuxDataError
-            If a required field is in no block, the ramp table is missing, or
-            the transponder delay varies within the pass (see
-            :meth:`~scarabaeus.Measurement._read_dsn_aux`).
+            If a required field is in no block, the ramp table is missing, the
+            transponder delay varies within the pass, or the per-observation
+            fields or the ramp table are not each consistent in length (see
+            :meth:`SequentialRangingAux.from_trk234`).
         ValueError
-            If *band* is not one of the supported letters, or if the
-            per-observation fields and the ramp table are not each internally
-            consistent in length, via
-            :meth:`~scarabaeus.Measurement.validate_aux`.
+            If *band* is not one of the supported letters.
 
         Notes
         -----
@@ -1866,38 +1579,7 @@ class SequentialRangingReal(Measurement):
         :meth:`~scarabaeus.Measurement.transponder_delay_seconds` for the
         transponder delay conversion.
         """
-        aux = Measurement._read_dsn_aux(
-            trk_data, meas_name, sc_transponder_delay_RU, band
+        return SequentialRangingAux.from_trk234(
+            trk_data, meas_name, band_spec=self._resolve_dsn_band(band),
+            sc_transponder_delay_RU=sc_transponder_delay_RU,
         )
-        record = trk_data[meas_name]
-        n_meas = len(record["sec"])
-        if "exc_scalar_num" in aux:
-            aux["RU"] = 16.0 * np.asarray(aux["exc_scalar_num"], dtype=float) / np.asarray(
-                aux["exc_scalar_den"], dtype=float
-            )
-        else:
-            aux["RU"] = np.full(n_meas, float(aux["RU"]))
-        aux["M"] = Measurement._aux_field(
-            trk_data, meas_name, [(None, "rng_modulo"), ("aux_SFDU_7", "rng_modulo")]
-        )
-        for record_field, key in self.AUX_KEYS.record_fields.items():
-            if key == "M":
-                continue
-            aux[key] = Measurement._aux_field(
-                trk_data, meas_name, [(None, record_field), ("aux_SFDU_16", key)]
-            )
-        for key in ("rng_type", "version_num"):
-            try:
-                aux[key] = Measurement._aux_field(
-                    trk_data, meas_name, [(None, key), ("aux_SFDU_7", key)]
-                )
-            except Measurement.AuxDataError:
-                pass
-        aux[self.AUX_KEYS.outlier_flag] = np.asarray(
-            record.get("outlier_flag", np.zeros(n_meas, dtype=int))
-        )
-        aux["year_SFDU7"] = record["year"]
-        aux["doy_SFDU7"] = record["doy"]
-        aux["sec_SFDU7"] = record["sec"]
-        Measurement.validate_aux(aux, label="_read_aux")
-        return aux

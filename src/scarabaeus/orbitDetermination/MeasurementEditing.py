@@ -1,17 +1,17 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
+import asyncio
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.widgets import LassoSelector, Button, TextBox
 from matplotlib.path import Path
 from matplotlib.patches import Patch
-from scipy.stats import chi2
-from sklearn.ensemble import IsolationForest
-from sklearn.linear_model import HuberRegressor
 from datetime import datetime
 
-from scarabaeus import constants
+from scarabaeus import ArrayWUnits, Units
+
+sec = Units.get_units("sec")
 
 # Plot style
 _RCPARAMS = {
@@ -30,6 +30,13 @@ _RCPARAMS = {
 _C_ACTIVE = "#1f77b4"
 _C_OUTLIER = "#d62728"
 
+# Lasso line: drawn above the scatters (zorder 3) in a colour they never use.
+# Backends without blitting (WebAgg) draw it as an ordinary artist, where the
+# matplotlib default (blue C0, zorder 2) hides it under the points. The
+# selector is only asked to blit where the canvas supports it (see
+# _build_lasso_figure).
+_LASSO_PROPS = {"color": "black", "linewidth": 1.5, "zorder": 5}
+
 
 # -----------------------#
 #    Class Definition   #
@@ -39,7 +46,8 @@ class MeasurementEditing:
 
     Provides these editing modes:
 
-    1. **Lasso Selector** — graphically select points to flag as outliers on a plot.
+    1. **Lasso Selector** — graphically select points on a plot to flag as
+       outliers, or to return to good.
     2. **Chi-Squared** — automatically flag points whose residuals exceed a chi-squared threshold.
     3. **Kurtosis** — automatically trim the heaviest tails until the residual
        kurtosis falls below a target (3, the Gaussian value, by default).
@@ -85,6 +93,38 @@ class MeasurementEditing:
     :meth:`lasso_editor`, :meth:`chi_squared_filter` and
     :meth:`kurtosis_filter`, for editing several datasets without blocking on
     one figure at a time.
+
+    The pass splitting of :meth:`huber_mad_filter` and the minimum sample of
+    :meth:`isolation_forest_filter` are set per editor through
+    :attr:`pass_gap`, :attr:`pass_min_points` and
+    :attr:`isolation_forest_min_points`, which start from the class defaults
+    :attr:`PASS_GAP`, :attr:`PASS_MIN_POINTS` and
+    :attr:`ISOLATION_FOREST_MIN_POINTS`.
+    """
+
+    # -----------------------------------
+    #             Defaults
+    # -----------------------------------
+    PASS_GAP = ArrayWUnits(21600.0, sec)
+    """Default gap that splits measurements into passes for the Huber/MAD
+    outlier filter; the starting :attr:`pass_gap` of an editor.
+
+    Longer than any gap inside one tracking pass: over a 6.2 h pass the
+    ranging has a median gap of 523 s and a largest one of 3300 s, the
+    Doppler 60 s and 2498 s. A 300 s gap would cut that pass into 38 pieces.
+    """
+
+    PASS_MIN_POINTS = 5
+    """Default fewest points a pass segment may have before the Huber/MAD
+    filter merges it into its neighbour rather than detrending it on its own:
+    a fit to a near-empty segment absorbs the outliers it should flag. The
+    starting :attr:`pass_min_points` of an editor.
+    """
+
+    ISOLATION_FOREST_MIN_POINTS = 8
+    """Default fewest active, finite points the isolation-forest outlier
+    filter runs on; below this it flags only the non-finite points. The
+    starting :attr:`isolation_forest_min_points` of an editor.
     """
 
     # -------------#
@@ -110,6 +150,11 @@ class MeasurementEditing:
         # editor only owns datasets, so applying these to the measurement
         # models is left to the caller.
         self._refit_sigmas = {}
+
+        cls = type(self)
+        self.pass_gap = cls.PASS_GAP
+        self.pass_min_points = cls.PASS_MIN_POINTS
+        self.isolation_forest_min_points = cls.ISOLATION_FOREST_MIN_POINTS
 
     # -----------------------------------
     #             Properties
@@ -137,6 +182,132 @@ class MeasurementEditing:
         """Dict of {dataset_name: float} sigmas re-estimated by huber_mad_filter."""
         return self._refit_sigmas
 
+    @property
+    def pass_gap(self) -> ArrayWUnits:
+        """Gap above which consecutive observations belong to separate passes
+        in :meth:`huber_mad_filter`, each detrended on its own. Starts as
+        :attr:`PASS_GAP` (6 h); raise or lower it for a mission whose tracking
+        cadence differs from DSN deep-space passes.
+
+        Set an ``ArrayWUnits`` time, or a bare number of seconds.
+
+        Raises
+        ------
+        InvalidHuberMadSettingsError
+            If the value is not one finite, positive time.
+        """
+        return ArrayWUnits(self._pass_gap_sec, sec)
+
+    @pass_gap.setter
+    def pass_gap(self, value) -> None:
+        self._pass_gap_sec = MeasurementEditing._check_setting(
+            "pass_gap", value, MeasurementEditing.InvalidHuberMadSettingsError,
+            units=sec, minimum=0.0, strict=True,
+        )
+
+    @property
+    def pass_min_points(self) -> int:
+        """Fewest points a pass may have in :meth:`huber_mad_filter` before it
+        is merged into its neighbour instead of being detrended alone. Starts
+        as :attr:`PASS_MIN_POINTS`.
+
+        Raises
+        ------
+        InvalidHuberMadSettingsError
+            If the value is not a whole number of at least 1.
+        """
+        return self._pass_min_points
+
+    @pass_min_points.setter
+    def pass_min_points(self, value) -> None:
+        self._pass_min_points = MeasurementEditing._check_setting(
+            "pass_min_points", value, MeasurementEditing.InvalidHuberMadSettingsError,
+            integer=True, minimum=1,
+        )
+
+    @property
+    def isolation_forest_min_points(self) -> int:
+        """Fewest active, finite points :meth:`isolation_forest_filter` runs
+        on; below this it flags only the non-finite points. Starts as
+        :attr:`ISOLATION_FOREST_MIN_POINTS`.
+
+        Raises
+        ------
+        InvalidIsolationForestSettingsError
+            If the value is not a whole number of at least 1.
+        """
+        return self._isolation_forest_min_points
+
+    @isolation_forest_min_points.setter
+    def isolation_forest_min_points(self, value) -> None:
+        self._isolation_forest_min_points = MeasurementEditing._check_setting(
+            "isolation_forest_min_points", value,
+            MeasurementEditing.InvalidIsolationForestSettingsError,
+            integer=True, minimum=1,
+        )
+
+    @staticmethod
+    def _check_setting(name: str, value, error: type, units: Units = None,
+                       integer: bool = False, minimum: float = None, strict: bool = False):
+        """
+        Check a value given to one of the editor's settings.
+
+        Parameters
+        ----------
+        name : str
+            Property name, quoted in the error message.
+        value : ArrayWUnits, int or float
+            The value. An ArrayWUnits is converted to *units*; a bare number
+            is taken to be in *units* already.
+        error : type
+            The filter's settings exception to raise.
+        units : Units, optional
+            Units the property keeps its value in. None for a count, which
+            takes bare numbers only.
+        integer : bool, optional
+            Whether the value must be a whole number. Defaults to False.
+        minimum : float, optional
+            Lower bound of the value, in *units*. None for no bound.
+        strict : bool, optional
+            Whether the bound itself is refused. Defaults to False.
+
+        Returns
+        -------
+        int or float
+            The value in *units*, an int when *integer*.
+
+        Raises
+        ------
+        InvalidHuberMadSettingsError or InvalidIsolationForestSettingsError
+            *error*, if the value is not one finite number, carries units when
+            the property has none or units that do not convert to *units*, is
+            not whole when *integer*, or is below *minimum*.
+        """
+        if isinstance(value, ArrayWUnits):
+            if units is None:
+                raise error(f"'{name}' takes a bare number, got {value}.")
+            try:
+                value = value.convert_to(units).values
+            except (TypeError, ValueError) as err:
+                raise error(f"'{name}' must be in units of {units}, got {value.units}.") from err
+        if isinstance(value, (bool, np.bool_)) or np.size(value) != 1:
+            raise error(f"'{name}' must be a single number, got {value!r}.")
+        try:
+            number = float(np.ravel(value)[0])
+        except (TypeError, ValueError) as err:
+            raise error(f"'{name}' must be a number, got {value!r}.") from err
+        if not np.isfinite(number):
+            raise error(f"'{name}' must be finite, got {number}.")
+        if integer:
+            if not number.is_integer():
+                raise error(f"'{name}' must be a whole number, got {number:g}.")
+            number = int(number)
+        if minimum is not None and (number < minimum or (strict and number == minimum)):
+            raise error(
+                f"'{name}' must be {'above' if strict else 'at least'} {minimum:g}, got {number:g}."
+            )
+        return number
+
     # -----------------------------------
     #     Lasso Selector
     # -----------------------------------
@@ -150,9 +321,15 @@ class MeasurementEditing:
         """
         Open an interactive matplotlib figure for lasso-based outlier selection.
 
-        Left-click drag draws a lasso; enclosed *visible* points are toggled as
-        outliers. Buttons:
+        Left-click drag draws a lasso around *visible* points. They are flagged
+        as outliers, unless every one of them was flagged already, in which
+        case they are returned to good. The points of the last lasso stay
+        ringed. Buttons:
 
+        * **[Unflag]** — return the ringed points to good, both those the lasso
+          flagged and those rejected before. To recover rejected points, show
+          them (Show/Hide Rejected), lasso them and press Unflag. Confirm and
+          Reset drop the rings.
         * **[Confirm]** — commit the current flags to the editor, hide the
           rejected points, and rescale the axes to the remaining points.
           The figure stays open so editing can continue.
@@ -161,7 +338,10 @@ class MeasurementEditing:
           editor opened), rescaling the axes each time. Hidden points cannot
           be lassoed.
         * **[Reset]** — clear all flags for the displayed dataset(s).
-        * **[Done]** — commit and close the figure.
+        * **[Done]** — commit and close the figure. On WebAgg, where a closed
+          figure stays on the browser page, the figure is frozen and marked
+          done instead, and Done on the last open figure stops the WebAgg
+          server so the script carries on without Ctrl+C.
 
         Multiple datasets of the same data type can be edited together (e.g.
         all range measurements regardless of which measurement model produced
@@ -183,8 +363,7 @@ class MeasurementEditing:
             Plot title override.
         """
         names = self._resolve_names(dataset_name)
-        self._build_lasso_figure(names, x_field, y_field, title)
-        plt.show()
+        self._show([self._build_lasso_figure(names, x_field, y_field, title)])
 
     def _resolve_names(self, dataset_name):
         """Resolve a dataset selector (str, list of str, or None = all) to a
@@ -207,9 +386,10 @@ class MeasurementEditing:
         all at once with a single ``plt.show()``.
 
         Each figure is fully interactive on its own (its own lasso plus the
-        Confirm / Show-Hide Rejected / Reset / Done buttons); committing writes
+        Show-Hide Rejected / Unflag / Reset / Confirm / Done buttons); committing writes
         the flags back to that dataset. Control returns once every figure has
-        been closed.
+        been closed: on WebAgg, once Done has been pressed on every figure
+        (or on Ctrl+C, as before).
 
         Use this instead of calling :meth:`lasso_editor` in a per-dataset loop.
         Looping blocks on each dataset's ``plt.show()``, which is clunky on
@@ -236,7 +416,64 @@ class MeasurementEditing:
             self._build_lasso_figure([name], x_field, y_field, title)
             for name in names
         ]
+        self._show(self._open_figs)
+
+    @staticmethod
+    def _show(figs):
+        """
+        Display the editor figures ``figs`` with a single ``plt.show()``.
+
+        Run from a script on WebAgg, ``plt.show()`` blocks in the server loop
+        until Ctrl+C, and closing a figure does not take it off the browser
+        page. The figures are marked so that their Done button
+        (:meth:`_close_figure`) can stop the server once the last open figure
+        is done. Under an event loop that is already running (a notebook),
+        ``plt.show()`` does not block and nothing is marked.
+        """
+        try:
+            asyncio.get_running_loop()
+            blocks = False
+        except RuntimeError:
+            blocks = True
+        serves = blocks and matplotlib.get_backend().lower() == "webagg"
+        for fig in figs:
+            fig._webagg_blocking = serves
         plt.show()
+
+    @staticmethod
+    def _close_figure(fig, widgets=()):
+        """
+        Close an editor figure from its Done button.
+
+        A figure marked by :meth:`_show` stays on the WebAgg page and keeps
+        receiving events after it is closed, so its ``widgets`` are switched
+        off and its title marked done first. Once no figure is left open, the
+        WebAgg server is stopped the way its own Ctrl+C handler does it, and
+        the blocking ``plt.show()`` returns.
+        """
+        on_webagg = getattr(fig, "_webagg_blocking", False)
+        if on_webagg:
+            for widget in widgets:
+                widget.set_active(False)
+            ax = fig.axes[0]
+            ax.set_title(f"{ax.get_title()}  |  done")
+            fig.canvas.draw()  # pushes the frame to the page right away
+        plt.close(fig)
+        if not on_webagg or plt.get_fignums():
+            return
+
+        import tornado.ioloop
+        from matplotlib.backends.backend_webagg import WebAggApplication
+
+        loop = tornado.ioloop.IOLoop.current()
+
+        def _stop():
+            loop.stop()
+            # Lets a later plt.show() in the same script serve again
+            WebAggApplication.started = False
+            print("[MeasurementEditing] All editor figures done; WebAgg server stopped.")
+
+        loop.add_callback(_stop)
 
     def _build_lasso_figure(
         self,
@@ -267,6 +504,7 @@ class MeasurementEditing:
         x = np.concatenate(xs)
         y = np.concatenate(ys)
         sel = np.concatenate(sel_parts)  # working selection (True = rejected)
+        lassoed = np.zeros_like(sel)  # points of the last lasso, for [Unflag]
         owner = np.concatenate(owners)
         xy = np.column_stack([x, y])
 
@@ -290,6 +528,13 @@ class MeasurementEditing:
         scatter_out = ax.scatter(
             [], [], s=14, c=_C_OUTLIER, alpha=0.6, marker="x", zorder=3
         )
+        # Rings round the points of the last lasso, in the lasso's colour,
+        # between the points and the lasso line.
+        (rings,) = ax.plot(
+            [], [], linestyle="none", marker="o", markersize=9,
+            markerfacecolor="none", markeredgecolor=_LASSO_PROPS["color"],
+            markeredgewidth=1.0, zorder=4, label="Last lasso",
+        )
 
         ax.axhline(0, color="gray", linewidth=0.8, linestyle="--")
         ax.set_xlabel(x_field)
@@ -301,6 +546,7 @@ class MeasurementEditing:
                     for i in range(len(names))
                 ),
                 Patch(color=_C_OUTLIER, label="Rejected"),
+                rings,
             ],
             fontsize=9,
         )
@@ -321,6 +567,8 @@ class MeasurementEditing:
                 if m_out.any()
                 else np.empty((0, 2))
             )
+            m_ring = lassoed & _visible_mask()
+            rings.set_data(x[m_ring], y[m_ring])
             ax.set_title(
                 title
                 or f"Lasso Editor — {label}  |  {int(sel.sum())} outliers flagged"
@@ -347,18 +595,30 @@ class MeasurementEditing:
                 sel[inside] = False
             else:
                 sel[inside] = True
+            lassoed[:] = inside
             _refresh()
 
-        lasso = LassoSelector(ax, _lasso_callback, useblit=True)
+        # Blit only where the canvas can. From matplotlib 3.11 the selector
+        # makes its line animated whenever useblit is asked for, even on a
+        # canvas that cannot blit (WebAgg); the full redraws WebAgg falls
+        # back to skip animated artists, so the lasso was never painted.
+        lasso = LassoSelector(
+            ax,
+            _lasso_callback,
+            useblit=fig.canvas.supports_blit,
+            props=_LASSO_PROPS,
+        )
 
         # Buttons
-        ax_toggle = plt.axes([0.10, 0.04, 0.20, 0.06])
-        ax_reset = plt.axes([0.34, 0.04, 0.14, 0.06])
-        ax_confirm = plt.axes([0.52, 0.04, 0.14, 0.06])
-        ax_done = plt.axes([0.70, 0.04, 0.14, 0.06])
+        ax_toggle = plt.axes([0.06, 0.04, 0.20, 0.06])
+        ax_unflag = plt.axes([0.29, 0.04, 0.13, 0.06])
+        ax_reset = plt.axes([0.45, 0.04, 0.13, 0.06])
+        ax_confirm = plt.axes([0.61, 0.04, 0.13, 0.06])
+        ax_done = plt.axes([0.77, 0.04, 0.13, 0.06])
         btn_toggle = Button(
             ax_toggle, "Show/Hide Rejected", color="#fff3e0", hovercolor="#ffe0b2"
         )
+        btn_unflag = Button(ax_unflag, "Unflag", color="#f1f8e9", hovercolor="#dcedc8")
         btn_reset = Button(ax_reset, "Reset", color="#e8eaf6", hovercolor="#c5cae9")
         btn_confirm = Button(
             ax_confirm, "Confirm", color="#c8e6c9", hovercolor="#a5d6a7"
@@ -378,15 +638,24 @@ class MeasurementEditing:
             # Commit, hide rejected points, rescale, and keep editing
             _commit()
             show_rejected[0] = False
+            lassoed[:] = False
             _refresh(rescale=True)
 
         def _on_done(_):
             _commit()
-            plt.close(fig)
+            self._close_figure(fig, fig._lasso_widgets)
 
         def _on_reset(_):
             sel[:] = False
+            lassoed[:] = False
             _refresh(rescale=True)
+
+        def _on_unflag(_):
+            # Only the ringed points: a hidden rejected point stays rejected
+            ringed = lassoed & _visible_mask()
+            sel[ringed] = False
+            lassoed[ringed] = False
+            _refresh()
 
         def _on_toggle(_):
             show_rejected[0] = not show_rejected[0]
@@ -396,9 +665,12 @@ class MeasurementEditing:
         btn_done.on_clicked(_on_done)
         btn_reset.on_clicked(_on_reset)
         btn_toggle.on_clicked(_on_toggle)
+        btn_unflag.on_clicked(_on_unflag)
 
         # Keep widget references alive for the lifetime of the figure
-        fig._lasso_widgets = (lasso, btn_toggle, btn_reset, btn_confirm, btn_done)
+        fig._lasso_widgets = (
+            lasso, btn_toggle, btn_unflag, btn_reset, btn_confirm, btn_done
+        )
 
         _refresh(rescale=True)
         return fig
@@ -488,6 +760,9 @@ class MeasurementEditing:
     # -----------------------------------
     #     Huber / MAD
     # -----------------------------------
+    class InvalidHuberMadSettingsError(ValueError):
+        """Raised when the Huber/MAD pass settings are not usable."""
+
     def huber_mad_filter(
         self,
         dataset_name=None,
@@ -527,14 +802,13 @@ class MeasurementEditing:
             record it in :attr:`refit_sigmas`. The editor does not own the
             measurement models, so applying it is left to the caller.
         pass_gap_sec : float, optional
-            Gap above which consecutive observations belong to separate passes,
-            each detrended on its own. Defaults to
-            :attr:`Constants.PASS_GAP_DEFAULT` (6 h); raise or lower it for a mission
-            whose tracking cadence differs from DSN deep-space passes.
+            Gap [s] above which consecutive observations belong to separate
+            passes, each detrended on its own, for this call only. Defaults
+            to :attr:`pass_gap`.
         min_pass_points : int, optional
             Fewest points a pass may have before it is merged into its
-            neighbour instead of being detrended alone. Defaults to
-            :attr:`Constants.PASS_MIN_POINTS_DEFAULT`.
+            neighbour instead of being detrended alone, for this call only.
+            Defaults to :attr:`pass_min_points`.
 
         Returns
         -------
@@ -603,11 +877,11 @@ class MeasurementEditing:
             points. When False, ``sigma_new`` comes back None and the quadratic
             fit is skipped entirely.
         pass_gap_sec : float, optional
-            Gap above which observations belong to separate passes. Defaults to
-            :attr:`Constants.PASS_GAP_DEFAULT`.
+            Gap [s] above which observations belong to separate passes.
+            Defaults to :attr:`pass_gap`.
         min_pass_points : int, optional
             Fewest points a pass may have before being merged into its
-            neighbour. Defaults to :attr:`Constants.PASS_MIN_POINTS_DEFAULT`.
+            neighbour. Defaults to :attr:`pass_min_points`.
 
         Returns
         -------
@@ -629,6 +903,10 @@ class MeasurementEditing:
         the measurement models. :meth:`MeasurementSpec.edit` is what puts it back
         on them, resolving the units it should carry.
         """
+        # Deferred: scikit-learn takes most of a second to import, and only
+        # the editing filters need it
+        from sklearn.linear_model import HuberRegressor
+
         dset = self._get_dataset(name)
         residuals = np.array(dset.data["residuals"]).ravel()
         times = np.array(dset.data["t1"]).ravel()
@@ -653,9 +931,9 @@ class MeasurementEditing:
         # sigma estimate cannot disagree about where the pass boundaries are.
         segments = MeasurementEditing._pass_segments(
             times,
-            gap_threshold_sec=pass_gap_sec,
+            gap_threshold_sec=self._pass_gap_sec if pass_gap_sec is None else pass_gap_sec,
             keep=keep,
-            min_points=min_pass_points,
+            min_points=self._pass_min_points if min_pass_points is None else min_pass_points,
         )
 
         global_median = float(np.median(residuals[keep]))
@@ -779,14 +1057,14 @@ class MeasurementEditing:
             Observation epochs [s]. Need not be sorted; the grouping is done in
             time order and the indices returned refer to the original order.
         gap_threshold_sec : float, optional
-            Gap above which a new pass begins. Defaults to
-            :attr:`Constants.PASS_GAP_DEFAULT`.
+            Gap [s] above which a new pass begins. Defaults to
+            :attr:`PASS_GAP`.
         keep : array_like of bool, optional
             Mask of points that will actually be fitted. Segment sizes are
             measured over these, since already-flagged points do not help a fit.
         min_points : int, optional
             Fewest points a segment may have. Defaults to
-            :attr:`Constants.PASS_MIN_POINTS_DEFAULT`.
+            :attr:`PASS_MIN_POINTS`.
 
         Returns
         -------
@@ -801,9 +1079,9 @@ class MeasurementEditing:
         if times.size == 0:
             return []
         if gap_threshold_sec is None:
-            gap_threshold_sec = float(constants.PASS_GAP_DEFAULT.values)
+            gap_threshold_sec = float(MeasurementEditing.PASS_GAP.convert_to(sec).values)
         if min_points is None:
-            min_points = constants.PASS_MIN_POINTS_DEFAULT
+            min_points = MeasurementEditing.PASS_MIN_POINTS
         if keep is None:
             keep = np.ones(times.size, dtype=bool)
         else:
@@ -881,6 +1159,9 @@ class MeasurementEditing:
         preview : bool
             If True, show a summary plot before applying flags.
         """
+        # Deferred like scikit-learn: scipy.stats is slow to import
+        from scipy.stats import chi2
+
         names = self._resolve_names(dataset_name) if dataset_name else list(self._outlier_flags.keys())
         threshold = chi2.ppf(chi2.cdf(sigma_scale**2, df=1), df=dof)
 
@@ -930,6 +1211,9 @@ class MeasurementEditing:
         preview : bool
             If True, show the summary plots before applying flags.
         """
+        # Deferred like scikit-learn: scipy.stats is slow to import
+        from scipy.stats import chi2
+
         names = self._resolve_names(dataset_name)
         threshold = chi2.ppf(chi2.cdf(sigma_scale**2, df=1), df=dof)
 
@@ -1550,7 +1834,8 @@ class MeasurementEditing:
         * **Flag**   — apply :meth:`date_range_filter` with ``action='flag'`` to
           all target datasets for the entered epoch range.
         * **Unflag** — apply :meth:`date_range_filter` with ``action='unflag'``.
-        * **Done**   — close the figure and return.
+        * **Done**   — close the figure and return (on WebAgg: freeze the
+          figure and stop the server, see :meth:`lasso_editor`).
 
         Both text boxes accept numeric epoch strings (seconds, e.g.
         ``"705427200.0"``) or ISO 8601 date strings (e.g.
@@ -1627,10 +1912,14 @@ class MeasurementEditing:
 
         btn_flag.on_clicked(lambda _: _apply("flag"))
         btn_unflag.on_clicked(lambda _: _apply("unflag"))
-        btn_close.on_clicked(lambda _: plt.close(fig))
+        btn_close.on_clicked(
+            lambda _: self._close_figure(
+                fig, (tb_t0, tb_t1, btn_flag, btn_unflag, btn_close)
+            )
+        )
 
         _refresh()
-        plt.show()
+        self._show([fig])
 
     # -----------------------------------
     #     Isolation Forest
@@ -1781,6 +2070,10 @@ class MeasurementEditing:
         new_flags : numpy.ndarray of bool
             Points this filter would newly flag.
         """
+        # Deferred: scikit-learn takes most of a second to import, and only
+        # the editing filters need it
+        from sklearn.ensemble import IsolationForest
+
         dsets = [self._get_dataset(name) for name in names]
         columns = [np.asarray(d.data["residuals"], dtype=float).ravel() for d in dsets]
         points = np.column_stack(columns)
@@ -1806,7 +2099,7 @@ class MeasurementEditing:
         new_flags = active & ~finite
 
         candidates = np.flatnonzero(active & finite)
-        if candidates.size < constants.ISOLATION_FOREST_MIN_POINTS:
+        if candidates.size < self._isolation_forest_min_points:
             return points, scores, None, new_flags
 
         fitted = points[candidates]
@@ -1841,7 +2134,7 @@ class MeasurementEditing:
         if threshold is None:
             print(
                 f"[MeasurementEditing] {label}: fewer than "
-                f"{constants.ISOLATION_FOREST_MIN_POINTS} active points, left "
+                f"{self._isolation_forest_min_points} active points, left "
                 "untouched."
             )
         else:
@@ -1955,8 +2248,9 @@ class MeasurementEditing:
 
         Notes
         -----
-        An observable with fewer than eight active points is left untouched —
-        a forest cannot say anything useful about a handful of points.
+        An observable with fewer than :attr:`isolation_forest_min_points`
+        (eight by default) active points is left untouched — a forest cannot
+        say anything useful about a handful of points.
 
         A statistical label is not proof that a measurement is wrong. Refit and
         recompute residuals after rejecting, and check that the solution is not

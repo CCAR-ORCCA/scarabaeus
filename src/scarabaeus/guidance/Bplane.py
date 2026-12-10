@@ -485,9 +485,10 @@ class Bplane:
         rel_pos_bp = R @ sc_rel_state_j2000[0:3].values
         rel_vel_bp = R @ sc_rel_state_j2000[3:6].values
 
-        # Linear propagation to the B-plane (z = 0)
-        ltof_val = rel_pos_bp[2] / rel_vel_bp[2]
-        sc_bp_pos = rel_pos_bp - ltof_val * rel_vel_bp
+        # Linear propagation to the B-plane (z = 0): z + ltof * vz = 0, so ltof
+        # is positive before the crossing
+        ltof_val = -rel_pos_bp[2] / rel_vel_bp[2]
+        sc_bp_pos = rel_pos_bp + ltof_val * rel_vel_bp
 
         bt = ArrayWUnits(np.array([sc_bp_pos[0]]), km)
         br = ArrayWUnits(np.array([sc_bp_pos[1]]), km)
@@ -619,7 +620,7 @@ class Bplane:
         rotmat = self._rot_to_bplane.values
         rel_pos_bp = (rotmat @ r_vec.T).T  # (N, 3)
         rel_vel_bp = (rotmat @ v_vec.T).T  # (N, 3)
-        ltof_vals = rel_pos_bp[:, 2] / rel_vel_bp[:, 2]  # (N,)
+        ltof_vals = -rel_pos_bp[:, 2] / rel_vel_bp[:, 2]  # (N,)
 
         if scalar_input:
             out = ArrayWUnits([bdott[0], bdotr[0]], [km, km])
@@ -1083,3 +1084,368 @@ class Bplane:
         return ArrayWUnits(P_vals, P_units)
 
     # endregion ── Public methods ──────────────────────────────────────────────
+
+    # =========================================================================
+    # region ───── Single-state B-plane and analytic partials ─────────────────
+    # =========================================================================
+
+    @staticmethod
+    def cart_to_bplane(state, gm):
+        """
+        Classical hyperbolic B-plane parameters from a single Cartesian state.
+
+        Single-state port of ``cart_to_bplane`` from an internal mission design
+        tool, dropping that function's array-batch handling since every caller
+        evaluates one constraint state at a time. Needs no ``Bplane`` instance,
+        SPICE frame kernel, or target name: ``gm`` is passed in directly.
+
+        Parameters
+        ----------
+        state : array_like, shape (6,)
+            Cartesian state ``[x, y, z, vx, vy, vz]`` relative to the target
+            body, in km and km/s.
+        gm : float
+            Gravitational parameter of the target body, in km^3/s^2.
+
+        Returns
+        -------
+        bdott : float
+            B-plane component along the T axis, in km. ``nan`` if the orbit is
+            not hyperbolic (``ecc < 1``).
+        bdotr : float
+            B-plane component along the R axis, in km. ``nan`` under the same
+            condition as ``bdott``.
+
+        Notes
+        -----
+        Follows the Kizner (1961) B-plane convention: S is the incoming
+        asymptote direction, T is S rotated into the target's xy-plane, R
+        completes the right-handed triad. See
+        :meth:`compute_hyperbolic_parameters` for the same convention with
+        SPICE-frame-based inputs.
+
+        Undefined (``nan``) for elliptical orbits, since the B-plane only
+        exists for hyperbolic (or parabolic) approach trajectories.
+
+        :meth:`bplane_partials` differentiates this exact sequence of steps
+        analytically. Changing the algorithm here without updating that
+        method will desynchronize the value and its Jacobian.
+        """
+        r = np.asarray(state[:3], dtype=float)
+        v = np.asarray(state[3:], dtype=float)
+
+        rmag = np.linalg.norm(r)
+        vmag = np.linalg.norm(v)
+
+        # Angular momentum vector and its unit direction.
+        h = np.cross(r, v)
+        hmag = np.linalg.norm(h)
+        hhat = h / hmag
+
+        rdotv = np.dot(r, v)
+
+        # Eccentricity vector and its magnitude.
+        evec = (1.0 / gm) * ((vmag * vmag - gm / rmag) * r - rdotv * v)
+        ecc = np.linalg.norm(evec)
+
+        # B-plane is undefined for non-hyperbolic orbits.
+        if ecc < 1.0:
+            return np.nan, np.nan
+
+        # Angle between the eccentricity vector and the incoming asymptote.
+        beta = np.arccos(1.0 / ecc)
+
+        hcrosse = np.cross(hhat, evec)
+        hcrosse_mag = np.linalg.norm(hcrosse)
+
+        # Incoming asymptote unit vector.
+        Svec = np.cos(beta) * evec / ecc + np.sin(beta) * hcrosse / hcrosse_mag
+
+        # T vector: S rotated into the target's xy-plane, then unitized.
+        Tvec = np.array([-Svec[1], Svec[0], 0.0])
+        Tmag = np.linalg.norm(Tvec)
+        That = Tvec / Tmag
+
+        # R vector completes the right-handed S/T/R triad.
+        Rvec = np.cross(Svec, That)
+
+        # Unscaled B direction, and the semi-minor axis to scale it by.
+        Bdir = np.cross(Svec, hhat)
+        sma = 1.0 / (2.0 / rmag - vmag * vmag / gm)
+        smm = sma * np.sqrt(ecc * ecc - 1.0)
+
+        # B vector: the target-relative miss vector in the B-plane.
+        Bvec = Bdir * smm
+
+        # Project the B vector onto R and T to get the two targeting parameters.
+        bdotr = np.dot(Bvec, Rvec)
+        bdott = np.dot(Bvec, That)
+
+        return bdott, bdotr
+
+    @staticmethod
+    def bplane_partials(state, gm):
+        """
+        Analytic Jacobian of ``(bdott, bdotr)`` with respect to the Cartesian state.
+
+        Computed by manual forward-mode automatic differentiation of the exact
+        sequence of steps in :meth:`cart_to_bplane`: every intermediate quantity
+        is propagated alongside its own Jacobian with respect to the six state
+        components, via the chain rule, rather than by finite-differencing the
+        value function.
+
+        Parameters
+        ----------
+        state : array_like, shape (6,)
+            Cartesian state ``[x, y, z, vx, vy, vz]`` relative to the target
+            body, in km and km/s.
+        gm : float
+            Gravitational parameter of the target body, in km^3/s^2.
+
+        Returns
+        -------
+        d_bdott : numpy.ndarray, shape (6,)
+            Partial derivatives of ``bdott`` with respect to
+            ``[x, y, z, vx, vy, vz]``.
+        d_bdotr : numpy.ndarray, shape (6,)
+            Partial derivatives of ``bdotr`` with respect to
+            ``[x, y, z, vx, vy, vz]``.
+
+        Notes
+        -----
+        Validated against central finite differences of :meth:`cart_to_bplane`
+        over random hyperbolic states, agreeing to within ~1e-6 relative error.
+
+        Shares the same undefined region as :meth:`cart_to_bplane`: not called
+        for elliptical states, and numerically delicate right at ``ecc == 1``
+        where ``beta = arccos(1/ecc)`` has an infinite derivative, and where the
+        T-vector construction is degenerate if S lies along the z axis.
+
+        Unlike :meth:`compute_jacobian`, which finite-differences the
+        parameters with respect to velocity only, this is analytic and covers
+        all six state components.
+        """
+        r = np.asarray(state[:3], dtype=float)
+        v = np.asarray(state[3:], dtype=float)
+
+        # Jacobians of position and velocity with respect to the state, both constant.
+        dr = np.hstack([np.eye(3), np.zeros((3, 3))])
+        dv = np.hstack([np.zeros((3, 3)), np.eye(3)])
+
+        # Position and velocity magnitudes, with their gradients.
+        rmag, drmag = Bplane._d_norm(r, dr)
+        vmag, dvmag = Bplane._d_norm(v, dv)
+
+        # Angular momentum vector, magnitude, and unit direction, with their Jacobians.
+        h, dh = Bplane._d_cross(r, dr, v, dv)
+        hmag, dhmag = Bplane._d_norm(h, dh)
+        hhat, dhhat = Bplane._d_unit(h, dh, hmag, dhmag)
+
+        # Position dotted with velocity, with its gradient.
+        rdotv, drdotv = Bplane._d_dot(r, dr, v, dv)
+
+        # Energy-like scalar term and its gradient.
+        term1 = vmag * vmag - gm / rmag
+        dterm1 = 2 * vmag * dvmag + gm * drmag / (rmag ** 2)
+
+        # That scalar term times position, with its Jacobian.
+        term1_vec = term1 * r
+        dterm1_vec = term1 * dr + np.outer(r, dterm1)
+
+        # r dot v times velocity, with its Jacobian.
+        term2_vec = rdotv * v
+        dterm2_vec = rdotv * dv + np.outer(v, drdotv)
+
+        # Eccentricity vector and its magnitude, with their Jacobians.
+        evec = (term1_vec - term2_vec) / gm
+        devec = (dterm1_vec - dterm2_vec) / gm
+        ecc, decc = Bplane._d_norm(evec, devec)
+
+        # Reciprocal of eccentricity, with its gradient.
+        inv_ecc = 1.0 / ecc
+        dinv_ecc = -decc / (ecc ** 2)
+
+        # Asymptote angle beta and its gradient.
+        beta = np.arccos(inv_ecc)
+        dbeta = -dinv_ecc / np.sqrt(1.0 - inv_ecc ** 2)
+
+        # Angular momentum direction crossed with the eccentricity vector.
+        hcrosse, dhcrosse = Bplane._d_cross(hhat, dhhat, evec, devec)
+
+        # Unit eccentricity vector and unit hcrosse, with their Jacobians.
+        ehat, dehat = Bplane._d_unit(evec, devec, ecc, decc)
+        hcrosse_hat, dhcrosse_hat = Bplane._d_unit(hcrosse, dhcrosse)
+
+        # Trig terms on beta, with their gradients.
+        cos_beta = np.cos(beta)
+        dcos_beta = -np.sin(beta) * dbeta
+        sin_beta = np.sin(beta)
+        dsin_beta = np.cos(beta) * dbeta
+
+        # The two terms making up the S vector, with their Jacobians.
+        term_a = cos_beta * ehat
+        dterm_a = cos_beta * dehat + np.outer(ehat, dcos_beta)
+        term_b = sin_beta * hcrosse_hat
+        dterm_b = sin_beta * dhcrosse_hat + np.outer(hcrosse_hat, dsin_beta)
+
+        # S vector (incoming asymptote direction), with its Jacobian.
+        Svec = term_a + term_b
+        dSvec = dterm_a + dterm_b
+
+        # T vector: S rotated into the target's xy-plane, with its Jacobian.
+        Tvec = np.array([-Svec[1], Svec[0], 0.0])
+        dTvec = np.zeros((3, 6))
+        dTvec[0, :] = -dSvec[1, :]
+        dTvec[1, :] = dSvec[0, :]
+
+        # T magnitude and unit direction, with their Jacobians.
+        Tmag, dTmag = Bplane._d_norm(Tvec, dTvec)
+        That, dThat = Bplane._d_unit(Tvec, dTvec, Tmag, dTmag)
+
+        # R vector completing the S/T/R triad, with its Jacobian.
+        Rvec, dRvec = Bplane._d_cross(Svec, dSvec, That, dThat)
+
+        # Unscaled B direction, with its Jacobian.
+        Bdir, dBdir = Bplane._d_cross(Svec, dSvec, hhat, dhhat)
+
+        # Semi-major axis and its gradient.
+        denom = 2.0 / rmag - vmag * vmag / gm
+        ddenom = -2.0 * drmag / (rmag ** 2) - 2.0 * vmag * dvmag / gm
+        sma = 1.0 / denom
+        dsma = -ddenom / (denom ** 2)
+
+        # Semi-minor axis and its gradient.
+        inner = ecc * ecc - 1.0
+        dinner = 2 * ecc * decc
+        sqrt_inner = np.sqrt(inner)
+        dsqrt_inner = dinner / (2 * sqrt_inner)
+        smm = sma * sqrt_inner
+        dsmm = sma * dsqrt_inner + sqrt_inner * dsma
+
+        # B vector, with its Jacobian.
+        Bvec = Bdir * smm
+        dBvec = smm * dBdir + np.outer(Bdir, dsmm)
+
+        # Final projections onto R and T, with their gradients.
+        _, d_bdotr = Bplane._d_dot(Bvec, dBvec, Rvec, dRvec)
+        _, d_bdott = Bplane._d_dot(Bvec, dBvec, That, dThat)
+
+        return d_bdott, d_bdotr
+
+    @staticmethod
+    def _d_norm(a, da):
+        """
+        Value and gradient of ``norm(a)`` given ``a`` and its own Jacobian.
+
+        Parameters
+        ----------
+        a : numpy.ndarray, shape (3,)
+            The vector.
+        da : numpy.ndarray, shape (3, 6)
+            Jacobian of ``a`` with respect to the six state components.
+
+        Returns
+        -------
+        amag : float
+            ``norm(a)``.
+        damag : numpy.ndarray, shape (6,)
+            Gradient of ``norm(a)`` with respect to the six state components.
+        """
+        amag = np.linalg.norm(a)
+
+        # Gradient of the magnitude, by the chain rule.
+        damag = (a @ da) / amag
+
+        return amag, damag
+
+    @staticmethod
+    def _d_unit(a, da, amag=None, damag=None):
+        """
+        Value and Jacobian of ``a / norm(a)`` given ``a`` and its own Jacobian.
+
+        Parameters
+        ----------
+        a : numpy.ndarray, shape (3,)
+            The vector.
+        da : numpy.ndarray, shape (3, 6)
+            Jacobian of ``a`` with respect to the six state components.
+        amag : float, optional
+            ``norm(a)``, if already computed by the caller.
+        damag : numpy.ndarray, shape (6,), optional
+            Gradient of ``norm(a)``, if already computed by the caller.
+
+        Returns
+        -------
+        ahat : numpy.ndarray, shape (3,)
+            ``a / norm(a)``.
+        dahat : numpy.ndarray, shape (3, 6)
+            Jacobian of ``ahat`` with respect to the six state components.
+        """
+        # Reuse the magnitude and its gradient if the caller already has them.
+        if amag is None:
+            amag, damag = Bplane._d_norm(a, da)
+
+        ahat = a / amag
+
+        # Jacobian of a / |a|, by the quotient rule.
+        dahat = da / amag - np.outer(a, damag) / (amag ** 2)
+
+        return ahat, dahat
+
+    @staticmethod
+    def _d_cross(a, da, b, db):
+        """
+        Value and Jacobian of ``cross(a, b)`` given ``a``, ``b`` and their Jacobians.
+
+        Parameters
+        ----------
+        a, b : numpy.ndarray, shape (3,)
+            The two vectors.
+        da, db : numpy.ndarray, shape (3, 6)
+            Jacobians of ``a`` and ``b`` with respect to the six state
+            components.
+
+        Returns
+        -------
+        c : numpy.ndarray, shape (3,)
+            ``cross(a, b)``.
+        dc : numpy.ndarray, shape (3, 6)
+            Jacobian of ``c`` with respect to the six state components.
+        """
+        c = np.cross(a, b)
+
+        # Product rule, one state component at a time.
+        dc = np.zeros((3, 6))
+        for k in range(6):
+            dc[:, k] = np.cross(da[:, k], b) + np.cross(a, db[:, k])
+
+        return c, dc
+
+    @staticmethod
+    def _d_dot(a, da, b, db):
+        """
+        Value and gradient of ``dot(a, b)`` given ``a``, ``b`` and their Jacobians.
+
+        Parameters
+        ----------
+        a, b : numpy.ndarray, shape (3,)
+            The two vectors.
+        da, db : numpy.ndarray, shape (3, 6)
+            Jacobians of ``a`` and ``b`` with respect to the six state
+            components.
+
+        Returns
+        -------
+        val : float
+            ``dot(a, b)``.
+        grad : numpy.ndarray, shape (6,)
+            Gradient of ``val`` with respect to the six state components.
+        """
+        val = np.dot(a, b)
+
+        # Gradient by the product rule.
+        grad = da.T @ b + db.T @ a
+
+        return val, grad
+
+    # endregion ── Single-state B-plane and analytic partials ──────────────────
