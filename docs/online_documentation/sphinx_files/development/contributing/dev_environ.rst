@@ -26,7 +26,7 @@
 ========================================================
 :gold:`Setting Up and Using the Development Environment`
 ========================================================
-Last revised on 2026 MAY 28 by Z. Ellis.
+Last revised on 2026 NOV 02 by G. Fereoli.
 
 .. note:: The following covers setting up a development environment for Scarabaeus. If you are simply using Scarabaeus, see the :ref:`User Guide <user>`.
 
@@ -83,6 +83,33 @@ You'll know it's activated when you see ``(.venv)`` in your terminal. To deactiv
 
     deactivate
 
+---------------------
+:bold:`Install IPOPT`
+---------------------
+Finite-burn targeting solves its problem with `IPOPT <https://coin-or.github.io/Ipopt/>`__ through `cyipopt <https://cyipopt.readthedocs.io/>`__,
+and the docs build needs it to run the finite-burn targeting tutorial. cyipopt has no prebuilt wheels on PyPI, so pip compiles it
+against the IPOPT C library. Install that before the development environment:
+
+.. tabs::
+
+   .. group-tab:: Mac/Linux
+
+      .. code-block:: console
+
+        # macOS
+        brew install pkgconf ipopt
+        # Debian / Ubuntu
+        sudo apt install build-essential pkg-config coinor-libipopt-dev
+
+   .. group-tab:: Windows
+
+      There is no pip build on Windows. Use a conda environment instead of the virtual environment above, and install
+      cyipopt together with IPOPT from conda-forge:
+
+      .. code-block:: console
+
+        conda install -c conda-forge cyipopt
+
 -------------------------------------------
 :bold:`Install the Development Environment`
 -------------------------------------------
@@ -90,7 +117,9 @@ With the virtual environment activated, run the following command to install the
 
 .. code-block:: console
 
-    pip install -e . --group dev
+    pip install -e ".[ipopt]" --group dev
+
+If you skipped IPOPT, leave out the extra: ``pip install -e . --group dev``. Everything except finite-burn targeting works without it.
 
 .. note:: Sometimes pip might not recognize the ``--group`` command. This is usually fixed by updating with ``python -m pip install --upgrade pip``
 
@@ -101,6 +130,7 @@ This will install more dependencies than the standard installation, which includ
 - `nbstripout <https://github.com/kynan/nbstripout>`__: remove cell results from Jupyter Notebooks when pushing to Git
 - `numpydoc <https://numpydoc.readthedocs.io/en/latest/>`__: formatting for documentation generation
 - `pytest <https://docs.pytest.org/en/stable/>`__: testing suite architecture
+- `cyipopt <https://cyipopt.readthedocs.io/>`__ (``ipopt`` extra): Python bindings to the IPOPT nonlinear solver
 
 The following sections require the packages installed with the dev environment to function.
 

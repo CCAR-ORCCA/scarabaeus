@@ -16,6 +16,10 @@ class MeasurementStream:
     normalised into this; use the class directly when a stream needs something
     the defaults do not cover.
 
+    ``meas_type`` is the name of the measurement model class
+    (``"SequentialRangingReal"``, ``"DopplerReal"``, ``"RangeIdeal"``) or the
+    class itself: the names :class:`~scarabaeus.MeasurementRegistry` holds.
+
     See Also
     --------
     scarabaeus.MeasurementRegistry : The measurement types ``meas_type`` names.
@@ -92,9 +96,10 @@ class MeasurementStream:
         Returns
         -------
         str
-            ``"<station name> <label>"``.
+            ``"<station name> <label>"``, the rule of
+            :meth:`~scarabaeus.MeasurementRegistry.dataset_name` before any
+            counter.
         """
-        station_name = getattr(self.station, "name", str(self.station))
-        return f"{station_name} {type_spec.label}"
+        return type_spec.dataset_base_name(self.station)
 
     # endregion Methods

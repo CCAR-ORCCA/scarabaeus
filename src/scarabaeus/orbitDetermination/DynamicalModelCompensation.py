@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
-import math
 import numpy as np
+import scipy.linalg as spln
 from typing import Optional
-from scarabaeus import CovarianceMatrix, ProcessNoise
+from scarabaeus import ArrayWUnits, CovarianceMatrix, ProcessNoise, Units
 
 
 # --------------------#
@@ -34,44 +34,54 @@ class DynamicalModelCompensation(ProcessNoise):
 
     where :math:`\\mathbf{B} = \\mathrm{diag}(\\beta_x, \\beta_y, \\beta_z)` contains
     the inverse correlation times (decay rates), and :math:`\\mathbf{u}(t)` is a
-    zero-mean input held constant over each step, with covariance
-    :math:`\\mathbf{Q}` (3, 3), in km²/s⁶.
-
-    **Discretization (gamma matrix)**
-
-    The response of the state to a constant input :math:`\\mathbf{u}` over a
-    step :math:`\\Delta t` is
-    :math:`\\mathbf{\\Gamma}_k = \\int_{t_k}^{t_{k+1}}
-    \\mathbf{\\Phi}(t_{k+1}, \\tau)\\,\\mathbf{B}_u\\,d\\tau` (9, 3),
-    with :math:`\\mathbf{B}_u = [\\mathbf{0}\\;\\mathbf{0}\\;\\mathbf{I}_3]^T`:
+    zero-mean white noise of power spectral density :math:`\\mathbf{Q}_u`
+    (3, 3),
 
     .. math::
 
-        \\mathbf{\\Gamma}_r = \\frac{\\Delta t^2}{2}\\,\\mathbf{B}^{-1}
-                          - \\Delta t\\,\\mathbf{B}^{-2}
-                          + \\mathbf{B}^{-3}\\Bigl(\\mathbf{I} - e^{-\\mathbf{B}\\Delta t}\\Bigr)
+        \\mathrm{E}\\big[\\mathbf{u}(t)\\,\\mathbf{u}(\\tau)^T\\big]
+        = \\mathbf{Q}_u\\,\\delta(t - \\tau)
+
+    of dimension length²/time⁵, the input of the model. Left to itself, the
+    acceleration settles to the covariance :math:`\\mathbf{P}_{ss}` that
+    solves :math:`\\mathbf{B}\\mathbf{P}_{ss} + \\mathbf{P}_{ss}\\mathbf{B}
+    = \\mathbf{Q}_u`, :math:`P_{ss,ij} = Q_{u,ij}/(\\beta_i + \\beta_j)`, a
+    natural a priori covariance of the ``a_fogm`` state.
+
+    **Discretization**
+
+    The white input is integrated exactly over each step :math:`\\Delta t`,
+    approximating the motion as rectilinear over the step as SNC does, with the
+    impulse response of each axis
 
     .. math::
 
-        \\mathbf{\\Gamma}_v = \\Delta t\\,\\mathbf{B}^{-1}
-                          - \\mathbf{B}^{-2}\\Bigl(\\mathbf{I} - e^{-\\mathbf{B}\\Delta t}\\Bigr)
+        h_w(s) = e^{-\\beta s}, \\qquad
+        h_v(s) = s\\,\\varphi_1(-\\beta s), \\qquad
+        h_r(s) = s^2\\,\\varphi_2(-\\beta s)
+
+    (:math:`\\varphi_1(z) = (e^z - 1)/z`, :math:`\\varphi_2(z) = (\\varphi_1(z)
+    - 1)/z`), so that the discrete-time covariance of
+    :math:`[\\mathbf{r}, \\mathbf{v}, \\mathbf{w}]` (9, 9) has entries
 
     .. math::
 
-        \\mathbf{\\Gamma}_w = \\mathbf{B}^{-1}\\Bigl(\\mathbf{I} - e^{-\\mathbf{B}\\Delta t}\\Bigr)
+        Q_{k,(a,i),(b,j)} = Q_{u,ij} \\int_0^{\\Delta t}
+            h_a^{(i)}(s)\\,h_b^{(j)}(s)\\,ds, \\qquad a, b \\in \\{r, v, w\\}
 
-    All matrices are diagonal because :math:`\\mathbf{B}` is diagonal, so every
-    block is computed element-wise. The full discrete-time process noise covariance is:
-
-    .. math::
-
-        \\mathbf{Q}_k = \\mathbf{\\Gamma}_k\\,\\mathbf{Q}\\,\\mathbf{\\Gamma}_k^T
-
-    This treats :math:`\\mathbf{u}` as piecewise constant, as SNC does with the
-    acceleration. Integrating white noise over the step instead gives a full
-    rank :math:`\\mathbf{Q}_k` that grows more slowly with :math:`\\Delta t`;
-    the form above has rank three, which the SRIF needs to factor it through
-    :math:`\\mathbf{\\Gamma}_k`.
+    It is full rank, depends only on the length of the interval, so an
+    interval split in two by a timeline epoch accumulates the same noise, and
+    its :math:`\\mathbf{w}` block is
+    :math:`Q_{u,ij}\\,(1 - e^{-(\\beta_i + \\beta_j)\\Delta t})
+    /(\\beta_i + \\beta_j)`, the exact discrete update of the Gauss-Markov
+    process. On each axis the integrals equal the closed-form DMC covariance
+    of [1]_, but are evaluated in the nondimensional time
+    :math:`s/\\Delta t` through the exponential of a matrix whose eigenvalues
+    are :math:`-\\beta\\Delta t` and zero (see
+    :meth:`_unit_gramian`), accurate for any :math:`\\beta\\Delta t`. The
+    gamma matrix is a (9, 9) factor,
+    :math:`\\mathbf{Q}_k = \\mathbf{\\Gamma}_k\\,\\mathbf{\\Gamma}_k^T`, of a
+    unit-covariance input, which the SRIF adds in full.
 
     **Decay rates**
 
@@ -99,34 +109,41 @@ class DynamicalModelCompensation(ProcessNoise):
 
     **Comparison with SNC**
 
-    Unlike SNC, which treats the unmodeled acceleration as a purely random impulse
-    reset at each epoch, DMC retains memory of the stochastic acceleration across
-    epochs via the exponential decay :math:`e^{-\\mathbf{B}\\Delta t}`. As
-    :math:`\\beta \\to \\infty` (very short correlation time) DMC approaches SNC;
-    as :math:`\\beta \\to 0` (long correlation time) the stochastic acceleration
-    becomes nearly constant and is effectively solved for as a deterministic
-    parameter.
+    Unlike SNC, which treats the unmodeled acceleration as a white noise,
+    uncorrelated in time, DMC retains memory of the stochastic acceleration
+    across epochs via the exponential decay :math:`e^{-\\mathbf{B}\\Delta t}`.
+    As :math:`\\beta \\to \\infty` (very short correlation time) with
+    :math:`\\mathbf{B}^{-1}\\mathbf{Q}_u\\mathbf{B}^{-1}` held fixed, DMC
+    approaches SNC of that spectral density; as :math:`\\beta \\to 0`
+    (long correlation time) the stochastic acceleration becomes a random walk
+    driven by :math:`\\mathbf{Q}_u`.
 
     Parameters
     ----------
     continuous_time_covariance : CovarianceMatrix
-        Covariance :math:`\\mathbf{Q}` of the input driving the stochastic
-        acceleration, held constant over each interval, in km²/s⁶.
+        Power spectral density :math:`\\mathbf{Q}_u` of the white noise
+        driving the stochastic acceleration, in the RTN frame or in any SPICE
+        frame, inertial (e.g. ``'J2000'``) or body-fixed (e.g.
+        ``'IAU_MARS'``), rotated to the propagation frame at each interval (see
+        :meth:`~scarabaeus.ProcessNoise._continuous_time_covariances`). Its
+        entries are ArrayWUnits of dimension length²/time⁵ (standard
+        deviations of length/time^2.5, e.g.
+        ``ArrayWUnits(sigma, km * sec**-2.5)``).
     state_definition : optional
         State vector definition. Defaults to None.
     sequence_definition : optional
         Sequence definition for multi-leg trajectories. Defaults to None.
-    beta : np.ndarray, optional
-        Decay rates (inverse correlation times, 1/s) of the Gauss-Markov
-        process, a scalar (isotropic) or a 3-element vector for x, y, z
-        components. Used only when
+    beta : ArrayWUnits, optional
+        Decay rates (inverse correlation times) of the Gauss-Markov process,
+        of dimension 1/time: a scalar (isotropic) or a 3-element vector for
+        the x, y, z components. Used only when
         :meth:`_compute_discrete_time_covariances` is given no reference
         decay rates, which the filters always give. Defaults to ``None``.
-    max_interval : ArrayWUnits or float, optional
-        Longest interval the noise is accumulated over, in seconds when a
-        float; a longer one, such as a data gap, receives the noise of one
-        this long (see :meth:`~scarabaeus.ProcessNoise._noise_intervals`).
-        Defaults to ``None``, no limit.
+    max_interval : ArrayWUnits, optional
+        Longest interval the noise is accumulated over, a time in any units;
+        a longer one, such as a data gap, receives the noise of one this long
+        (see :meth:`~scarabaeus.ProcessNoise._noise_intervals`). Defaults to
+        ``None``, no limit.
     body : Body or int, optional
         Body whose position, velocity and ``a_fogm`` the noise drives, or its
         SPICE ID. Defaults to ``None``, the owner of the first position in
@@ -134,6 +151,8 @@ class DynamicalModelCompensation(ProcessNoise):
 
     Raises
     ------
+    DynamicalModelCompensation.BetaUnitsError
+        If ``beta`` is not an ArrayWUnits of dimension 1/time.
     DynamicalModelCompensation.BetaSizeError
         If ``beta`` is neither a scalar nor a 3-element vector.
     DynamicalModelCompensation.NonPositiveBetaError
@@ -147,9 +166,9 @@ class DynamicalModelCompensation(ProcessNoise):
 
     Notes
     -----
-    As :math:`\\beta \\to \\infty` (very short correlation time) DMC approaches SNC;
-    as :math:`\\beta \\to 0` (long correlation time) the stochastic acceleration
-    becomes nearly constant and is effectively estimated as a deterministic parameter.
+    The noise drives the position, velocity and ``a_fogm`` of ``body``
+    wherever they sit in the state; every other state, of that body or
+    another, receives none.
 
     References
     ----------
@@ -164,6 +183,10 @@ class DynamicalModelCompensation(ProcessNoise):
         """Raised when the noise is discretized with neither reference decay
         rates nor a ``beta`` given to the constructor."""
 
+    class BetaUnitsError(ValueError):
+        """Raised when ``beta`` is not given as a rate, an ArrayWUnits of
+        dimension 1/time."""
+
     class BetaSizeError(ValueError):
         """Raised when ``beta`` is neither a scalar nor a 3-element vector."""
 
@@ -176,6 +199,15 @@ class DynamicalModelCompensation(ProcessNoise):
     # The Gauss-Markov acceleration is driven along with the position and
     # velocity
     _noise_states = ("position", "velocity", "a_fogm")
+
+    # Units the spectral density is converted to: the filters propagate
+    # positions in km and time in seconds
+    _covariance_units = Units.get_units("km") ** 2 * Units.get_units("sec") ** -5
+    _covariance_dimension = "length^2/time^5"
+    _covariance_meaning = (
+        "the power spectral density of the white noise driving the "
+        "Gauss-Markov acceleration"
+    )
 
     # --------------------#
     # region Constructor #
@@ -197,10 +229,23 @@ class DynamicalModelCompensation(ProcessNoise):
             body,
         )
 
-        # Validate beta if provided; the filters take it from the dynamics
+        # Validate beta if provided, in the inverse seconds of the timeline;
+        # the filters take it from the dynamics
         self.beta = None
         if beta is not None:
-            beta = np.asarray(beta, dtype=float).reshape(-1)
+            if not isinstance(beta, ArrayWUnits):
+                raise self.BetaUnitsError(
+                    "The DMC decay rates are rates: give them with units, as "
+                    f"ArrayWUnits of dimension 1/time, not {beta!r}."
+                )
+            try:
+                beta = ArrayWUnits.values_in(
+                    beta, Units.get_units("sec") ** -1
+                ).reshape(-1)
+            except ValueError as error:
+                raise self.BetaUnitsError(
+                    f"The DMC decay rates are rates, of dimension 1/time: {error}"
+                ) from error
             if beta.size == 1:
                 # isotropic case
                 beta = np.repeat(beta, 3)
@@ -223,16 +268,19 @@ class DynamicalModelCompensation(ProcessNoise):
         reference_state=None,
         reference_beta=None,
         reference_frame=None,
+        propagation_frame=None,
     ) -> None:
         """
         Compute discrete-time process noise covariances using DMC model.
 
         For DMC, the process noise applies to augmented stochastic parameters
-        following a first-order Gauss-Markov process with time-constant matrix B.
-        Each interval is cut to ``max_interval``, as in
+        following a first-order Gauss-Markov process with time-constant matrix B,
+        integrated exactly over each interval (see the class description and
+        :meth:`_construct_gamma_matrix_dmc`). Each interval is cut to
+        ``max_interval``, as in
         :meth:`~scarabaeus.ProcessNoise._noise_intervals`; the
         :math:`\\mathbf{w}` block levels off by itself, at
-        :math:`Q_{ii}/\\beta_i^2`, but the position and velocity blocks do not.
+        :math:`\\mathbf{P}_{ss}`, but the position and velocity blocks do not.
         Covariances and gamma matrices are stored for the
         ``[position, velocity, a_fogm]`` block of :attr:`body` only;
         :meth:`gamma_at` and :meth:`covariance_at` place them in the state
@@ -242,20 +290,11 @@ class DynamicalModelCompensation(ProcessNoise):
         the propagation one (RTN or body-fixed), its components are
         :math:`\\mathbf w = \\mathbf T^T \\mathbf w_{\\mathrm{in}}` and it
         drives the translational state through :math:`\\mathbf T \\mathbf w`.
-        The input :math:`\\mathbf u` keeps its (inertial) covariance and
-        the gamma matrix is rotated instead,
-
-        .. math::
-
-            \\mathbf\\Gamma' =
-            \\begin{bmatrix}
-            \\mathbf T\\,\\mathbf\\Gamma_r\\,\\mathbf T^T \\\\
-            \\mathbf T\\,\\mathbf\\Gamma_v\\,\\mathbf T^T \\\\
-            \\mathbf\\Gamma_w\\,\\mathbf T^T
-            \\end{bmatrix},
-
-        with :math:`\\mathbf T` held at its value at the interval's
-        :meth:`~scarabaeus.ProcessNoise._noise_epochs` entry.
+        The spectral density of its input in that frame is
+        :math:`\\mathbf T^T \\mathbf Q_u \\mathbf T`, the one the decay
+        rates of its axes act on, and the position and velocity rows of the
+        gamma matrix are rotated by :math:`\\mathbf T`, held at its value at
+        the interval's :meth:`~scarabaeus.ProcessNoise._noise_epochs` entry.
 
         Parameters
         ----------
@@ -279,6 +318,12 @@ class DynamicalModelCompensation(ProcessNoise):
             of epochs, of shape ``(len(epochs), 3, 3)``, evaluated at
             :meth:`~scarabaeus.ProcessNoise._noise_epochs`. Defaults to
             ``None``, the identity: an inertial Gauss-Markov acceleration.
+        propagation_frame : callable, optional
+            Names of the SPICE frames the reference trajectory is propagated
+            in at an array of epochs, which a covariance given in another
+            SPICE frame is rotated into (see
+            :meth:`~scarabaeus.ProcessNoise._continuous_time_covariances`).
+            Defaults to ``None``, the frame of the covariance.
 
         Returns
         -------
@@ -303,316 +348,179 @@ class DynamicalModelCompensation(ProcessNoise):
         rotations = (
             np.asarray(reference_frame(self._noise_epochs(epochs)), dtype=float)
             if reference_frame is not None
-            else None
+            else np.broadcast_to(np.eye(3), (len(epochs), 3, 3))
         )
 
-        # Continuous-time covariance over each interval, inertial
-        Q_tilde = self._continuous_time_covariances(epochs, reference_state)
+        # Spectral density over each interval, in the propagation frame
+        Q_tilde = self._continuous_time_covariances(
+            epochs, reference_state, propagation_frame
+        )
         # Interval lengths, cut to max_interval
         intervals = self._noise_intervals(epochs)
         discrete_time_process_covariances = []
         gamma_matrices = []
+        # Nondimensional Gramians, shared by the intervals of equal length
+        # and decay rates
+        gramians = {}
 
         for k in range(len(epochs)):
-            # Local DMC gamma for [r, v, a_fogm]; zero at the first epoch,
-            # which has no interval to accumulate noise over, and over an
-            # interval on a leg without the body, which has no decay rates
+            # Gamma for [r, v, a_fogm], zero at the first epoch, which has no
+            # interval to accumulate noise over, and over an interval on a
+            # leg without the body, which has no decay rates
             if np.all(np.isfinite(betas[k])):
-                gamma_local = self._construct_gamma_matrix_dmc(intervals[k], betas[k])
-                if rotations is not None:
-                    gamma_local = self._rotate_gamma(gamma_local, rotations[k])
+                gamma_local = self._construct_gamma_matrix_dmc(
+                    intervals[k], betas[k], Q_tilde[k], rotations[k], gramians
+                )
             else:
-                gamma_local = np.zeros((9, 3))
+                gamma_local = np.zeros((9, 9))
             gamma_matrices.append(gamma_local)
 
-            discrete_time_process_covariances.append(
-                gamma_local @ Q_tilde[k] @ gamma_local.T
-            )
+            discrete_time_process_covariances.append(gamma_local @ gamma_local.T)
 
         self.Q_tilde = Q_tilde
         self.discrete_time_process_covariances = discrete_time_process_covariances
         self.gamma_matrices = gamma_matrices
         self.epochs = epochs
 
-    def _construct_gamma_matrix_dmc(self, dt: float, beta: np.ndarray) -> np.ndarray:
+    def _construct_gamma_matrix_dmc(
+        self,
+        dt: float,
+        beta: np.ndarray,
+        Q_u: np.ndarray,
+        T: np.ndarray,
+        gramians: Optional[dict] = None,
+    ) -> np.ndarray:
         """
-        Construct the 9x3 DMC gamma matrix for a given time step.
+        Construct the 9x9 DMC gamma matrix for a given time step.
 
-        The gamma matrix relates the input ``u``, held constant over the
-        step, to the position, velocity, and stochastic-acceleration states
-        via the first-order Gauss-Markov dynamics :math:`\\dot{w} = -B w + u`.
-        Each diagonal block is computed analytically:
+        In the nondimensional time :math:`\\sigma = s/\\Delta t`, the
+        impulse response of each axis is
+        :math:`\\mathbf{S}\\,\\tilde{\\mathbf{h}}(\\sigma)` with
+        :math:`\\mathbf{S} = \\mathrm{diag}(\\Delta t^2, \\Delta t, 1)` over
+        :math:`(r, v, w)`, so the discrete-time covariance in the Gauss-Markov
+        frame is
 
         .. math::
 
-            \\Gamma_r = \\frac{\\Delta t^2}{2}B^{-1} - \\Delta t B^{-2}
-                      + B^{-3}(I - e^{-B\\Delta t})
+            \\mathbf{Q}_k' = \\Delta t\\,\\mathbf{S}\\,\\tilde{\\mathbf{Q}}\\,
+                \\mathbf{S}, \\qquad
+            \\tilde{Q}_{(a,i),(b,j)} = Q_{u,ij}\\,
+                \\tilde{G}^{ij}_{ab}(\\beta_i\\Delta t, \\beta_j\\Delta t)
 
-            \\Gamma_v = \\Delta t B^{-1} - B^{-2}(I - e^{-B\\Delta t})
-
-            \\Gamma_w = B^{-1}(I - e^{-B\\Delta t})
-
-        where :math:`B = \\mathrm{diag}(\\beta)` is the diagonal time-constant
-        matrix.  The discrete process noise covariance is then
-        :math:`Q_k = \\Gamma Q \\Gamma^T`.
-
-        The terms cancel to :math:`\\Delta t^3/6`, :math:`\\Delta t^2/2` and
-        :math:`\\Delta t` as :math:`\\beta\\Delta t \\to 0`, which loses
-        every digit for long correlation times or short steps. The blocks are
-        therefore evaluated as :math:`\\Gamma_r = \\Delta t^3\\varphi_3`,
-        :math:`\\Gamma_v = \\Delta t^2\\varphi_2` and
-        :math:`\\Gamma_w = \\Delta t\\,\\varphi_1` at
-        :math:`-\\beta\\Delta t` (see :meth:`_phi_functions`).
+        with :math:`\\mathbf{Q}_u` in the Gauss-Markov frame and
+        :math:`\\tilde{\\mathbf{G}}^{ij}` from :meth:`_unit_gramian`. The
+        factor of :math:`\\tilde{\\mathbf{Q}}`, whose entries are of
+        comparable size, gives
+        :math:`\\mathbf{\\Gamma}' = \\sqrt{\\Delta t}\\,\\mathbf{S}\\,
+        \\tilde{\\mathbf{L}}`, rotated to the propagation frame as
+        :math:`\\mathbf{\\Gamma} = \\mathrm{blockdiag}(\\mathbf{T},
+        \\mathbf{T}, \\mathbf{I})\\,\\mathbf{\\Gamma}'`.
 
         Parameters
         ----------
         dt : float
-            Interval the noise acts over, in seconds.
+            Interval the noise acts over, in the seconds of the timeline.
         beta : np.ndarray
-            Decay rate of each axis over the interval, in 1/s.
-
-        Returns
-        -------
-        np.ndarray
-            Gamma matrix of shape ``(9, 3)``, with row blocks
-            ``[Gamma_r; Gamma_v; Gamma_w]``.
-        """
-        # Initialize gamma matrix (9 x 3)
-        Gamma_r = np.zeros((3, 3))
-        Gamma_v = np.zeros((3, 3))
-        Gamma_w = np.zeros((3, 3))
-
-        # For each diagonal component (x, y, z)
-        for i in range(3):
-            phi_1, phi_2, phi_3 = self._phi_functions(-beta[i] * dt)
-
-            # Position block:
-            Gamma_r[i, i] = dt**3 * phi_3
-
-            # Velocity block:
-            Gamma_v[i, i] = dt**2 * phi_2
-
-            # Stochastic parameter block:
-            Gamma_w[i, i] = dt * phi_1
-
-        # Stack the three blocks vertically
-        gamma = np.vstack((Gamma_r, Gamma_v, Gamma_w))
-
-        return gamma
-
-    @staticmethod
-    def _rotate_gamma(gamma: np.ndarray, T: np.ndarray) -> np.ndarray:
-        """
-        Gamma matrix of a Gauss-Markov acceleration expressed in a rotated
-        frame, driven by an input in the propagation frame.
-
-        Parameters
-        ----------
-        gamma : np.ndarray
-            Gamma matrix of shape ``(9, 3)`` from
-            :meth:`_construct_gamma_matrix_dmc`, row blocks
-            ``[Gamma_r; Gamma_v; Gamma_w]``.
+            Decay rate of each axis of the Gauss-Markov frame over the
+            interval, in the inverse seconds of the timeline.
+        Q_u : np.ndarray
+            Power spectral density, in the propagation frame, of the white
+            noise driving the stochastic acceleration, shape ``(3, 3)``, in
+            :attr:`_covariance_units`.
         T : np.ndarray
             Rotation from the Gauss-Markov frame to the propagation frame,
             shape ``(3, 3)``.
+        gramians : dict, optional
+            Cache of :meth:`_unit_gramian` by its arguments, filled in place.
+            Defaults to ``None``, no cache.
 
         Returns
         -------
         np.ndarray
-            ``[T Gamma_r T^T; T Gamma_v T^T; Gamma_w T^T]``, shape ``(9, 3)``.
+            Gamma matrix of shape ``(9, 9)``, with row blocks
+            ``[Gamma_r; Gamma_v; Gamma_w]`` and unit-covariance input.
         """
-        return np.vstack(
-            (T @ gamma[:3] @ T.T, T @ gamma[3:6] @ T.T, gamma[6:] @ T.T)
-        )
+        if gramians is None:
+            gramians = {}
+        x = beta * dt
+        # Spectral density of the input in the Gauss-Markov frame
+        Q_u = T.T @ Q_u @ T
+
+        Q_nondim = np.zeros((9, 9))
+        for i in range(3):
+            for j in range(3):
+                if Q_u[i, j] == 0.0:
+                    continue
+                key = (x[i], x[j])
+                if key not in gramians:
+                    gramians[key] = self._unit_gramian(x[i], x[j])
+                # Rows a*3 + i, columns b*3 + j of the [r, v, w] state
+                Q_nondim[i::3, j::3] = Q_u[i, j] * gramians[key]
+
+        scale = np.repeat([dt**2, dt, 1.0], 3)
+        gamma = np.sqrt(dt) * scale[:, None] * self._psd_factor(Q_nondim)
+        return spln.block_diag(T, T, np.eye(3)) @ gamma
 
     @staticmethod
-    def _phi_functions(z: float) -> tuple:
+    def _unit_gramian(x_i: float, x_j: float) -> np.ndarray:
         """
-        Exponential integrator functions :math:`\\varphi_1, \\varphi_2, \\varphi_3`.
+        Nondimensional cross-Gramian of two Gauss-Markov axes over a unit
+        interval.
+
+        With :math:`\\tilde{\\mathbf{A}}(x) = [[0, 1, 0], [0, 0, 1],
+        [0, 0, -x]]` the dynamics of :math:`(r, v, w)` in the time
+        :math:`\\sigma = s/\\Delta t` and :math:`\\tilde{\\mathbf{h}}^{(i)}(\\sigma)
+        = e^{\\tilde{\\mathbf{A}}(x_i)\\sigma}\\mathbf{e}_w` the impulse
+        response of axis :math:`i`,
 
         .. math::
 
-            \\varphi_k(z) = \\sum_{j \\ge 0} \\frac{z^j}{(j + k)!},
-            \\qquad
-            \\varphi_{k+1}(z) = \\frac{\\varphi_k(z) - 1/k!}{z}
+            \\tilde{\\mathbf{G}}^{ij} = \\int_0^1
+                \\tilde{\\mathbf{h}}^{(i)}(\\sigma)\\,
+                \\tilde{\\mathbf{h}}^{(j)}(\\sigma)^T d\\sigma
 
-        The recurrence divides a cancellation by :math:`z`, so for
-        :math:`|z| < 1` the series of :math:`\\varphi_3` is summed instead and
-        the recurrence run upwards, which adds terms of the same size.
+        :math:`\\mathbf{X}(\\sigma) = \\tilde{\\mathbf{h}}^{(i)}
+        \\tilde{\\mathbf{h}}^{(j)T}` solves :math:`\\dot{\\mathbf{X}} =
+        \\tilde{\\mathbf{A}}_i\\mathbf{X} + \\mathbf{X}\\tilde{\\mathbf{A}}_j^T`
+        from :math:`\\mathbf{e}_w\\mathbf{e}_w^T`, so, row-major vectorized,
+        the integral is the last column of the exponential of
 
-        Parameters
-        ----------
-        z : float
-            Argument, :math:`-\\beta\\Delta t` for the DMC gamma matrix.
+        .. math::
 
-        Returns
-        -------
-        tuple of float
-            :math:`(\\varphi_1(z), \\varphi_2(z), \\varphi_3(z))`.
-        """
-        if abs(z) < 1.0:
-            # Truncated after (20)!, below machine precision of 1/6
-            phi_3 = 0.0
-            for j in range(17, -1, -1):
-                phi_3 = phi_3 * z + 1.0 / math.factorial(j + 3)
-            phi_2 = 0.5 + z * phi_3
-            phi_1 = 1.0 + z * phi_2
-        else:
-            phi_1 = np.expm1(z) / z
-            phi_2 = (phi_1 - 1.0) / z
-            phi_3 = (phi_2 - 0.5) / z
-        return phi_1, phi_2, phi_3
+            \\begin{bmatrix}
+                \\tilde{\\mathbf{A}}_i \\otimes \\mathbf{I}_3 +
+                \\mathbf{I}_3 \\otimes \\tilde{\\mathbf{A}}_j &
+                \\mathrm{vec}(\\mathbf{e}_w\\mathbf{e}_w^T) \\\\
+                \\mathbf{0} & 0
+            \\end{bmatrix}
 
-    '''    
-    def _discretize_dmc(self, Q: np.ndarray, dt: float) -> np.ndarray:
-            """
-            Discretize continuous-time covariance using DMC model.
-
-            Implements the exact discretization for first-order Gauss-Markov process
-            with exponential correlation. The resulting 9x9 matrix includes correlations
-            between position (r), velocity (v), and stochastic parameters (w).
-
-            Parameters
-            ----------
-            Q : np.ndarray
-                Continuous-time covariance (3x3).
-            dt : float
-                Time step.
-
-            Returns
-            -------
-            np.ndarray
-                Discrete-time covariance (9x9).
-            """
-            # Extract diagonal elements of beta matrix
-            B = self.beta_matrix
-            beta = np.diag(B)
-
-            # Validate input covariance
-            if Q.shape != (3, 3):
-                raise ValueError("DMC expects a 3x3 continuous-time covariance matrix.")
-            if not np.allclose(Q, np.diag(np.diag(Q))):
-                raise ValueError("Current DMC implementation supports diagonal Q only.")
-
-            # Initialize 3x3 block matrices
-            Qrr = np.zeros((3, 3))
-            Qrv = np.zeros((3, 3))
-            Qrw = np.zeros((3, 3))
-            Qvv = np.zeros((3, 3))
-            Qvw = np.zeros((3, 3))
-            Qww = np.zeros((3, 3))
-
-            # Precompute powers and exponentials
-            dt2 = dt**2
-            dt3 = dt**3
-
-            # Calculate each diagonal element
-            for i in range(3):
-                b = beta[i]
-                q = Q[i, i]
-
-                exp_b_dt = np.exp(-b * dt)
-                exp_2b_dt = np.exp(-2 * b * dt)
-
-                # Q_rr block (position-position correlation)
-                Qrr[i, i] = q * (
-                    (1 / (3 * b**2)) * dt3
-                    - (1 / b**3) * dt2
-                    + (1 / b**4) * dt
-                    - (2 / b**4) * dt * exp_b_dt
-                    + (1 / (2 * b**5)) * (1 - exp_2b_dt)
-                )
-
-                # Q_rv block (position-velocity correlation)
-                Qrv[i, i] = q * (
-                    (1 / (2 * b**2)) * dt2
-                    - (1 / b**3) * dt
-                    + (1 / b**3) * exp_b_dt * dt
-                    + (1 / b**4) * (1 - exp_b_dt)
-                    - (1 / (2 * b**4)) * (1 - exp_2b_dt)
-                )
-
-                # Q_rw block (position-stochastic parameter correlation)
-                Qrw[i, i] = q * (
-                    (1 / (2 * b**3)) * (1 - exp_2b_dt) - (1 / b**2) * exp_b_dt * dt
-                )
-
-                # Q_vv block (velocity-velocity correlation)
-                Qvv[i, i] = q * (
-                    (1 / b**2) * dt
-                    - (2 / b**3) * (1 - exp_b_dt)
-                    + (1 / (2 * b**3)) * (1 - exp_2b_dt)
-                )
-
-                # Q_vw block (velocity-stochastic parameter correlation)
-                Qvw[i, i] = q * ((1 / (2 * b**2)) * (1 + exp_2b_dt) - (1 / b**2) * exp_b_dt)
-
-                # Q_ww block (stochastic parameter-stochastic parameter correlation)
-                Qww[i, i] = q * ((1 / (2 * b)) * (1 - exp_2b_dt))
-
-            # Assemble the 9x9 block matrix
-            Q_dmc = np.block([[Qrr, Qrv, Qrw], [Qrv, Qvv, Qvw], [Qrw, Qvw, Qww]])
-
-            return Q_dmc
-            
-    def _pad_covariance(
-        self,
-        Qk_dmc: np.ndarray,
-        n: int,
-        current_time: float,
-        sequence_epochs: Optional[list] = None,
-    ) -> np.ndarray:
-        """
-        Pad covariance matrix for full state vector.
-
-        For DMC, the process noise is a 9x9 matrix (position, velocity, and
-        3 stochastic parameters). This needs to be padded to match the full
-        state vector size if there are additional estimated parameters.
+        whose eigenvalues, :math:`0`, :math:`-x_i`, :math:`-x_j` and
+        :math:`-x_i - x_j`, are not positive, so the exponential is bounded
+        and accurate for any :math:`x`. Integrating the dimensional state
+        instead, as in Van Loan's method, mixes entries scaled by powers of
+        :math:`\\Delta t` and exponentials growing as :math:`e^{\\beta\\Delta
+        t}`.
 
         Parameters
         ----------
-        Qk_dmc : np.ndarray
-            DMC process noise covariance (9x9).
-        n : int
-            Full state size.
-        current_time : float
-            Current epoch.
-        sequence_epochs : list, optional
-            Sequence epochs if using sequence definition.
+        x_i, x_j : float
+            Decay rates of the two axes times the interval length.
 
         Returns
         -------
         np.ndarray
-            Padded covariance matrix (n x n).
+            Gramian of shape ``(3, 3)`` over :math:`(r, v, w)` of axis
+            :math:`i` (rows) and :math:`j` (columns).
         """
-        current_size = Qk_dmc.shape[0]
+        def dynamics(x):
+            return np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -x]])
 
-        if current_size >= n:
-            # Already correct size or larger
-            return Qk_dmc[:n, :n]
-
-        if self.state_definition is not None:
-            # Pad to full state size
-            padding = ((0, n - current_size), (0, n - current_size))
-            return np.pad(Qk_dmc, padding, mode="constant", constant_values=0)
-
-        elif self.sequence_definition is not None and sequence_epochs is not None:
-            # Find current leg index and get appropriate state size
-            idx_leg = self._find_leg_index(current_time, sequence_epochs)
-
-            n_leg = (
-                self.sequence_definition.states_n[idx_leg]
-                or self.sequence_definition.states_n[idx_leg + 1]
-            )
-
-            padding = ((0, n_leg - current_size), (0, n_leg - current_size))
-            return np.pad(Qk_dmc, padding, mode="constant", constant_values=0)
-
-        else:
-            # Default padding
-            padding = ((0, n - current_size), (0, n - current_size))
-            return np.pad(Qk_dmc, padding, mode="constant", constant_values=0)
-    '''
+        augmented = np.zeros((10, 10))
+        augmented[:9, :9] = np.kron(dynamics(x_i), np.eye(3)) + np.kron(
+            np.eye(3), dynamics(x_j)
+        )
+        augmented[8, 9] = 1.0  # vec(e_w e_w^T)
+        return spln.expm(augmented)[:9, 9].reshape(3, 3)
 
     # endregion Methods #
     # -------------------#

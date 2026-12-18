@@ -63,6 +63,40 @@ class RampTableManager:
     # endregion Errors #
     # ------------------#
 
+    class _PreparedRampTable(list):
+        """A ramp table holding the arrays :meth:`RampTableManager.integrate` derives from it.
+
+        :meth:`Measurement._ramp_table` makes one per computed-measurement call,
+        and every count interval and light-time solution of the call integrates
+        the same table. It is the list of columns :meth:`integrate` reads, so it
+        goes wherever such a list goes; its columns are copied into arrays once,
+        when it is made, instead of on every integration, and the day numbers of
+        its records are found on first use.
+
+        Parameters
+        ----------
+        columns : list
+            The ramp columns and the year column (or None), as
+            :meth:`Measurement._ramp_table` orders them.
+        """
+
+        def __init__(self, columns):
+            super().__init__(columns)
+            arrays = tuple(np.array(self[k]) for k in range(5))
+            for array in arrays:
+                array.flags.writeable = False
+            # seconds of day, day of year, frequency, rate, ramp type
+            self.arrays = arrays
+            self._day_numbers = None
+
+        def day_numbers(self) -> np.ndarray:
+            """Day numbers of the records, :meth:`RampTableManager._day_number` of their years and days."""
+            if self._day_numbers is None:
+                day_numbers = RampTableManager._day_number(self[5], self.arrays[1])
+                day_numbers.flags.writeable = False
+                self._day_numbers = day_numbers
+            return self._day_numbers
+
     # ---------#
     # Methods #
     # ---------#
@@ -109,10 +143,15 @@ class RampTableManager:
 
         Returns
         -------
-        numpy.ndarray
+        numpy.ndarray or float
             Proleptic Gregorian day number, with the fraction of ``doy`` kept, in
-            the shape of ``doy``.
+            the shape of ``doy``; a float when ``year`` and ``doy`` are single
+            values.
         """
+        if np.ndim(year) == 0 and np.ndim(doy) == 0:
+            # One day, as the window ends of every integration ask: the same
+            # sum, without the unique over one year
+            return float(date(int(year), 1, 1).toordinal()) + float(doy) - 1.0
         years, inverse = np.unique(np.asarray(year, dtype=int), return_inverse=True)
         jan1 = np.array([date(int(y), 1, 1).toordinal() for y in years.ravel()])
         return jan1[inverse].reshape(np.shape(doy)) + np.asarray(doy, dtype=float) - 1.0
@@ -192,11 +231,15 @@ class RampTableManager:
         }
 
         # Extract ramp table data from SFDU 9
-        ramp_sec = np.array(ramp_table[0])
-        ramp_day = np.array(ramp_table[1])
-        ramp_freq =  np.array(ramp_table[2])
-        ramp_rate =  np.array(ramp_table[3])
-        ramp_type =  np.array(ramp_table[4])
+        prepared = isinstance(ramp_table, RampTableManager._PreparedRampTable)
+        if prepared:
+            ramp_sec, ramp_day, ramp_freq, ramp_rate, ramp_type = ramp_table.arrays
+        else:
+            ramp_sec = np.array(ramp_table[0])
+            ramp_day = np.array(ramp_table[1])
+            ramp_freq =  np.array(ramp_table[2])
+            ramp_rate =  np.array(ramp_table[3])
+            ramp_type =  np.array(ramp_table[4])
 
         if ramp_sec.size == 0:
             raise RampTableManager.RampCoverageError(
@@ -207,7 +250,10 @@ class RampTableManager:
         # 0001-01-01 when the years are known, so a new year can be crossed
         ramp_year = ramp_table[5] if len(ramp_table) > 5 else None
         if ramp_year is not None and t1_q_year is not None and t2_q_year is not None:
-            ramp_dn = RampTableManager._day_number(ramp_year, ramp_day)
+            if prepared:
+                ramp_dn = ramp_table.day_numbers()
+            else:
+                ramp_dn = RampTableManager._day_number(ramp_year, ramp_day)
             t1_q_dn = RampTableManager._day_number(t1_q_year, t1_q_doy)
             t2_q_dn = RampTableManager._day_number(t2_q_year, t2_q_doy)
         else:

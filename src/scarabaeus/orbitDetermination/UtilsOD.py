@@ -17,6 +17,9 @@ class UtilsOD:
         d = scb.UtilsOD.closeness(c1, P1, c2, P2)['d']
         c_m, P_m = scb.UtilsOD.merge(c1, P1, c2, P2)
 
+    It also holds the elimination of states from a square-root information
+    array that the square-root filters share (:meth:`sqrt_information_eliminate`).
+
     See Also
     --------
     scarabaeus.SolutionOD : OD solution container.
@@ -684,6 +687,75 @@ class UtilsOD:
     # endregion Diagnostics
 
     # ------------------------------------------------------------------
+    # region  Square-root information
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def sqrt_information_eliminate(R: np.ndarray, columns: np.ndarray, p) -> tuple:
+        """
+        Take states out of a square-root information array, keeping their
+        rows (Bierman 1977, eq. VII.3.6).
+
+        A QR of the array with the columns ``p`` first,
+
+        .. math::
+
+            \\begin{bmatrix} R_{\\cdot p} & R_{\\cdot r} & C \\end{bmatrix}
+            = Q \\begin{bmatrix}
+                R_p^* & R_{pr}^* & C_p^* \\\\
+                0 & R_r & C_r
+            \\end{bmatrix},
+
+        splits it into the starred rows of the states ``p`` given the others
+        and the triangular array of the others ``r``, whose information is
+        the marginal of the whole.
+
+        Parameters
+        ----------
+        R : numpy.ndarray
+            ``(n, n)`` square-root information matrix (triangular or not).
+        columns : numpy.ndarray or None
+            ``(n, k)`` further columns (the considered states' block, the
+            information vector).
+        p : array_like of int
+            Columns to take out.
+
+        Returns
+        -------
+        tuple
+            ``(star, star_columns, R_r, columns_r)``: ``star`` the
+            ``(len(p), n)`` starred rows over the columns of ``R`` in their
+            order, ``star_columns`` their ``(len(p), k)`` further columns,
+            ``R_r`` and ``columns_r`` the array of the rest, ``R_r`` upper
+            triangular in the order the rest has in ``R``. The further
+            columns are ``None`` without ``columns``.
+        """
+        R = np.asarray(R, dtype=float)
+        n = R.shape[0]
+        p = np.asarray(p, dtype=int)
+        r = np.setdiff1d(np.arange(n), p)
+        # Columns reordered [p | r | further], then one QR
+        blocks = [R[:, p], R[:, r]]
+        if columns is not None:
+            columns = np.asarray(columns, dtype=float).reshape(n, -1)
+            blocks.append(columns)
+        _, T = np.linalg.qr(np.hstack(blocks))
+        # Exactly n rows (padded if the QR returned fewer)
+        T = np.vstack((T, np.zeros((max(0, n - T.shape[0]), T.shape[1]))))[:n]
+        nd = p.size
+        # Starred rows, back in R's column order
+        star = np.zeros((nd, n))
+        star[:, p] = np.triu(T[:nd, :nd])
+        star[:, r] = T[:nd, nd:n]
+        # The rest: lower-right block, the marginal of r
+        R_r = np.triu(T[nd:, nd:n])
+        if columns is None:
+            return star, None, R_r, None
+        return star, T[:nd, n:], R_r, T[nd:, n:]
+
+    # endregion Square-root information
+
+    # ------------------------------------------------------------------
     # region  Internal helpers
     # ------------------------------------------------------------------
 
@@ -727,7 +799,9 @@ class UtilsOD:
                         "SolutionOD has no covariance_est. "
                         "Enable OutputSettings.save_covariance_history."
                     )
-                P = np.asarray(sol.covariance_est[-1], dtype=float)
+                # Over the full state when the rows hold only some of it
+                # (stochastic batches)
+                P = np.asarray(sol.covariance_at(len(sol.covariance_est) - 1), dtype=float)
                 if sol.deviation_est is not None:
                     c = np.asarray(sol.deviation_est[-1], dtype=float).ravel()
                 elif sol.state_est is not None:

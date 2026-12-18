@@ -122,10 +122,14 @@ Analysis tools
       D = SolutionCloseness.matrix([sol_a, sol_b, sol_c])
 
   Both solutions must be in the same frame and units.
-- :class:`~scarabaeus.Plotting`: ``plot_postfits_scatter``,
-  ``plot_postfits_histogram``, ``plot_covariance_est``, ``plot_state_errors``,
-  ``plot_parameters_estimate``, ``plot_orbit_3d`` and others. Each takes a solution
-  and plots its smoothed or filtered history.
+- :class:`~scarabaeus.Plotting`: ``plot_residuals``, ``plot_consistency`` (with
+  :meth:`~scarabaeus.SolutionOD.mapped_state_errors`), ``plot_covariance_history``, ``plot_parameters``
+  (each parameter's estimate at every update: static ones as candles, stochastic ones as a band),
+  ``plot_parameter_consistency`` (the parameters' e/σ and joint χ² against a truth at every update,
+  as ``plot_consistency`` gives them for position and velocity), ``plot_orbit_3d`` and others. Each takes a solution and plots its smoothed or
+  filtered history. The residual plots group datasets by measurement type and units,
+  which the solution records for each dataset (``dataset_types``, ``dataset_units``),
+  so a dataset can have any name.
 
 See also
 --------

@@ -64,7 +64,10 @@ All models derive from :class:`~scarabaeus.Measurement`.
 The *ideal* models are instantaneous geometry and are meant for simulation. The *real*
 models reproduce the DSN observables (Moyer, 2000): light time solved leg by leg,
 ramped frequencies (:class:`~scarabaeus.RampTableManager`), relativistic delay
-(``rlt_bodies``), solar corona, electronic delays and media corrections.
+(``rlt_bodies``), the ET - TAI time transformation (``et_tai_bodies``), solar corona,
+electronic delays and media corrections. Both body lists take Jupiter and Saturn at
+their system barycentres by default, so the satellite kernels are not needed; pass the
+planet centres (``"599"``, ``"699"``) to change that.
 
 Simulate, read, compute
 -----------------------
@@ -84,9 +87,41 @@ Simulate, read, compute
     H = np.array(rng.compute_partials(ref, epochs, J2000))
     res = rng.residuals(obs.meas_obs, comp)
 
+A simulated model writes its observations under the block ``"meas_sim"``.
+:class:`~scarabaeus.DopplerReal` and :class:`~scarabaeus.SequentialRangingReal` write
+``"2W_doppler"`` and ``"2W_sranging"``, the TRK-2-34 names, so a simulated DSN file
+reads like a real one; ``observed_measurements`` reads the model's own block when
+``meas_name`` is not given. A file these two models wrote before that change is read
+with ``meas_name="meas_sim"``.
+
+``do_per_pass=True`` writes one file per pass, as the DSN delivers them. A pass ends
+where two consecutive epochs are more than ``pass_gap`` apart (one hour by default),
+and each file is named ``<file_name>_<YYDDDHHMM>`` after the UTC time tag of its first
+observation. :meth:`~scarabaeus.Measurement.write_tracking_files` puts the Doppler and
+the ranging of one station in the same files (``do_combined_files``), one per pass
+(``do_per_pass``); both flags default to ``True`` there:
+
+.. code-block:: python
+
+    paths = scb.Measurement.write_tracking_files(
+        [(doppler, doppler_epochs), (ranging, ranging_epochs)],
+        target=truth, file_name="sim")
+    # sim_DSS_35_280391000.json, ...: one per pass, each with a "2W_doppler"
+    # and a "2W_sranging" block
+    obs = doppler.observed_measurements(paths[0])
+
+A station has one uplink, so its Doppler and ranging share a ramp table: build their
+aux data on the same span (``default_doppler_aux``, ``default_seqranging_aux``). Two
+simulated models of one station both write ``"meas_sim"`` and cannot share a file;
+write them with ``do_combined_files=False``.
+
 ``observed_measurements`` returns an :class:`~scarabaeus.ObsData`:
-``(meas_time_et, meas_sec, meas_obs, meas_outliers, aux_dict)``. The filter never
-calls these methods directly. It receives a :class:`~scarabaeus.MeasurementSpec`
+``(meas_time_et, meas_sec, meas_obs, meas_outliers, aux_dict)``. For the real DSN
+models ``aux_dict`` (also ``obs.aux``) is a :class:`~scarabaeus.DopplerAux` or
+:class:`~scarabaeus.SequentialRangingAux`: the pass's auxiliary data, checked when
+read, with one attribute per field (``obs.aux.ul_freq``). Its ``outlier_flag`` is
+the same array as ``meas_outliers``, so flags set while editing reach a written
+file. The filter never calls these methods directly. It receives a :class:`~scarabaeus.MeasurementSpec`
 and rebuilds the :class:`~scarabaeus.MeasurementDataSet` objects on every iteration:
 
 .. code-block:: python
@@ -126,17 +161,28 @@ Real tracking data
 
     cfg = scb.MeasurementConfig(
         media_folder="data/media", tropo_seasonal_file_path=tropo_file,
-        sigma={"SeqRange": scb.ArrayWUnits(10.0, km / km),
-               "Doppler": scb.ArrayWUnits(1e-2, 1 / sec)})
-    meas = scb.MeasurementSpec.build([(trk_file, "SeqRange", dss25),
-                                      (trk_file, "Doppler", dss25)], config=cfg)
+        sigma={"SequentialRangingReal": scb.ArrayWUnits(10.0, km / km),
+               "DopplerReal": scb.ArrayWUnits(1e-2, 1 / sec)})
+    meas = scb.MeasurementSpec.build([(trk_file, "SequentialRangingReal", dss25),
+                                      (trk_file, "DopplerReal", dss25)], config=cfg)
 
-- :class:`~scarabaeus.MeasurementRegistry` maps the type names (``"SeqRange"``,
-  ``"Doppler"``, ``"IdealRange"``, ``"IdealRangeRate"``, ``"Centroid"``) to a model
-  class, a data block and units. ``register`` adds your own.
+- :class:`~scarabaeus.MeasurementRegistry` is the one table of measurement types,
+  shared by ``MeasurementSpec.build`` and :class:`~scarabaeus.MeasurementScheduler`.
+  It maps a type name to a model class, a data block, units and a label. Every
+  measurement model is in it, and a type is named by its model class only: the
+  name (``"SequentialRangingReal"``, ``"DopplerIdeal"``, ``"CustomMeasurement"``)
+  or the class itself. Any other spelling raises ``UnknownMeasurementTypeError``,
+  which lists the names. ``register`` adds a model of your own under its class
+  name.
+- A dataset is named ``"<observer> <label>"`` (``"DSS-25 Doppler"``,
+  ``"NavCam OpNav"``) whether it is simulated or read from a file; a second one of
+  the same observer and type gets a counter (``"DSS-25 Doppler 2"``). A name given
+  twice explicitly raises ``DuplicateDatasetError``.
 - :class:`~scarabaeus.MeasurementConfig` holds what streams share: sigmas and biases
-  per type or dataset, media folders, ``sc_transponder_delay_RU`` and ``extra`` model
-  keywords. A :class:`~scarabaeus.MeasurementStream` overrides any of them.
+  per type (model class name) or dataset, media folders, ``sc_transponder_delay_RU``
+  and ``extra`` model keywords. A :class:`~scarabaeus.MeasurementStream` overrides any
+  of them. A sigma or bias key that names neither a type nor a dataset of the spec
+  is reported with a warning, since it has no effect.
 - :class:`~scarabaeus.MediaCorrections` (tropospheric and ionospheric delays) is
   attached for each pass date. A correction file that is missing or of the wrong type
   raises instead of being skipped.

@@ -11,6 +11,7 @@ from scarabaeus import (
 )
 from scarabaeus import constants
 
+import re
 import scarabaeus.utils.NumpyWrapper as np
 
 
@@ -87,10 +88,11 @@ class FourierAcceleration(DynamicModel):
         give a frame and a phase that disagree. Defaults to the propagation
         origin.
     coefficients : np.ndarray, optional
-        Default coefficient vector, used when the propagated state carries no
-        ``a_fourier`` entry. This is what makes the model usable as a plain
-        force model — a known constant or periodic acceleration applied without
-        estimating anything.
+        Default coefficient vector, in the stacked order described below. Each
+        coefficient the propagated state does not carry takes its value from
+        here, which is what makes the model usable as a plain force model — a
+        known constant or periodic acceleration applied without estimating
+        anything.
 
     See Also
     --------
@@ -161,8 +163,26 @@ class FourierAcceleration(DynamicModel):
     well defined on the near-circular orbits where empirical accelerations are
     most often used, whereas :math:`\\nu` does not.
 
-    The estimated state is one stacked ``("a_fourier", spice_id)`` entry of
-    length :math:`3(2N+1)`, ordered axis-major and, within an axis, by harmonic:
+    Each coefficient is estimated as its own scalar state entry, named after
+    the axis :math:`j` and the harmonic :math:`k` it multiplies, as the
+    spherical harmonics coefficients are:
+
+    - ``fourier_cos_<j>_<k>`` is :math:`A_{j,k}`, for :math:`0 \\le k \\le N`;
+    - ``fourier_sin_<j>_<k>`` is :math:`B_{j,k}`, for :math:`1 \\le k \\le N`;
+
+    with :math:`j = 1, 2, 3` the axes of ``frame`` in order (R, T, N for RTN),
+    so the constant along-track term is ``fourier_cos_2_0``. The state vector
+    carries one entry of the form
+
+    - ``('fourier_cos_<j>_<k>', 1, 'estimated', 'static', owner, value)``
+
+    for each coefficient to be estimated; the others keep their
+    ``coefficients`` default, or zero. The coefficients are constants of the
+    dynamics, so they are declared ``'static'``: unlike the Gauss-Markov
+    models, nothing about them is integrated.
+
+    Internally, and in ``coefficients``, the full set is stacked axis-major
+    and, within an axis, by harmonic:
 
     .. code-block:: text
 
@@ -170,16 +190,9 @@ class FourierAcceleration(DynamicModel):
           A_2,0  A_2,1  B_2,1  ...  A_2,N  B_2,N |   <- second frame axis
           A_3,0  A_3,1  B_3,1  ...  A_3,N  B_3,N ]   <- third frame axis
 
-    so ``degree=0`` is simply ``[a_1, a_2, a_3]``. :meth:`coefficient_labels`
-    returns the matching names.
-
-    The state vector must contain an entry of the form
-
-    - ``('a_fourier', 3*(2*degree+1), 'estimated', 'static', owner, value)``
-
-    for the coefficients to be estimated. The coefficients are constants of the
-    dynamics, so they are declared ``'static'``: unlike the Gauss-Markov
-    models, nothing about them is integrated.
+    so ``degree=0`` is simply ``[a_1, a_2, a_3]``. :meth:`coefficient_names`
+    returns the state names in this order and :meth:`coefficient_labels` the
+    matching display labels.
 
     References
     ----------
@@ -205,7 +218,9 @@ class FourierAcceleration(DynamicModel):
         state = [
             ("position", 3, "estimated", "dynamic", sc, [7000, 0, 0]),
             ("velocity", 3, "estimated", "dynamic", sc, [0, 7.5, 0]),
-            ("a_fourier", 9, "estimated", "static", sc, [0.0] * 9),
+            ("fourier_cos_2_0", 1, "estimated", "static", sc, 0.0),
+            ("fourier_cos_2_1", 1, "estimated", "static", sc, 0.0),
+            ("fourier_sin_2_1", 1, "estimated", "static", sc, 0.0),
         ]
 
         force_model = scb.ForceModelTranslation(
@@ -223,6 +238,10 @@ class FourierAcceleration(DynamicModel):
     #: Cross-product matrix of ``_K_HAT``. Used on the RHS path, so it is
     #: built once rather than per evaluation.
     _SKEW_K = DynamicalUtils.skew(_K_HAT)
+
+    #: Name of a coefficient state entry, ``fourier_cos_<j>_<k>`` for
+    #: :math:`A_{j,k}` or ``fourier_sin_<j>_<k>`` for :math:`B_{j,k}`.
+    COEFFICIENT_NAME_PATTERN = re.compile(r"^fourier_(cos|sin)_(\d+)_(\d+)$")
 
     #  Configuration errors, each raised where the setting is first used. The
     #  frame settings and the RTN triad raise the DynamicalUtils errors.
@@ -242,7 +261,10 @@ class FourierAcceleration(DynamicModel):
         """Raised when ``t0`` is neither an ``EpochArray`` nor a real number."""
 
     class CoefficientSizeError(ValueError):
-        """Raised when the ``a_fourier`` state does not match the model degree."""
+        """Raised when ``coefficients`` does not match the model degree."""
+
+    class CoefficientNameError(ValueError):
+        """Raised when a coefficient state names a term the model does not carry."""
 
     class DegenerateGeometryError(ValueError):
         """Raised when the orbit geometry leaves the phase angle undefined."""
@@ -388,8 +410,8 @@ class FourierAcceleration(DynamicModel):
             raise self.CoefficientSizeError(
                 f"a Fourier acceleration of degree {self._degree} has "
                 f"{expected} coefficients (3 axes x {self._n_terms} terms), got "
-                f"{values.size}. Either size the 'a_fourier' state to "
-                f"{expected} or set fourier_degree to "
+                f"{values.size}. Either pass {expected} coefficients or set "
+                "fourier_degree to "
                 f"{(values.size // 3 - 1) // 2 if values.size % 3 == 0 else '?'}."
             )
         return values
@@ -424,7 +446,7 @@ class FourierAcceleration(DynamicModel):
 
     @property
     def n_coefficients(self) -> int:
-        """Length of the stacked ``a_fourier`` state, ``3 * (2 * degree + 1)``."""
+        """Number of coefficients, ``3 * (2 * degree + 1)``."""
         return 3 * self._n_terms
 
     @property
@@ -459,12 +481,12 @@ class FourierAcceleration(DynamicModel):
 
     @property
     def default_coefficients(self):
-        """Coefficients applied when the state carries no ``a_fourier`` entry."""
+        """Stacked coefficients applied wherever the state carries none."""
         return self._default_coefficients
 
     @default_coefficients.setter
     def default_coefficients(self, values):
-        """Set the coefficients used when the state carries no ``a_fourier``."""
+        """Set the stacked coefficients applied wherever the state carries none."""
         self._default_coefficients = (
             self._validate_coefficients(np.asarray(values, dtype=float).ravel())
             if values is not None
@@ -503,8 +525,8 @@ class FourierAcceleration(DynamicModel):
         -------
         list of str
             ``3 * (2 * degree + 1)`` labels such as ``['A0_R', 'A1_R', 'B1_R',
-            'A0_T', ...]`` for the RTN frame, matching the layout of the
-            ``a_fourier`` state.
+            'A0_T', ...]`` for the RTN frame, one per entry of
+            :meth:`coefficient_names`.
         """
         labels = []
         for axis in DynamicalUtils.ACCELERATION_FRAME_AXES[self._frame]:
@@ -514,6 +536,72 @@ class FourierAcceleration(DynamicModel):
                 labels.append(f"B{k}_{axis}")
         return labels
 
+    def coefficient_names(self) -> list[str]:
+        """
+        State names of the coefficients, in stacked order.
+
+        Returns
+        -------
+        list of str
+            ``3 * (2 * degree + 1)`` names such as ``['fourier_cos_1_0',
+            'fourier_cos_1_1', 'fourier_sin_1_1', 'fourier_cos_2_0', ...]``,
+            one per scalar state entry the model reads.
+        """
+        names = []
+        for j in range(1, 4):
+            names.append(f"fourier_cos_{j}_0")
+            for k in range(1, self._degree + 1):
+                names.append(f"fourier_cos_{j}_{k}")
+                names.append(f"fourier_sin_{j}_{k}")
+        return names
+
+    def coefficient_index(self, name: str) -> int:
+        """
+        Position of a coefficient state in the stacked coefficient vector.
+
+        Parameters
+        ----------
+        name : str
+            Coefficient state name, ``fourier_cos_<j>_<k>`` or
+            ``fourier_sin_<j>_<k>``.
+
+        Returns
+        -------
+        int
+            Index into the stacked vector, which is also the column of
+            :meth:`_compute_partial_by_coefficients` the coefficient drives.
+
+        Raises
+        ------
+        CoefficientNameError
+            If the name is not one of this model's coefficients: a non-canonical
+            spelling such as ``fourier_cos_02_0``, an axis outside 1 to 3, a
+            harmonic above ``degree``, or a sine term with ``k = 0``. The model
+            would never read such a state, so estimating it would only ever
+            give a zero partial.
+        """
+        match = self.COEFFICIENT_NAME_PATTERN.match(name)
+        if match is not None:
+            kind, j, k = match.group(1), int(match.group(2)), int(match.group(3))
+            if (
+                name == f"fourier_{kind}_{j}_{k}"
+                and 1 <= j <= 3
+                and k <= self._degree
+                and (kind == "cos" or k >= 1)
+            ):
+                column = 0 if k == 0 else (2 * k - 1 if kind == "cos" else 2 * k)
+                return (j - 1) * self._n_terms + column
+
+        axes = "/".join(DynamicalUtils.ACCELERATION_FRAME_AXES[self._frame])
+        carried = f"fourier_cos_<j>_<k> for k = 0..{self._degree}"
+        if self._degree >= 1:
+            carried += f" and fourier_sin_<j>_<k> for k = 1..{self._degree}"
+        raise self.CoefficientNameError(
+            f"{name!r} is not a coefficient of this degree-{self._degree} "
+            f"Fourier acceleration, which carries {carried}, with j = 1, 2, 3 "
+            f"the {axes} axes. Either rename the state or raise fourier_degree."
+        )
+
     # ------------------------------------------------------------------
     # State access
     # ------------------------------------------------------------------
@@ -521,10 +609,12 @@ class FourierAcceleration(DynamicModel):
         """
         Resolve the Fourier coefficients for the given body.
 
-        Priority:
-        1. ``current_state[('a_fourier', spice_id)]``
-        2. the model's ``default_coefficients``
-        3. ``None``, meaning the model contributes nothing
+        An entry ``("fourier_cos_<j>_<k>", spice_id)`` or
+        ``("fourier_sin_<j>_<k>", spice_id)`` of the body replaces that one
+        coefficient, as ``("cnm_<n>_<m>", spice_id)`` does for
+        :class:`~scarabaeus.SphericalHarmonicsGravity`. Coefficients the state
+        does not carry keep the model's ``default_coefficients``, or are zero
+        when it has none.
 
         Parameters
         ----------
@@ -536,21 +626,43 @@ class FourierAcceleration(DynamicModel):
         Returns
         -------
         np.ndarray or None
-            Coefficient vector of length ``3 * (2 * degree + 1)``.
+            Coefficient vector of length ``3 * (2 * degree + 1)``, or ``None``
+            when neither the state nor the model supplies any coefficient,
+            meaning the model contributes nothing.
+
+        Raises
+        ------
+        CoefficientNameError
+            If a coefficient state is not one of this model's coefficients.
         """
         spice_id = getattr(body, "spice_id", None)
         if spice_id is None:
             return self._default_coefficients
 
-        key = ("a_fourier", spice_id)
-        if key in current_state:
-            val = current_state[key]
-            values = np.atleast_1d(
-                val.values if hasattr(val, "values") else val
-            ).astype(float)
-            return self._validate_coefficients(values.ravel())
+        # Iterate over the state's few keys instead of probing the dict for
+        # every coefficient. The vector is rebuilt rather than item-assigned so
+        # autograd can trace a coefficient taken from the state.
+        overrides = {}
+        for key in current_state:
+            if not (isinstance(key, tuple) and len(key) == 2 and key[1] == spice_id):
+                continue
+            name = key[0]
+            if not (isinstance(name, str) and self.COEFFICIENT_NAME_PATTERN.match(name)):
+                continue
+            overrides[self.coefficient_index(name)] = self._scalar_from_state(
+                current_state[key]
+            )
+        if not overrides:
+            return self._default_coefficients
 
-        return self._default_coefficients
+        base = (
+            np.zeros(self.n_coefficients)
+            if self._default_coefficients is None
+            else self._default_coefficients
+        )
+        return np.array(
+            [overrides.get(i, base[i]) for i in range(self.n_coefficients)]
+        )
 
     # ------------------------------------------------------------------
     # Series construction
@@ -575,12 +687,12 @@ class FourierAcceleration(DynamicModel):
         np.ndarray
             Vector of length ``2 * degree + 1``.
         """
-        row = np.ones(self._n_terms)
-        if self._degree >= 1:
-            k_theta = np.arange(1, self._degree + 1) * theta
-            row[1::2] = np.cos(k_theta)
-            row[2::2] = np.sin(k_theta)
-        return row
+        if self._degree == 0:
+            return np.ones(1)
+        # Interleave cos/sin without item assignment so autograd can trace theta
+        k_theta = np.arange(1, self._degree + 1) * theta
+        harmonics = np.stack([np.cos(k_theta), np.sin(k_theta)], axis=1)
+        return np.concatenate([np.ones(1), np.reshape(harmonics, -1)])
 
     def _design_row_derivative(self, theta: float) -> np.ndarray:
         """
@@ -711,7 +823,7 @@ class FourierAcceleration(DynamicModel):
             )
             cache = self._sun_cache
 
-        d = cache[1] - np.asarray(position, dtype=float).ravel()
+        d = cache[1] - np.atleast_1d(position).astype(float).ravel()
         distance = np.linalg.norm(d)
         if distance == 0.0:
             raise self.DegenerateGeometryError(
@@ -794,8 +906,8 @@ class FourierAcceleration(DynamicModel):
             e1, e2, e3 = basis[:, 0], basis[:, 1], basis[:, 2]
             de1_dr = de2_dr = de1_dv = de2_dv = np.zeros((3, 3))
 
-        cos_l = float(u_hat @ e1)
-        sin_l = float(u_hat @ e2)
+        cos_l = u_hat @ e1
+        sin_l = u_hat @ e2
 
         # cos^2(delta_s): zero when the Sun is along the frame's third axis,
         # where no longitude about that axis exists.
@@ -817,7 +929,7 @@ class FourierAcceleration(DynamicModel):
         dcos_dv = u_hat @ de1_dv
         dsin_dv = u_hat @ de2_dv
 
-        lam = float(np.arctan2(sin_l, cos_l))
+        lam = np.arctan2(sin_l, cos_l)
         dlam_dr = (cos_l * dsin_dr - sin_l * dcos_dr) / denom
         dlam_dv = (cos_l * dsin_dv - sin_l * dcos_dv) / denom
 
@@ -894,9 +1006,9 @@ class FourierAcceleration(DynamicModel):
         n_hat = q / q_norm
         m_hat = np.cross(h_hat, n_hat)
 
-        cos_u = float(r_hat @ n_hat)
-        sin_u = float(r_hat @ m_hat)
-        u = float(np.arctan2(sin_u, cos_u))
+        cos_u = r_hat @ n_hat
+        sin_u = r_hat @ m_hat
+        u = np.arctan2(sin_u, cos_u)
 
         # Jacobians of the unit vectors. P_x = (I - x x^T)/|x| projects out the
         # component along x, which is what normalising removes.
@@ -1150,8 +1262,9 @@ class FourierAcceleration(DynamicModel):
         Returns
         -------
         np.ndarray
-            ``3 x 3*(2*degree+1)`` dimensionless matrix, in the coefficient
-            order documented by :meth:`coefficient_labels`.
+            ``3 x 3*(2*degree+1)`` dimensionless matrix, one column per
+            coefficient in the order of :meth:`coefficient_names`;
+            :meth:`coefficient_index` gives a coefficient's column.
         """
         theta = self._phase(position, current_state, epoch, body)
         M = np.kron(np.eye(3), self._design_row(theta).reshape(1, self._n_terms))

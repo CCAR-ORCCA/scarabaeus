@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 import numpy as np
-from scarabaeus import CovarianceMatrix, ProcessNoise
+from scarabaeus import CovarianceMatrix, ProcessNoise, Units
 
 # --------------------#
 #  Class Definition  #
@@ -12,59 +12,63 @@ class StateNoiseCompensation(ProcessNoise):
     """ State Noise Compensation (SNC) process noise model.
 
     Implements the SNC approach for modeling unmodeled accelerations in spacecraft
-    dynamics. The continuous-time process noise is discretized using a piecewise
-    constant acceleration model, particularly effective for atmospheric drag, solar
-    radiation pressure variations, and other unmodeled forces.
+    dynamics. The unmodeled acceleration is a white noise, whose discrete-time
+    covariance is integrated exactly over each timeline interval, particularly
+    effective for atmospheric drag, solar radiation pressure variations, and
+    other unmodeled forces.
 
     **Process noise model**
 
-    The unmodeled acceleration is assumed piecewise constant between consecutive
-    measurement epochs :math:`t_k` and :math:`t_{k+1}`:
+    The unmodeled acceleration is a zero-mean white noise,
 
     .. math::
 
-        \\mathbf{a}(t) = \\mathbf{w}_k, \\quad t \\in [t_k,\\, t_{k+1})
+        \\mathbf{a}(t) = \\mathbf{w}(t), \\qquad
+        E\\left[\\mathbf{w}(t)\\,\\mathbf{w}(\\tau)^T\\right] =
+            \\mathbf{Q}_c\\,\\delta(t - \\tau)
 
-    where :math:`\\mathbf{w}_k \\sim \\mathcal{N}(\\mathbf{0},\\, \\mathbf{Q}_c)` and
-    :math:`\\mathbf{Q}_c` (3, 3) is the covariance of the acceleration
-    uncertainty, in km²/s⁴.
+    where :math:`\\mathbf{Q}_c` (3, 3) is its power spectral density, of
+    dimension length²/time³ (standard deviations of length/time^1.5):
+    :math:`\\sigma^2` is the velocity variance the acceleration builds up per
+    unit time along its axis.
 
     **Discretization**
 
-    Holding the acceleration constant over :math:`\\Delta t = t_{k+1} - t_k`
-    and approximating the motion as rectilinear over the step, it maps into
-    the position and velocity through
+    Over :math:`\\Delta t = t_{k+1} - t_k`, approximating the motion as
+    rectilinear over the step, the white noise accumulates in the position and
+    velocity a covariance
 
     .. math::
 
-        \\mathbf{\\Gamma}_k = \\Delta t \\begin{bmatrix}
-            \\frac{\\Delta t}{2}\\,\\mathbf{I}_3 \\\\[2pt]
-            \\mathbf{I}_3
-        \\end{bmatrix}
+        \\mathbf{Q}_k = \\int_0^{\\Delta t}
+            \\begin{bmatrix} s\\,\\mathbf{I}_3 \\\\ \\mathbf{I}_3 \\end{bmatrix}
+            \\mathbf{Q}_c
+            \\begin{bmatrix} s\\,\\mathbf{I}_3 & \\mathbf{I}_3 \\end{bmatrix} ds
+        = \\begin{bmatrix}
+            \\frac{\\Delta t^3}{3} & \\frac{\\Delta t^2}{2} \\\\[2pt]
+            \\frac{\\Delta t^2}{2} & \\Delta t
+          \\end{bmatrix} \\otimes \\mathbf{Q}_c
 
-    so the discrete-time process noise covariance is
+    which depends only on the length of the interval: an interval split in two
+    by a timeline epoch accumulates the same noise, so the noise does not
+    depend on how densely the measurements sample the arc. It is factored as
+    :math:`\\mathbf{Q}_k = \\mathbf{\\Gamma}_k\\,\\mathbf{\\Gamma}_k^T` with
 
     .. math::
 
-        \\mathbf{Q}_k = \\mathbf{\\Gamma}_k\\,\\mathbf{Q}_c\\,\\mathbf{\\Gamma}_k^T
-        = \\Delta t^2 \\begin{bmatrix}
-            \\frac{\\Delta t^2}{4}\\,\\mathbf{Q}_c &
-            \\frac{\\Delta t}{2}\\,\\mathbf{Q}_c & \\mathbf{0} \\\\[2pt]
-            \\frac{\\Delta t}{2}\\,\\mathbf{Q}_c &
-            \\mathbf{Q}_c & \\mathbf{0} \\\\[2pt]
-            \\mathbf{0} & \\mathbf{0} & \\mathbf{0}
-        \\end{bmatrix}
+        \\mathbf{\\Gamma}_k = \\sqrt{\\Delta t}
+            \\begin{bmatrix}
+                \\frac{\\Delta t}{\\sqrt{3}} & 0 \\\\[2pt]
+                \\frac{\\sqrt{3}}{2} & \\frac{1}{2}
+            \\end{bmatrix} \\otimes \\mathbf{L}_c, \\qquad
+        \\mathbf{L}_c\\,\\mathbf{L}_c^T = \\mathbf{Q}_c
 
-    where the row/column partition is
-    :math:`(\\mathbf{r},\\, \\mathbf{v},\\, \\mathbf{p})`. Static parameters
-    :math:`\\mathbf{p}` receive no process noise. Integrating white noise over the step instead gives
-    :math:`\\Delta t\\,[\\tfrac{\\Delta t^2}{3}, \\tfrac{\\Delta t}{2};
-    \\tfrac{\\Delta t}{2}, 1] \\otimes \\mathbf{Q}_c`; the form above is
-    larger for steps longer than a second, which suits an acceleration that is
-    not estimated, and has rank three, which the SRIF needs to factor it
-    through :math:`\\mathbf{\\Gamma}_k`. It grows quickly with
-    :math:`\\Delta t`, so across long data gaps :math:`\\Delta t` should be
-    capped with ``max_interval``.
+    the (6, 6) gamma matrix of a unit-covariance input, which the SRIF adds
+    in full whatever the rank of :math:`\\mathbf{Q}_c`. The row/column
+    partition is :math:`(\\mathbf{r},\\, \\mathbf{v})`; every other state, such
+    as a static parameter :math:`\\mathbf{p}`, receives no process noise. The
+    position variance grows as :math:`\\Delta t^3`, so across long data gaps
+    :math:`\\Delta t` should be capped with ``max_interval``.
 
     **Covariance propagation**
 
@@ -84,16 +88,23 @@ class StateNoiseCompensation(ProcessNoise):
     Parameters
     ----------
     continuous_time_covariance : CovarianceMatrix
-        The continuous-time process noise covariance matrix.
+        Power spectral density :math:`\\mathbf{Q}_c` of the unmodeled
+        acceleration, in the RTN frame or in any SPICE frame, inertial
+        (e.g. ``'J2000'``) or body-fixed (e.g. ``'IAU_MARS'``), rotated to the
+        propagation frame at each interval (see
+        :meth:`~scarabaeus.ProcessNoise._continuous_time_covariances`). Its
+        entries are
+        ArrayWUnits of dimension length²/time³ (standard deviations of
+        length/time^1.5, e.g. ``ArrayWUnits(sigma, km * sec**-1.5)``).
     state_definition : optional
         State vector definition. Defaults to None.
     sequence_definition : optional
         Sequence definition for multi-leg trajectories. Defaults to None.
-    max_interval : ArrayWUnits or float, optional
-        Longest interval the noise is accumulated over, in seconds when a
-        float; a longer one, such as a data gap, receives the noise of one
-        this long (see :meth:`~scarabaeus.ProcessNoise._noise_intervals`).
-        Defaults to ``None``, no limit.
+    max_interval : ArrayWUnits, optional
+        Longest interval the noise is accumulated over, a time in any units;
+        a longer one, such as a data gap, receives the noise of one this long
+        (see :meth:`~scarabaeus.ProcessNoise._noise_intervals`). Defaults to
+        ``None``, no limit.
     body : Body or int, optional
         Body whose position and velocity the noise drives, or its SPICE ID.
         Defaults to ``None``, the owner of the first position in the state.
@@ -118,6 +129,12 @@ class StateNoiseCompensation(ProcessNoise):
        Determination*. Elsevier Academic Press. ISBN 978-0-12-683630-1.
     """
 
+    # Units the spectral density is converted to: the filters propagate
+    # positions in km and time in seconds
+    _covariance_units = Units.get_units("km") ** 2 * Units.get_units("sec") ** -3
+    _covariance_dimension = "length^2/time^3"
+    _covariance_meaning = "the power spectral density of the unmodeled acceleration"
+
     # --------------------#
     # region Constructor #
     # --------------------#
@@ -141,19 +158,23 @@ class StateNoiseCompensation(ProcessNoise):
     # region Methods #
     # ----------------#
     def _compute_discrete_time_covariances(
-        self, epochs: list, reference_state=None
+        self, epochs: list, reference_state=None, propagation_frame=None
     ) -> None:
         """
         Compute discrete-time process noise covariances using SNC model.
 
-        Transforms continuous-time covariance into discrete-time using the
-        piecewise constant acceleration assumption. Computes both discrete
-        covariances and gamma matrices for Square Root Information Filter (SRIF).
+        Integrates the white-noise acceleration exactly over each timeline
+        interval (see the class description): with :math:`\\Delta t` the
+        interval length cut to ``max_interval``,
 
-        The discrete covariance is computed as
-        :math:`\\mathbf{Q}_k = \\Gamma_k \\mathbf{Q} \\Gamma_k^{\\mathsf{T}}`, with
-        :math:`\\Gamma_k = [\\Delta t^2/2\\,\\mathbf{I}_3;\\ \\Delta t\\,\\mathbf{I}_3]`
-        and :math:`\\Delta t` the interval length cut to ``max_interval``.
+        .. math::
+
+            \\mathbf{Q}_k = \\mathbf{\\Gamma}_k\\,\\mathbf{\\Gamma}_k^T =
+                \\begin{bmatrix}
+                    \\Delta t^3/3 & \\Delta t^2/2 \\\\
+                    \\Delta t^2/2 & \\Delta t
+                \\end{bmatrix} \\otimes \\mathbf{Q}_c
+
         Both are stored for the position/velocity block only; :meth:`gamma_at`
         and :meth:`covariance_at` size them for the state they are added to.
 
@@ -164,34 +185,40 @@ class StateNoiseCompensation(ProcessNoise):
             filters index the process noise by.
         reference_state : callable, optional
             Reference ``(positions, velocities)`` at an array of epochs, which
-            an RTN covariance is rotated along (see
+            an RTN spectral density is rotated along (see
             :meth:`~scarabaeus.ProcessNoise._continuous_time_covariances`).
             Defaults to ``None``.
+        propagation_frame : callable, optional
+            Names of the SPICE frames the reference trajectory is propagated
+            in at an array of epochs, which a spectral density given in another
+            SPICE frame is rotated into (see
+            :meth:`~scarabaeus.ProcessNoise._continuous_time_covariances`).
+            Defaults to ``None``, the frame of the spectral density.
 
         Returns
         -------
         None
         """
-        # Continuous-time covariance over each interval, inertial
-        Q_tilde = self._continuous_time_covariances(epochs, reference_state)
+        # Spectral density over each interval, in the propagation frame
+        Q_tilde = self._continuous_time_covariances(
+            epochs, reference_state, propagation_frame
+        )
         # Interval lengths, cut to max_interval
         intervals = self._noise_intervals(epochs)
         discrete_time_process_covariances = []
         gamma_matrices = []
 
-        # Loop over timeline epochs
+        # Loop over timeline epochs; the first has no interval, so its
+        # length is zero and so is its noise
         for k in range(len(epochs)):
-            if k == 0:
-                # First epoch: no interval to accumulate noise over
-                gamma_posvel = np.zeros((6, 3))
-            else:
-                gamma_posvel = self._construct_gamma_matrix(intervals[k])
+            gamma_posvel = np.kron(
+                self._construct_gamma_matrix(intervals[k]),
+                self._psd_factor(Q_tilde[k]),
+            )
             gamma_matrices.append(gamma_posvel)
 
-            # Compute discrete covariance: Q_k = Γ * Q_tilde * Γ^T
-            discrete_time_process_covariances.append(
-                gamma_posvel @ Q_tilde[k] @ gamma_posvel.T
-            )
+            # Compute discrete covariance: Q_k = Γ Γ^T
+            discrete_time_process_covariances.append(gamma_posvel @ gamma_posvel.T)
 
         # Store computed values
         self.Q_tilde = Q_tilde
@@ -199,26 +226,42 @@ class StateNoiseCompensation(ProcessNoise):
         self.gamma_matrices = gamma_matrices
         self.epochs = np.asarray(epochs, dtype=float)
 
-    def _construct_gamma_matrix(self, dt: float) -> np.ndarray:
+    @staticmethod
+    def _construct_gamma_matrix(dt: float) -> np.ndarray:
         """
-        Construct gamma matrix for position and velocity components.
+        Lower Cholesky factor of the time part of the SNC covariance.
 
-        The position and velocity change over ``dt`` per unit of constant
-        acceleration.
+        The position and velocity a unit spectral density accumulates over
+        ``dt`` have covariance
+
+        .. math::
+
+            \\begin{bmatrix}
+                \\Delta t^3/3 & \\Delta t^2/2 \\\\
+                \\Delta t^2/2 & \\Delta t
+            \\end{bmatrix} = \\mathbf{L}\\,\\mathbf{L}^T, \\qquad
+            \\mathbf{L} = \\sqrt{\\Delta t}
+                \\begin{bmatrix}
+                    \\Delta t/\\sqrt{3} & 0 \\\\
+                    \\sqrt{3}/2 & 1/2
+                \\end{bmatrix}
+
+        which the gamma matrix is the Kronecker product of with a factor of
+        the spectral density.
 
         Parameters
         ----------
         dt : float
-            Time step.
+            Time step, in the seconds of the timeline.
 
         Returns
         -------
         np.ndarray
-            Gamma matrix (6 x 3) for position and velocity.
+            Factor of shape ``(2, 2)``, zero when ``dt`` is.
         """
-        return np.vstack(
-            (
-                (dt**2 / 2) * np.eye(3),  # Position rows
-                dt * np.eye(3),  # Velocity rows
-            )
+        return np.sqrt(dt) * np.array(
+            [
+                [dt / np.sqrt(3.0), 0.0],  # Position row
+                [np.sqrt(3.0) / 2.0, 0.5],  # Velocity row
+            ]
         )

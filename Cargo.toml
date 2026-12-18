@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
+# SPDX-License-Identifier: ISC
+[workspace]
+resolver = "3"
+members = ["crates/scarabaeus-core", "crates/scarabaeus-ext"]
+
+[workspace.package]
+version = "1.0.0"
+rust-version = "1.85"
+edition = "2024"
+license = "ISC"
+authors = ["Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder"]
+
+[workspace.dependencies]
+scarabaeus-core = { path = "crates/scarabaeus-core" }
+
+pyo3 = {version = "0.27.2"}
+numpy = {version = "0.27"}
+ndarray = {version = "0.17"}
+itertools = {version = "0.12"}
+nalgebra = {version = "0.34"}
+num-dual = {version = "0.13"}

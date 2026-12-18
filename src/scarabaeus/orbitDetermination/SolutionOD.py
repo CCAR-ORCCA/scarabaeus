@@ -14,6 +14,9 @@ from scarabaeus import (
     StateArray,
     StateDefinition,
     SpiceManager,
+    Trajectory,
+    EstimateHistory,
+    GroundStation,
 )
 from typing import Optional, Dict, List, Tuple, Union
 import scarabaeus.utils.NumpyWrapper as np
@@ -24,6 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import scarabaeus
+from scarabaeus.utils.Verbosity import Verbosity
 from scarabaeus.utils.Serialization import (
     awu_to_dict,
     dump_json,
@@ -78,11 +82,39 @@ class SolutionOD:
     deviation_smooth : np.ndarray, optional
         Smoothed state deviation history [n_epochs x n_states].
     covariance_est : list of np.ndarray, optional
-        Estimated covariance matrices at each epoch.
+        Estimated covariance matrices at each epoch. With considered states
+        this is the "no-consider" covariance ``[[Pxx, 0], [0, Pcc]]``: the
+        estimated block leaves out the considered states' uncertainty, so it
+        carries no correlation with them. Use :attr:`covariance_consider` for
+        the covariance that includes it.
     covariance_smooth : list of np.ndarray, optional
-        Smoothed covariance matrices (from RTS smoother).
+        Smoothed covariance matrices (from RTS smoother), laid out like
+        ``covariance_est``.
     covariance_consider : list of np.ndarray, optional
-        Consider parameter covariance matrices.
+        Consider covariance matrices ``[[Pc, Pxc], [Pxc^T, Pcc]]``, with
+        ``Pc = Pxx + Sxc Pcc Sxc^T`` the estimated states' covariance inflated
+        by the considered states' uncertainty and ``Pxc = Sxc Pcc``.
+    covariance_consider_smooth : list of np.ndarray, optional
+        Smoothed consider covariance matrices, ``None`` rows on legs without
+        considered states.
+    covariance_states : list of np.ndarray, optional
+        With stochastic batches (:attr:`FilterSettings.stochastic_batches`),
+        the full-state indices each covariance row covers: the states the
+        filter carried at that epoch and the considered ones. ``None`` when
+        every row covers its leg's full state. :meth:`covariance_at` lays a
+        row over the full state.
+    covariance_fill, covariance_fill_smooth : list of np.ndarray, optional
+        The filtered and smoothed variances of the states a row does not
+        cover (NaN at those it does).
+    covariance_epoch, covariance_consider_epoch : list of np.ndarray, optional
+        Per leg (one entry on a single arc), the full covariance a batch
+        filter's (LSB, SRIFB) history rows of that leg are mapped from, laid
+        out like ``covariance_est`` and ``covariance_consider``: the row at
+        :math:`t` is :math:`\Phi(t) P \Phi(t)^T` with the leg's STM. A leg
+        without considered states has ``None`` in
+        ``covariance_consider_epoch``. With stochastic batches the rows do not
+        hold it all, so :meth:`propagate_covariance` and the epoch solution
+        map this instead. ``None`` for other filters.
     prefits : list, optional
         Pre-fit measurement residuals.
     postfits : list, optional
@@ -153,21 +185,24 @@ class SolutionOD:
 
     The default ``lookback_s=None`` retains the older API convention: a
     continuous arc maps its final update inside/after the measurement arc and
-    its first update before it. Specify ``lookback_s=0.0, use_smoothed=False``
+    its first update before it. On a sequence, :meth:`propagate_state` maps a
+    sequential filter's final update; batch and smoothed histories, whose rows
+    already use all the data, and :meth:`propagate_covariance` map the last
+    update at or before each target. Specify ``lookback_s=0.0, use_smoothed=False``
     for a causal filtered product. An explicit cutoff before the first update
     uses the prior; the prior covariance must be available. Simultaneous
     updates retain their order, and the last one at a cutoff is selected.
 
     Consider-augmented covariance is included by default when considered
-    parameters are present. A smoothed augmented history is unavailable, so
-    those queries need ``use_smoothed=False``. A paired query requires both
+    parameters are present, smoothed or filtered. A paired query requires both
     smoothed histories or neither, preventing mixed state and covariance
     products.
 
     Sequences use local leg STMs, with shared nodes assigned to the later leg.
-    Positive lookback and all-data reconstruction across sequence events
-    currently raise ``NotImplementedError`` because they require event
-    transition maps.
+    A correction selected on another leg is carried across each node in
+    between as the filters carry it: forward through the definition change
+    and the event, backward by undoing the event and recovering the states the
+    earlier leg drops from its stored node solution.
 
     **Reading and saving results.** :meth:`estimated_trajectory` reads each
     measurement epoch's own update and requires an epoch match within one
@@ -204,6 +239,28 @@ class SolutionOD:
         """Raised when filter debug histories that pair up per measurement
         update differ in length."""
 
+    class ReferenceSupersededError(ValueError):
+        """Raised when the solution of an earlier iteration is asked for its
+        reference at an epoch it did not keep.
+
+        A later pass of the filter re-propagated the reference, and SPICE now
+        answers for its bodies from the new trajectory, so the solution kept
+        its own reference only at its own epochs (:meth:`_pin_reference`).
+        :meth:`propagate_state` still gives its state at any epoch, integrating
+        from the reference it was formed on."""
+
+    class UncarriedStatesWarning(UserWarning):
+        """Issued when a covariance mapped to another epoch needs the
+        correlations of batches a filter with stochastic batches did not carry
+        at the epoch of the row it maps (see
+        :attr:`FilterSettings.stochastic_batches`): the result lays them
+        uncorrelated with the other states, which the solution they belong to
+        does not.
+
+        Silence it with ``warnings.filterwarnings("ignore",
+        category=SolutionOD.UncarriedStatesWarning)``.
+        """
+
     # --------------------#
     # region Constructor #
     # --------------------#
@@ -232,6 +289,13 @@ class SolutionOD:
         Stored filter arrays are not necessarily independent copies.
         """
         self._filter = filter_obj
+        # The reference this solution is formed on is the filter's until a
+        # later pass replaces it; the filter then has the solution keep it
+        # (_pin_reference)
+        self._pinned = None
+        open_solutions = getattr(filter_obj, "_open_solutions", None)
+        if isinstance(open_solutions, list):
+            open_solutions.append(self)
 
         # Use filter's output settings if not provided
         if output_settings is None:
@@ -262,15 +326,27 @@ class SolutionOD:
         self.covariance_est = None
         self.covariance_smooth = None
         self.covariance_consider = None
+        self.covariance_consider_smooth = None
+        self.covariance_states = None
+        self.covariance_fill = None
+        self.covariance_fill_smooth = None
+        self.covariance_epoch = None
+        self.covariance_consider_epoch = None
         self.prefits = None
         self.postfits = None
         self.postfits_smoother = None
-        # Per-entry reception epochs (TDB seconds) paralleling prefits/postfits,
-        # keyed by dataset name: {dataset: [t2, ...]}. Captured from the filter so
-        # serialized residuals can carry a time tag.
+        # Per-entry epochs (TDB seconds) paralleling prefits/postfits, keyed by
+        # dataset name: {dataset: [t2, ...]}. These are t2, the spacecraft time
+        # of each observation, not the reception time t3. Captured from the
+        # filter so serialized residuals can carry a time tag.
         self.prefit_epochs = None
         self.postfit_epochs = None
         self.postfit_epochs_smooth = None
+        # What each dataset measures, keyed like the residuals:
+        # {dataset: MeasurementDataSet.measurement_type} and {dataset: units}.
+        # The residual plots group and label by these, never by a dataset name.
+        self.dataset_types = None
+        self.dataset_units = None
         # Epoch of every state-deviation / covariance row (= filter timeline grid,
         # measurements ∪ events). Longer than ``timestamps`` for sequences.
         self.timeline = None
@@ -278,10 +354,10 @@ class SolutionOD:
         # (sequential filters), used to map the final estimate back through it.
         self._node_deviations = None
         self._node_covariances = None
+        self._node_informations = None
         self.uq_metrics = None
         self.debug = None
-        # Multi-arc global parameter combination result (set by MultiFilterOD).
-        # Keys: x_G, P_G, global_param_names, arc_global_abs, n_outer, converged.
+        # Multi-arc joint solution (set by MultiFilterOD.fit, which lists its keys)
         self.multi_arc_global: Optional[dict] = None
 
         # Store quantities based on output settings
@@ -298,6 +374,37 @@ class SolutionOD:
     def filter(self) -> FilterOD:
         """The filter object used for orbit determination."""
         return self._filter
+
+    @property
+    def _reference_trajectory(self):
+        """The reference trajectory this solution was formed on: the filter's,
+        or the one it kept when a later pass replaced it
+        (:meth:`_pin_reference`). ``None`` when the filter has none."""
+        pinned = getattr(self, "_pinned", None)
+        if pinned is not None:
+            return pinned["trajectory"]
+        return getattr(self.filter, "trajectory", None)
+
+    @property
+    def _reference_initial_state(self):
+        """The reference initial state this solution was formed on
+        (``propagator.full_state_vector``, the global layout of a sequence),
+        kept as :attr:`_reference_trajectory` is. ``None`` when the filter has
+        none."""
+        pinned = getattr(self, "_pinned", None)
+        if pinned is not None:
+            return pinned["state"]
+        return getattr(getattr(self.filter, "propagator", None), "full_state_vector", None)
+
+    @property
+    def _reference_legs(self):
+        """The state model of each sequence leg (``filter.legs_model``) this
+        solution was formed on, kept as :attr:`_reference_trajectory` is.
+        ``None`` for a single arc."""
+        pinned = getattr(self, "_pinned", None)
+        if pinned is not None:
+            return pinned["legs_model"]
+        return getattr(self.filter, "legs_model", None)
 
     @property
     def n_epochs(self) -> int:
@@ -374,6 +481,30 @@ class SolutionOD:
         Sequence event epochs are provided separately by :meth:`_timeline_epochs`.
         """
         return np.array(self.filter.measurement_data.get_spacecraft_times())
+
+    def _dataset_metadata(self):
+        """Read what each dataset of the filter measures.
+
+        Returns
+        -------
+        tuple of (dict or None, dict or None)
+            ``{dataset name: measurement type}`` and ``{dataset name: units}``,
+            keyed by ``MeasurementDataSet.set_name`` like the residuals. The
+            type is the dataset's ``measurement_type`` tag, which
+            :meth:`~scarabaeus.MeasurementRegistry.describe` turns into a
+            label; the units are its ``units_label`` when it has one (``"RU"``),
+            else its ``units``, as text, or ``None`` for a dataset without
+            either. Both are ``None`` when the filter holds no datasets.
+        """
+        datasets = getattr(getattr(self.filter, "measurement_data", None), "datasets", None)
+        if not datasets:
+            return None, None
+        types, units = {}, {}
+        for dataset in datasets:
+            types[dataset.set_name] = dataset.measurement_type
+            label = dataset.units_label or dataset.units
+            units[dataset.set_name] = None if label is None else str(label)
+        return types, units
 
     # ---------------------------------------------------------------------
     # Sequence layout helpers
@@ -545,8 +676,8 @@ class SolutionOD:
             and frames. This references the filter's model; copy before editing.
         """
         if leg is not None:
-            return self.filter.legs_model[leg]
-        return self.filter.propagator.full_state_vector
+            return self._reference_legs[leg]
+        return self._reference_initial_state
 
     def _integrate_reference(self, times, leg=None):
         """Sample the nominal state and STMs without changing the fitted propagator.
@@ -587,12 +718,12 @@ class SolutionOD:
         model = self._reference_model(leg)
         propagator = self.filter.propagator
         if leg is not None:
-            sequence = self.filter.trajectory.sequence_definition
+            sequence = self._reference_trajectory.sequence_definition
             # Nodes and impulsive burns hold a propagator too; legs_model keeps
             # only the StateArray models, so pair each leg with its own.
             propagators = [p for m, p in zip(sequence.models, sequence.props)
                            if isinstance(m, StateArray) and isinstance(p, Propagator)]
-            if len(propagators) != len(self.filter.legs_model):
+            if len(propagators) != len(self._reference_legs):
                 raise ValueError("Sequence leg propagators do not match its state models.")
             propagator = propagators[leg]
             # A leg starts from the state the sequence carried across its node,
@@ -616,8 +747,12 @@ class SolutionOD:
             )
             prop.propagate(display_progress=False)
             sampled = prop.propagated_state_array
-            trajectory = Trajectory("tmp_solution_reference", state_array=sampled)
-            trajectory.add_STMs(prop.STM, timestamps=sampled.epoch)
+            trajectory = Trajectory(state_array=sampled)
+            # Structured history kept factored, not rebuilt dense
+            trajectory.add_STMs(
+                prop.STM if prop.structured_STM is None else prop.structured_STM,
+                timestamps=sampled.epoch,
+            )
             for t in targets:
                 stms[t] = np.asarray(trajectory.get_STM(epoch=t), float)
                 states[t] = sampled.get_state_at_epoch(EpochArray(t, sys="TDB"))
@@ -653,9 +788,12 @@ class SolutionOD:
         Exact stored samples contain all bodies. Otherwise a single-body query
         provides Cartesian coordinates, converted to the model's units, and
         nominal parameters. Multiple-body states require integration when the
-        requested epoch has no exact stored sample.
+        requested epoch has no exact stored sample. Once a later iteration has
+        replaced the reference (:meth:`_pin_reference`), the values the
+        solution kept at its own epochs answer, and any other epoch requires
+        integration.
         """
-        trajectory = self.filter.trajectory
+        trajectory = self._reference_trajectory
         sampled = getattr(trajectory, "_state_array", None)
         if sampled is not None and leg is None:
             et = np.asarray(sampled.epoch.et, float).ravel()
@@ -665,25 +803,48 @@ class SolutionOD:
                          sampled.epoch[int(indices[0])])
                 return sampled.get_state_at_epoch(epoch)
         model = self._reference_model(leg)
+        if getattr(self, "_pinned", None) is not None:
+            # A later iteration replaced the reference and SPICE answers for
+            # its bodies from the new one: the values this solution kept at its
+            # own epochs, and integration (propagate_state) anywhere else
+            try:
+                kept = self._reference_values([t], list(model.state), leg)
+            except SolutionOD.ReferenceSupersededError as error:
+                raise ValueError(
+                    f"Cannot extrapolate the reference this solution was formed on to "
+                    f"{t}: a later iteration replaced it."
+                ) from error
+            components = [
+                (name, size, est, dyn, owner, ArrayWFrame(ArrayWUnits(
+                    np.asarray(values[0], dtype=float).ravel(), template.quantity.units),
+                    template.frame))
+                for (name, size, est, dyn, owner, template), values in zip(model.state, kept)
+            ]
+            return StateArray(EpochArray(t, sys="TDB"), model.origin,
+                              StateDefinition.from_components(components))
         if sum(entry[0] == "position" for entry in model.state) != 1:
             # Trajectory.get_state exposes only its primary body's Cartesian
             # state. Integrate all bodies together rather than duplicating it.
             raise ValueError("Cannot extrapolate the full state from a primary-body query.")
         nominal = trajectory.get_state(
             epoch_input=EpochArray(t, sys="TDB"), idx_leg_input=leg)
+        # The trajectory's parameters at t (a ParameterHistory), by name and
+        # owner; a parameter it does not carry keeps the reference state's value
         parameters = nominal.get("parameters")
-        parameters = None if parameters is None else np.asarray(parameters.values).ravel()
-        components, offset = [], 0
+        components = []
         for name, size, est, dyn, owner, template in model.state:
             if name in ("position", "velocity"):
                 values = nominal[name].convert_to(template.quantity.units).values
-            elif parameters is not None:
-                values = parameters[offset:offset + size]
-                offset += size
-                if len(values) != size:
-                    raise ValueError("Nominal parameter vector does not match the state definition.")
+            elif parameters is not None and (name, owner) in parameters:
+                value = parameters[name, owner]
+                value = getattr(value, "quantity", value)
+                if template.quantity.units is not None and value.units is not None:
+                    value = value.convert_to(template.quantity.units)
+                values = np.asarray(value.values, float).ravel()[:size]
             else:
-                raise ValueError("Cannot extrapolate missing nominal parameter values.")
+                values = np.asarray(template.quantity.values, float).ravel()[:size]
+            if len(values) != size:
+                raise ValueError("Nominal parameter vector does not match the state definition.")
             components.append((name, size, est, dyn, owner, ArrayWFrame(
                 ArrayWUnits(np.asarray(values).ravel(), template.quantity.units), template.frame)))
         return StateArray(EpochArray(t, sys="TDB"), model.origin,
@@ -724,6 +885,91 @@ class SolutionOD:
         return StateArray(nominal.epoch, nominal.origin,
                           StateDefinition.from_components(components))
 
+    def _in_given_frames(self, state: StateArray, covariance=None, epoch=None) -> tuple:
+        """Express a state and its covariance in the frames and units it was given in.
+
+        The filters work in the base frame and the units the state is
+        integrated in (km and km/s, and
+        :attr:`~scarabaeus.StateDefinition.MODEL_UNITS`), so every state and
+        covariance this solution maps is in them. This takes one back to the
+        frames and units the filter's state was given in
+        (:meth:`FilterOD._given_frames_units`), as
+        :class:`~scarabaeus.Propagator` gives back its states
+        (``convert_to_original_frame``): each body's position and velocity go
+        to their frame together (:meth:`~scarabaeus.StateArray.convert_components_frames`),
+        so a rotating frame gets the rotation term in the velocity, then each
+        component goes to its units.
+
+        The covariance goes through the same transformation,
+        :math:`P' = S J P J^T S`, with :math:`J` the Jacobian of the frame
+        change at the state's epoch
+        (:meth:`~scarabaeus.StateArray.frame_change_jacobian`) and
+        :math:`S` the diagonal of each component's unit conversion factor.
+        NaN rows and columns (states a row does not carry) stay NaN.
+
+        Parameters
+        ----------
+        state : StateArray
+            Single-epoch state, in the frames and units it is integrated in.
+        covariance : array_like, optional
+            Its covariance, in the same component order.
+        epoch : EpochArray, optional
+            The state's epoch in the time system to give it in, e.g. the one
+            it was asked for in. Defaults to the state's own epoch.
+
+        Returns
+        -------
+        tuple of (StateArray, ndarray or None)
+            The state and its covariance (``None`` when none was given) in
+            the frames and units the state was given in. A component the
+            filter was not given keeps its frame and units.
+        """
+        t = float(np.asarray(state.epoch.et, dtype=float).ravel()[0])
+        leg = (self._leg_index_for_epoch(t)
+               if getattr(self.filter, "flag_sequence", False) else None)
+        given = self.filter._given_frames_units(leg)
+        components = list(state.state)
+        frames, units = [], []
+        for name, _, _, _, owner, value in components:
+            frame, unit = given.get((name, StateArray._owner_key(owner)),
+                                    (value.frame, value.quantity.units))
+            frames.append(frame)
+            units.append(unit)
+
+        framed = StateArray.convert_components_frames(components, frames, state.epoch, state.origin)
+        converted = Propagator._components_in_units(framed, lambda i, _name: units[i])
+        out = StateArray(state.epoch if epoch is None else epoch, state.origin,
+                         StateDefinition.from_components(converted))
+        if covariance is None:
+            return out, None
+
+        P = np.atleast_2d(np.asarray(covariance, dtype=float))
+        J = StateArray.frame_change_jacobian(components, frames, t, state.origin)
+        missing = ~np.isfinite(P)
+        P = J @ np.where(missing, 0.0, P) @ J.T
+        P[missing] = np.nan
+
+        scale = []
+        for (_, size, _, _, _, value), unit in zip(components, units):
+            factor = 1.0
+            if unit is not None and value.quantity.units is not None and unit != value.quantity.units:
+                factor = float(np.ravel(ArrayWUnits.values_in(
+                    ArrayWUnits(1.0, value.quantity.units), unit))[0])
+            scale.extend([factor] * int(size))
+        scale = np.asarray(scale, dtype=float)
+        return out, P * np.outer(scale, scale)
+
+    def _state_layout_at(self, t: float) -> StateArray:
+        """The filter's state layout at ``t``, with ``t`` as its epoch.
+
+        Gives the components, owners, integrated frames and units, and origin
+        of what the solution maps to ``t`` (on a sequence, those of the leg
+        ``t`` falls in); the values are the nominal ones of the leg's start.
+        """
+        template = self._state_template(None, t)
+        return StateArray(EpochArray(float(t), sys="TDB"), template.origin,
+                          StateDefinition.from_components(list(template.state)))
+
     def _legs_metadata(self) -> Optional[List[Dict]]:
         """Describe each sequence leg's epoch span and state-vector columns.
 
@@ -742,7 +988,7 @@ class SolutionOD:
         list and zero size; a missing epoch grid yields None bounds. The result
         describes layouts without copying the propagated state histories.
         """
-        legs_model = getattr(self.filter, "legs_model", None)
+        legs_model = self._reference_legs
         legs_epochs = getattr(self.filter, "legs_epochs", None)
         if not legs_model or not legs_epochs:
             return None
@@ -931,9 +1177,11 @@ class SolutionOD:
             "covariance_diagonals",
             "covariance_smooth_diagonals",
             "covariance_consider_diagonals",
+            "covariance_consider_smooth_diagonals",
             "covariance_full",
             "covariance_smooth_full",
             "covariance_consider_full",
+            "covariance_consider_smooth_full",
             "leg_index",
             "nis_statistics",
         )
@@ -991,6 +1239,14 @@ class SolutionOD:
         this is not a deep snapshot of the filter. Disabled or unavailable
         quantities are not cleared when this helper is called again.
         """
+        # The states each covariance row covers, with stochastic batches
+        self.covariance_states = getattr(self.filter, "covariance_states", None)
+        self.covariance_fill = getattr(self.filter, "covariance_fill", None)
+        self.covariance_fill_smooth = getattr(self.filter, "smoothed_covariance_fill", None)
+        # A batch filter's full covariance at its epoch
+        self.covariance_epoch = getattr(self.filter, "covariance_epoch", None)
+        self.covariance_consider_epoch = getattr(self.filter, "covariance_consider_epoch", None)
+
         # Covariance analysis mode: only covariances
         if self.is_covariance_analysis:
             if self.output_settings.save_covariance_history:
@@ -999,6 +1255,16 @@ class SolutionOD:
                     and self._has_consider_rows(
                         getattr(self.filter, "covariance_consider_history", None))):
                 self.covariance_consider = self.filter.covariance_consider_history
+            # Smoothed covariances (the smoother leaves no deviation here)
+            if self.output_settings.save_smoothed_solution:
+                if hasattr(self.filter, "smoothed_covariance"):
+                    self.covariance_smooth = self.filter.smoothed_covariance
+                if (self.output_settings.save_consider_covariance_history
+                        and self._has_consider_rows(
+                            getattr(self.filter, "smoothed_covariance_consider", None))):
+                    self.covariance_consider_smooth = (
+                        self.filter.smoothed_covariance_consider
+                    )
             self.timeline = getattr(self.filter, "timeline_times", None)
             return
 
@@ -1057,6 +1323,10 @@ class SolutionOD:
         # Forward node solutions of this pass (rebuilt by every filter run)
         self._node_deviations = getattr(self.filter, "_node_deviations", None)
         self._node_covariances = getattr(self.filter, "_node_covariances", None)
+        self._node_informations = getattr(self.filter, "_node_informations", None)
+
+        # What each dataset measures (type tag and units), for the residual plots
+        self.dataset_types, self.dataset_units = self._dataset_metadata()
 
         # Pre-fit residuals
         if self.output_settings.save_prefit_residuals:
@@ -1088,6 +1358,10 @@ class SolutionOD:
                         self.deviation_smooth[i, :len(row)] = row
             if hasattr(self.filter, "smoothed_covariance"):
                 self.covariance_smooth = self.filter.smoothed_covariance
+            if self.output_settings.save_consider_covariance_history and self._has_consider_rows(
+                getattr(self.filter, "smoothed_covariance_consider", None)
+            ):
+                self.covariance_consider_smooth = self.filter.smoothed_covariance_consider
             if hasattr(self.filter, "postfit_residuals_smooth"):
                 self.postfits_smoother = self.filter.postfit_residuals_smooth
                 self.postfit_epochs_smooth = getattr(
@@ -1108,110 +1382,186 @@ class SolutionOD:
         ):
             self.debug = self._collect_debug_data()
 
-    def _parameter_layout(self, idx_leg=None, t=None) -> tuple:
+    def covariance_at(self, index: int, smoothed: bool = False, consider: bool = False):
         """
-        State definition and sidecar body the reference parameters belong to.
+        A covariance of the per-epoch history over its leg's full state.
 
-        The reference trajectory returns, as ``parameters``, what its sidecar
-        holds: for a single arc the primary body's sidecar, for a sequence the
-        leg's, which carries every leg parameter. This names the state layout
-        and the body that sidecar was written for, so the deviation rows can be
-        picked with the same rule (:meth:`_parameter_deviation`).
+        With stochastic batches (:attr:`FilterSettings.stochastic_batches`) a
+        row holds only the states the filter carried at its epoch and the
+        considered ones; the others are laid on the diagonal at their
+        variance (:attr:`covariance_fill`, :attr:`covariance_fill_smooth`),
+        uncorrelated (:meth:`FilterOD.expand_history_covariance`). Other rows
+        are returned as stored.
 
         Parameters
         ----------
-        idx_leg : int, optional
-            Leg the deviation belongs to (sequences only).
-        t : float, optional
-            Epoch used to find the leg when ``idx_leg`` is not given.
+        index : int
+            Row of the history (filter timeline index).
+        smoothed : bool, optional
+            Read the smoothed history. Default False.
+        consider : bool, optional
+            Read the consider-augmented history. Default False.
 
         Returns
         -------
-        tuple
-            ``(state_definition, body_id)``; the definition is ``None`` when it
-            cannot be resolved, and ``body_id`` is ``None`` for a sequence.
+        numpy.ndarray or None
+            ``None`` when the row is (no considered states on its leg).
         """
-        if not getattr(self.filter, "flag_sequence", False):
-            traj = getattr(self.filter, "trajectory", None)
-            return (
-                getattr(traj, "state_definition", None),
-                getattr(getattr(traj, "body", None), "spice_id", None),
-            )
-        if idx_leg is None and t is not None:
-            idx_leg = self._leg_index_for_epoch(float(t))
-        legs = getattr(self.filter, "legs_model", None)
-        if idx_leg is None or not legs or not 0 <= idx_leg < len(legs):
-            return None, None
-        return getattr(legs[idx_leg], "state", None), None
+        # Pick the history, then lay the row out
+        if consider:
+            rows = self.covariance_consider_smooth if smoothed else self.covariance_consider
+        else:
+            rows = self.covariance_smooth if smoothed else self.covariance_est
+        return self._full_history_covariance(rows, index, smoothed)
 
-    @staticmethod
-    def _parameter_deviation(dev, state_definition, body_id=None) -> np.ndarray:
+    def _full_history_covariance(self, rows, index: int, smoothed: bool = False):
+        """Row ``index`` of the covariance history ``rows`` (filtered, or
+        smoothed with ``smoothed``) over its leg's full state; see
+        :meth:`covariance_at`."""
+        P = rows[index]
+        states = getattr(self, "covariance_states", None)
+        # Already full (no stochastic batches) or no row
+        if P is None or states is None or states[index] is None:
+            return P
+        # Same states either way; the fill differs (filtered vs smoothed)
+        fills = self.covariance_fill_smooth if smoothed else self.covariance_fill
+        return FilterOD.expand_history_covariance(P, states[index], fills[index])
+
+    def _uncarried_states(self, index: int, t_row: float, t_to: float,
+                          smoothed: bool = False, include_row: bool = False) -> np.ndarray:
         """
-        The rows of a state deviation that belong to a sidecar's parameters.
+        The states a covariance row does not hold that mapping it moves.
 
-        They are not simply ``dev[6:]``: that assumes the state opens with the
-        primary body's position and velocity and holds no others, and with a
-        second propagated body it would also take that body's position and
-        velocity, out of line with the nominal parameters it is added to. The
-        rows are picked by walking the state definition and keeping the entries
-        :meth:`SpiceManager._parameter_entries` assigns to the sidecar — the
-        rule that wrote it, so the two cannot drift apart.
+        With stochastic batches (:attr:`FilterSettings.stochastic_batches`) a
+        row holds only the states the filter carried at its epoch, and
+        :meth:`covariance_at` lays the others uncorrelated. Mapped with the
+        STMs to another epoch, the row moves every batch acting between the
+        two epochs, and a moved batch needs its correlations with the other
+        states, which the row does not have. The exception is a causal row (an
+        unsmoothed sequential filter's) and a batch it has not taken in yet:
+        no measurement has reached the batch, so it is uncorrelated. Single
+        arc only.
 
         Parameters
         ----------
-        dev : array_like
-            State deviation. It may span the full state, be right-padded past
-            it (sequence legs of different widths are stacked), or hold the
-            estimated partition only, in which case a considered parameter has
-            no row and its deviation is zero.
-        state_definition : list or None
-            ``(name, dim, estimation, dynamics, owner, value)`` entries.
-        body_id : int, optional
-            SPICE id of the body whose sidecar holds the nominal parameters;
-            ``None`` selects every parameter.
+        index : int
+            Row of the history.
+        t_row, t_to : float
+            Epoch of the row and epoch it is mapped to, TDB seconds.
+        smoothed : bool, optional
+            Whether the row is smoothed. Default False.
+        include_row : bool, optional
+            Also give the states the row lays uncorrelated whose solution is
+            correlated, moved or not. Default False.
 
         Returns
         -------
         numpy.ndarray
-            The parameter deviation, in state order. Falls back to ``dev[6:]``
-            when the definition is missing or does not fit the deviation.
+            Sorted full-state indices of those states; empty when the mapped
+            row is exact.
         """
-        dev = np.asarray(dev, dtype=float).ravel()
-        # Materialise once: selection is by identity, so both walks must see
-        # the same tuples.
-        entries = list(state_definition or [])
-        if not entries:
-            return dev[6:]
-        selected = {
-            id(entry) for entry in SpiceManager._parameter_entries(entries, body_id)
-        }
+        states = getattr(self, "covariance_states", None)
+        if states is None or states[index] is None:
+            return np.zeros(0, dtype=int)
+        lo, hi = min(t_row, t_to), max(t_row, t_to)
+        # The row itself, not mapped
+        if lo == hi and not include_row:
+            return np.zeros(0, dtype=int)
+        held = {int(i) for i in np.asarray(states[index]).ravel()}
+        # Smoothed and batch filter rows hold all the data
+        causal = not (smoothed or getattr(self.filter, "_maps_back_sequence", False))
+        found = set()
+        for a0, a1, cols in self._reference_trajectory.batch_windows() or ():
+            # Batches a causal row has not taken in yet
+            if causal and a0 >= t_row:
+                continue
+            # Arcs outside the span move nothing
+            if not include_row and (a1 <= lo or a0 >= hi):
+                continue
+            found.update(int(j) for j in cols if int(j) not in held)
+        return np.array(sorted(found), dtype=int)
 
-        # (selected, row in the full state, row in the estimated partition, dim)
-        blocks = []
-        n_full = n_est = 0
-        try:
-            for entry in entries:
-                dim = int(entry[1])
-                considered = entry[2] == "considered"
-                blocks.append(
-                    (id(entry) in selected, n_full, None if considered else n_est, dim)
-                )
-                n_full += dim
-                n_est += 0 if considered else dim
-        except (TypeError, IndexError, ValueError):
-            return dev[6:]
+    def _uncarried_sequence(self, index: int, t_row: float, t_to: float,
+                            smoothed: bool = False) -> list:
+        """
+        :meth:`_uncarried_states` on a sequence, where a mapping may cross
+        nodes and the legs index their states differently: the batches, by
+        identity, whose window lies between the two epochs and that the row
+        does not hold.
 
-        if dev.size >= n_full:
-            pieces = [dev[start : start + dim] for keep, start, _, dim in blocks if keep]
-        elif dev.size == n_est:
-            pieces = [
-                np.zeros(dim) if start is None else dev[start : start + dim]
-                for keep, _, start, dim in blocks
-                if keep
-            ]
+        Parameters
+        ----------
+        index : int
+            Row of the history.
+        t_row, t_to : float
+            Epoch of the row and epoch it is mapped to, TDB seconds.
+        smoothed : bool, optional
+            Whether the row is smoothed. Default False.
+
+        Returns
+        -------
+        list of str
+            ``name[component]`` of each such batch, sorted; empty when the
+            mapped row is exact.
+        """
+        states = getattr(self, "covariance_states", None)
+        stochastic = getattr(self.filter, "_stochastic", None)
+        if states is None or states[index] is None or not stochastic:
+            return []
+        lo, hi = min(t_row, t_to), max(t_row, t_to)
+        if lo == hi:
+            return []
+        # The row's states by identity, in its own leg
+        ident = self.filter._state_identities(self._leg_index_for_epoch(t_row) or 0)
+        held = {ident[int(i)] for i in np.asarray(states[index]).ravel()}
+        causal = not (smoothed or getattr(self.filter, "_maps_back_sequence", False))
+        found = set()
+        for key, (a0, a1) in stochastic["windows"].items():
+            # Not taken in yet by a causal row, or outside the span
+            if (causal and a0 >= t_row) or a1 <= lo or a0 >= hi:
+                continue
+            if key not in held:
+                found.add(f"{key[0][0]}[{key[1]}]")
+        return sorted(found)
+
+    def _batch_row_covariance(self, index: int, joint: bool = False):
+        """
+        Row ``index`` of a batch filter's covariance history over its leg's
+        full state, rebuilt from :attr:`covariance_epoch` as LSB and SRIFB
+        form it before keeping the states they held (stochastic batches):
+        :math:`\\Phi(t) P \\Phi(t)^T` with the STM of the row's leg.
+
+        Parameters
+        ----------
+        index : int
+            Row of the history.
+        joint : bool, optional
+            The joint state-consider covariance where the leg has considered
+            states; otherwise the no-consider one, split from it. Default
+            False.
+
+        Returns
+        -------
+        numpy.ndarray or None
+            ``None`` without :attr:`covariance_epoch`.
+        """
+        if self.covariance_epoch is None:
+            return None
+        t = float(self._timeline_epochs()[index])
+        trajectory = self._reference_trajectory
+        if getattr(self.filter, "flag_sequence", False):
+            leg = self._leg_index_for_epoch(t) or 0
+            Phi = trajectory.get_STM_sequence(epoch=t, idx_leg=leg)
         else:
-            return dev[6:]
-        return np.concatenate(pieces) if pieces else np.zeros(0)
+            leg = 0
+            Phi = trajectory.get_STM(epoch=t)
+        Phi = np.asarray(Phi, dtype=float)
+        P_joint = (self.covariance_consider_epoch or [None] * (leg + 1))[leg]
+        if P_joint is None:
+            return Phi @ np.asarray(self.covariance_epoch[leg], dtype=float) @ Phi.T
+        # The joint one is mapped, the no-consider one split at the epoch
+        P_joint = Phi @ np.asarray(P_joint, dtype=float) @ Phi.T
+        return P_joint if joint else self.filter._split_consider_covariance(leg, P_joint)[0]
 
     def _compute_state_est(self) -> Optional[np.ndarray]:
         """
@@ -1221,26 +1571,30 @@ class SolutionOD:
         -------
         ndarray or None
             Array with one row per measurement epoch and as many columns as the
-            stored deviation history. Rows contain position, velocity and then
-            nominal parameters plus their filtered corrections, in the last
-            iteration's reference frame. Cartesian values are in km and km/s;
-            parameters use the trajectory's native component units. Missing
-            reference rows and inactive sequence padding remain NaN. None means
-            the trajectory/deviation history is absent or every reference query
+            stored deviation history (or the state, if wider): every component
+            of the state, in state order (the leg's, for a sequence), its
+            reference value plus its filtered correction, in the units of the
+            filter's state (the deviation's), on the reference this solution
+            was formed on. Each body's position and velocity are that body's
+            on the reference, wherever they sit in the state, and each
+            parameter its owner's (:meth:`_reference_values`). Missing reference
+            rows and inactive sequence padding remain NaN. None means the
+            trajectory/deviation history is absent or every reference query
             failed.
 
         Raises
         ------
         ValueError
             If the deviation timeline is empty, nonfinite or has the wrong row
-            count, a measurement epoch has no matching update, or nominal and
-            deviation dimensions cannot be combined.
+            count, a measurement epoch has no matching update, or a deviation
+            fits neither the full state nor its estimated partition.
 
         Warns
         -----
         RuntimeWarning
-            If one or more nominal trajectory queries fail. A partial failure
-            returns the remaining rows; failure at every epoch returns None.
+            If the reference cannot be read at one or more epochs. A partial
+            failure returns the remaining rows; failure at every epoch returns
+            None.
 
         Notes
         -----
@@ -1251,56 +1605,44 @@ class SolutionOD:
         directly by the measurement counter would misalign every row after the
         first event node that does not coincide with a measurement.
 
-        The last simultaneous update wins. This reader assumes position and
-        velocity occupy the first six deviation entries; the parameter rows are
-        picked with :meth:`_parameter_deviation`. It uses filtered deviations
-        without STM propagation or smoothing. Caching is performed by the ``state_est`` property, not here.
+        The last simultaneous update wins. A row holds the values of
+        :meth:`_estimated_state_at`'s state; the reference is read once for
+        the epochs of each leg. It uses filtered deviations without STM
+        propagation or smoothing. Caching is performed by the ``state_est``
+        property, not here.
         """
-        traj = getattr(self.filter, "trajectory", None)
-        if traj is None or self.deviation_est is None:
+        if self._reference_trajectory is None or self.deviation_est is None:
             return None
 
-        n = len(self.timestamps)
-        n_states = (
-            self.deviation_est.shape[1]
-            if self.deviation_est.ndim > 1
-            else self.deviation_est.shape[0]
-        )
-        out = np.full((n, n_states), np.nan, dtype=float)
-        failures = []
-
-        flag_seq = getattr(self.filter, "flag_sequence", False)
-
         timeline, deviations, _ = self._deviation_history(use_smoothed=False)
+        sequence = getattr(self.filter, "flag_sequence", False)
+        ts = np.array([float(getattr(t, "values", t)) for t in self.timestamps], dtype=float).ravel()
+        n = ts.size
+        # Each measurement epoch's update (the last simultaneous one) and leg
+        rows = [self._matching_epoch_index(timeline, t) for t in ts]
+        legs = [self._leg_index_for_epoch(t) if sequence else None for t in ts]
+        groups = {}
+        for k, leg in enumerate(legs):
+            groups.setdefault(leg, []).append(k)
+        templates = {leg: list(self._state_template(leg, ts[ks[0]]).state)
+                     for leg, ks in groups.items()}
 
-        for k in range(n):
-            _ts_k = self.timestamps[k]
-            t_k = float(_ts_k.values if hasattr(_ts_k, 'values') else _ts_k)
-            ep_k = EpochArray(np.array([t_k]), sys="TDB")
-
-            dev_idx = self._matching_epoch_index(timeline, t_k)
-            idx_leg = self._leg_index_for_epoch(t_k) if flag_seq else None
-
-            try:
-                nom = traj.get_state(epoch_input=ep_k[0], idx_leg_input=idx_leg)
-            except Exception as exc:
-                failures.append(exc)
+        width = (self.deviation_est.shape[1] if self.deviation_est.ndim > 1
+                 else self.deviation_est.shape[0])
+        width = max([width] + [sum(int(e[1]) for e in entries) for entries in templates.values()])
+        out = np.full((n, width), np.nan, dtype=float)
+        failures = []
+        for leg, ks in groups.items():
+            entries = templates[leg]
+            # The reference of every component, all of the leg's epochs at once
+            answered, values, errors = self._read_reference(ts[ks], entries, leg)
+            failures.extend(errors)
+            if values is None:
                 continue
-
-            dev = deviations[dev_idx]
-            pos_nom = np.asarray(nom["position"].values).ravel()
-            vel_nom = np.asarray(nom["velocity"].values).ravel()
-
-            row = np.concatenate([pos_nom + dev[:3], vel_nom + dev[3:6]])
-
-            par_dev = self._parameter_deviation(
-                dev, *self._parameter_layout(idx_leg, t_k)
-            )
-            if nom["parameters"] is not None and par_dev.size:
-                par_nom = np.asarray(nom["parameters"].values).ravel()
-                row = np.concatenate([row, par_nom + par_dev[: len(par_nom)]])
-
-            out[k, : len(row)] = row
+            reference = np.hstack([np.asarray(v, dtype=float).reshape(len(v), -1) for v in values])
+            for row, k in zip(reference, np.asarray(ks)[answered]):
+                state = row + self._full_deviation(deviations[rows[k]], entries)
+                out[k, : state.size] = state
 
         # An epoch outside the reference span is a legitimate miss, so single
         # failures are tolerated — but they must not leave a row of zeros, which reads
@@ -1425,6 +1767,7 @@ class SolutionOD:
         include_consider: bool = True,
         apriori_covariance: Optional[np.ndarray] = None,
         apriori_epoch: Optional[float] = None,
+        original_frames: bool = False,
     ) -> List[np.ndarray]:
         r"""Map covariance to arbitrary epochs using the trajectory STMs.
 
@@ -1455,35 +1798,45 @@ class SolutionOD:
             Zero uses measurements through t; 14*86400 uses measurements only
             through t - 14 days. A cutoff cannot use a smoothed history, and
             a positive lookback cannot be combined with ``use_all_data=True``.
-            Currently supported for continuous arcs. With None (the default),
-            preserve the original mapping convention: continuous arcs use the
-            final covariance inside/after the measurement arc and the first
-            covariance before it; sequences use the last timeline update.
-            This default is not a causal filtered product.
+            On a sequence the selected covariance is carried across the nodes
+            between its leg and the requested one (see Notes). With None (the
+            default), preserve the original mapping convention: continuous
+            arcs use the final covariance inside/after the measurement arc and
+            the first covariance before it; sequences use the last timeline
+            update. This default is not a causal filtered product.
         use_all_data : bool, optional
             Map the final covariance to every requested epoch (deterministic
-            reconstruction). Defaults to False. Currently requires a continuous
-            arc; this is not a stochastic backward smoother.
+            reconstruction). Defaults to False. On a sequence the final
+            covariance is carried backward across the nodes; this is not a
+            stochastic backward smoother.
         include_consider : bool, optional
             Include the consider-augmented covariance when the filter has
             considered parameters (on a sequence, on the legs that consider
-            any; the others have no augmented one). Defaults to True. No smoothed augmented
-            history exists, and the filtered one is only stored with
-            ``save_consider_covariance_history``; in either case the
-            estimated-only covariance is mapped and a RuntimeWarning is issued.
+            any; the others have no augmented one). Defaults to True. False
+            gives the no-consider covariance ``[[Pxx, 0], [0, Pcc]]`` of
+            ``covariance_est`` (see Notes). The augmented histories, filtered
+            and smoothed, are only stored with
+            ``save_consider_covariance_history``; without them the
+            no-consider covariance is given and a RuntimeWarning is issued.
         apriori_covariance : ndarray, optional
             Prior for cutoffs before the first update. Defaults to the filter's
             initial covariance. A missing prior raises instead of using a
             posterior containing future measurements.
         apriori_epoch : float, optional
             TDB epoch of the prior. Defaults to the filter's initial state epoch.
+        original_frames : bool, optional
+            If True, give each covariance in the frames and units the filter's
+            state was given in (see :meth:`_in_given_frames`). Defaults to
+            False: the base frame and the units the state is integrated in,
+            those of the stored histories.
 
         Returns
         -------
         list of ndarray
             Covariances in requested epoch order, including repeated epochs.
-            Each matrix follows the full nominal state order and frames;
-            element (i,j) has the product of component i and j units. Sequence
+            Each matrix follows the full nominal state order and frames (the
+            given ones with ``original_frames``); element (i,j) has the
+            product of component i and j units. Sequence
             legs may have different matrix sizes. Empty input returns [].
 
         Raises
@@ -1491,12 +1844,17 @@ class SolutionOD:
         ValueError
             If histories or trajectory are unavailable; timeline lengths,
             epochs, cutoffs or dimensions are invalid; an explicit cutoff uses
-            smoothing; or the required prior/consider covariance is missing.
-        NotImplementedError
-            For positive lookback or all-data reconstruction across sequence
-            events, which require event transition maps.
+            smoothing; the required prior/consider covariance is missing; or a
+            no-consider covariance would cross a node out of a leg with
+            considered states without the consider-augmented history.
         numpy.linalg.LinAlgError
             If a reference STM is singular.
+
+        Warns
+        -----
+        UncarriedStatesWarning
+            When a sequential filter's mapped row lacks a stochastic batch the
+            mapping moves (see Notes).
 
         Notes
         -----
@@ -1506,6 +1864,45 @@ class SolutionOD:
         performs no new measurement update. All-data reconstruction is a
         deterministic mapping of the final covariance, not a stochastic
         backward smoother. All STMs in a ratio use the same nominal reference.
+
+        With considered states, the STM couples them to the estimated ones:
+        mapped with it, the no-consider covariance ``[[Pxx, 0], [0, Pcc]]``
+        gains :math:`\Psi P_{cc} \Psi^T` in its estimated block. The joint
+        (consider-augmented) covariance is mapped instead, and the
+        no-consider one at each epoch is split from it
+        (:meth:`FilterOD._split_consider_covariance`), as LSB and SRIFB do:
+        :math:`P_{xx} = P_c - P_{xc} P_{cc}^{-1} P_{xc}^T` and the considered
+        block. Within a leg this is :math:`\Phi_x P_{xx} \Phi_x^T`, the
+        filters' time update. Without the joint history the no-consider
+        covariance is mapped and split the same way, which within a leg gives
+        the same result; across a node out of a leg with considered states it
+        needs their sensitivity, and raises.
+
+        With stochastic batches (:attr:`FilterSettings.stochastic_batches`) a
+        row holds only the states the filter carried at its epoch, the others
+        laid uncorrelated (:meth:`covariance_at`). A batch filter's rows are
+        then rebuilt whole from its leg's full covariance
+        (:attr:`covariance_epoch`) before they are mapped, so the result is
+        the one without stochastic batches, across nodes as well. A
+        sequential filter's rows are mapped as they are, and when a mapping
+        moves a batch a row does not hold (for example the final covariance
+        mapped back across a closed batch, within a leg or across a node) an
+        :class:`UncarriedStatesWarning` is issued: the batch's correlations
+        were not kept.
+
+        On a sequence with an explicit cutoff or ``use_all_data``, a covariance
+        selected in another leg crosses each node as the filter crossed it.
+        Forward, it is mapped to the end of its leg, changed to the next leg's
+        definition with newly augmented states at their a priori variance
+        (:meth:`FilterOD._map_covariance_definition_node`), and multiplied by
+        the event jump, the next leg's STM at its start. Backward, the jump is
+        undone and the result reduced to the earlier leg's definition; states
+        that leg drops at the node (for example the velocity change of a
+        previous impulsive burn) are recovered from its forward solution
+        stored at the node (:meth:`FilterOD._map_back_across_node`). A prior
+        selected before
+        the first update starts at ``apriori_epoch``, by default the start of
+        the first leg, in that leg's definition.
 
         Examples
         --------
@@ -1524,6 +1921,14 @@ class SolutionOD:
         """
         if epochs is None or getattr(epochs, "size", 0) == 0:
             return []
+        if original_frames:
+            covariances = self.propagate_covariance(
+                epochs, use_smoothed, lookback_s=lookback_s, use_all_data=use_all_data,
+                include_consider=include_consider, apriori_covariance=apriori_covariance,
+                apriori_epoch=apriori_epoch)
+            t_req = np.asarray(epochs.et, dtype=float).ravel()
+            return [self._in_given_frames(self._state_layout_at(t), P)[1]
+                    for t, P in zip(t_req, covariances)]
         legacy_reference = lookback_s is None
         lookback_s = 0.0 if lookback_s is None else float(lookback_s)
         if not np.isfinite(lookback_s) or lookback_s < 0:
@@ -1531,13 +1936,8 @@ class SolutionOD:
         if use_all_data and lookback_s != 0:
             raise ValueError("use_all_data and lookback_s cannot be combined.")
         is_sequence = getattr(self.filter, "flag_sequence", False)
-        if is_sequence and (lookback_s != 0 or use_all_data):
-            raise NotImplementedError(
-                "Rolling cutoffs and reconstruction across sequence events "
-                "require event transition maps; use a continuous arc."
-            )
 
-        traj = getattr(self.filter, "trajectory", None)
+        traj = self._reference_trajectory
         if traj is None:
             raise ValueError("Filter has no trajectory attached.")
 
@@ -1576,15 +1976,23 @@ class SolutionOD:
         def _build_epoch_array(t_arr):
             return EpochArray(np.asarray(t_arr, dtype=float), sys="TDB")
 
+        def _conditioned(covariances, leg_of) -> List[np.ndarray]:
+            # The no-consider covariance of each mapped one, in its leg
+            if not condition:
+                return covariances
+            return [self.filter._split_consider_covariance(leg_of(t), P)[0]
+                    for t, P in zip(t_req, covariances)]
+
         def _get_stm_seq(traj_obj, t, idx_leg):
             return _as_matrix(
                 traj_obj.get_STM_sequence(epoch=float(t), idx_leg=idx_leg)
             )
 
-        def _propagate_from_reference(t_ref, P_ref, t_targets) -> dict:
+        def _propagate_from_reference(t_ref, P_ref, t_targets, leg=None) -> dict:
             if len(t_targets) == 0:
                 return {}
-            leg = self._leg_index_for_epoch(float(t_ref))
+            if leg is None:
+                leg = self._leg_index_for_epoch(float(t_ref))
             stms, _ = self._integrate_reference([t_ref, *t_targets], leg)
             return {float(t): _prop(P_ref, _phi_ratio(stms[float(t)], stms[t_ref]))
                     for t in t_targets}
@@ -1597,15 +2005,22 @@ class SolutionOD:
             raise ValueError("Covariance mapping epochs must be finite.")
         t_hist = self._timeline_epochs()
         P_hist = self.covariance_smooth if smoothing else self.covariance_est
-        P_consider = self.covariance_consider
-        if P_consider is None or len(P_consider) == 0:
-            P_consider = getattr(self.filter, "covariance_consider_history", None)
-        if include_consider and (getattr(self.filter, "has_consider", False)
-                                 or self._has_consider_rows(P_consider)):
-            if smoothing:
-                reason = "no smoothed consider-augmented covariance exists"
-            elif not self._has_consider_rows(P_consider):
-                reason = "no consider-augmented covariance history was saved"
+        if smoothing:
+            P_consider = self.covariance_consider_smooth
+        else:
+            P_consider = self.covariance_consider
+            if P_consider is None or len(P_consider) == 0:
+                P_consider = getattr(self.filter, "covariance_consider_history", None)
+        # With considered states the joint covariance is mapped, and the
+        # no-consider one is split from the mapped result at each epoch
+        # (``condition``): the STM couples estimated and considered states,
+        # so a mapped no-consider covariance is no longer conditional.
+        condition = joint_rows = False
+        if (getattr(self.filter, "has_consider", False)
+                or self._has_consider_rows(P_consider)):
+            if not self._has_consider_rows(P_consider):
+                reason = (f"no {'smoothed ' if smoothing else ''}consider-augmented "
+                          "covariance history was saved")
             elif P_hist is None and any(P_c is None for P_c in P_consider):
                 reason = "the legs without considered states have no saved covariance"
             else:
@@ -1614,7 +2029,11 @@ class SolutionOD:
                 # covariance is already the full one
                 P_hist = list(P_consider) if P_hist is None else [
                     P if P_c is None else P_c for P, P_c in zip(P_hist, P_consider)]
-            if reason is not None:
+            joint_rows = reason is None
+            # Without the joint history the no-consider rows are mapped, and
+            # the split removes what the STM adds to their estimated block
+            condition = not (include_consider and joint_rows)
+            if include_consider and reason is not None:
                 warnings.warn(
                     f"Mapping the {'smoothed' if smoothing else 'filtered'} "
                     f"covariance without considered-parameter uncertainty: "
@@ -1631,14 +2050,19 @@ class SolutionOD:
         # Simultaneous updates retain their filter order; the last one wins.
         order = np.argsort(t_hist, kind="stable")
         t_hist = t_hist[order]
-        P_hist = [np.asarray(P_hist[i], dtype=float) for i in order]
+        # Over each leg's full state (stochastic batches: the batches the
+        # filter did not carry at an epoch are uncorrelated there)
+        P_hist = [
+            np.asarray(self._full_history_covariance(P_hist, i, smoothing), dtype=float)
+            for i in order
+        ]
 
         # =========================================================
         # NON-SEQUENCE CASE
         # =========================================================
         if not is_sequence:
             propagator = self.filter.propagator
-            initial_state = propagator.full_state_vector
+            initial_state = self._reference_initial_state
             epoch0 = float(np.asarray(initial_state.epoch.et).ravel()[0])
             prior_t = epoch0 if apriori_epoch is None else float(apriori_epoch)
             if apriori_covariance is None:
@@ -1649,7 +2073,17 @@ class SolutionOD:
                 if prior is not None:
                     apriori_covariance = prior.matrix_without_units()
 
-            references = []
+            # The rows hold only some states (stochastic batches): a batch
+            # filter's full covariance at its epoch stands in for every row
+            P_epoch = None
+            if self.covariance_states is not None and self.covariance_epoch is not None:
+                P_joint = (self.covariance_consider_epoch or [None])[0]
+                P_epoch = (P_joint if joint_rows and P_joint is not None
+                           else self.covariance_epoch[0])
+                Phi_0 = _as_matrix(traj.get_STM(epoch=epoch0))
+                P_epoch = Phi_0 @ np.asarray(P_epoch, float) @ Phi_0.T
+
+            references, uncarried = [], set()
             for t in t_req:
                 index = (len(t_hist) - 1 if (use_all_data or
                          (legacy_reference and t >= t_hist[0])) else
@@ -1661,8 +2095,23 @@ class SolutionOD:
                     if apriori_covariance is None:
                         raise ValueError("A prior covariance is required before the first update.")
                     references.append((prior_t, np.asarray(apriori_covariance, float)))
+                elif P_epoch is not None:
+                    references.append((epoch0, P_epoch))
                 else:
                     references.append((float(t_hist[index]), P_hist[index]))
+                    # Batches the row does not hold that the mapping moves
+                    uncarried.update(self._uncarried_states(
+                        int(order[index]), float(t_hist[index]), float(t), smoothing).tolist())
+            if uncarried:
+                warnings.warn(
+                    f"The mapped covariances move the states {sorted(uncarried)}, "
+                    "batches the filter did not carry at the epochs of the rows "
+                    "mapped, whose correlations it did not keep: they are mapped "
+                    "as uncorrelated. Set FilterSettings.stochastic_batches=False "
+                    "for exact mapped covariances.",
+                    self.UncarriedStatesWarning,
+                    stacklevel=2,
+                )
 
             # Look up by epoch, never by measurement index on an unrelated STM
             # grid. Cache repeated reference STMs across mapping epochs.
@@ -1674,15 +2123,16 @@ class SolutionOD:
                     stms[t] = _as_matrix(traj.get_STM(epoch=t))
                 except ValueError as error:
                     message = str(error).lower()
+                    # Off the stored grid, dense or structured history
                     if ("interpolation error" in message
-                            or "cannot extrapolate" in message):
+                            or "cannot extrapolate" in message
+                            or isinstance(error, Trajectory.STMEpochOutOfRangeError)):
                         missing.append(t)
                     else:
                         raise
 
             if missing:
                 from copy import deepcopy
-                from scarabaeus import Trajectory
 
                 # Reintegrate from the actual nominal state epoch, not from a
                 # boundary time with the initial state's coordinates relabelled.
@@ -1703,10 +2153,13 @@ class SolutionOD:
                     )
                     prop.propagate(display_progress=False)
                     tmp_traj = Trajectory(
-                        "tmp_covariance_propagation",
                         state_array=prop.propagated_state_array,
                     )
-                    tmp_traj.add_STMs(prop.STM, timestamps=prop.propagated_state_array.epoch)
+                    # Structured history kept factored, not rebuilt dense
+                    tmp_traj.add_STMs(
+                        prop.STM if prop.structured_STM is None else prop.structured_STM,
+                        timestamps=prop.propagated_state_array.epoch,
+                    )
                     for t in targets:
                         stms[t] = _as_matrix(tmp_traj.get_STM(epoch=t))
 
@@ -1716,13 +2169,46 @@ class SolutionOD:
                     out.append(0.5 * (P_ref + P_ref.T))
                 else:
                     out.append(_prop(P_ref, _phi_ratio(stms[float(t)], stms[base_t])))
-            return out
+            return _conditioned(out, lambda t: 0)
 
         # =========================================================
         # SEQUENCE CASE
         # =========================================================
         legs_epochs = self.filter.legs_epochs
         nlegs = len(legs_epochs)
+
+        # Stochastic batches: a batch filter's rows are rebuilt whole, and the
+        # batches a sequential filter's mapped rows lack are collected
+        batch_rows = self.covariance_states is not None and self.covariance_epoch is not None
+        rebuilt, uncarried = {}, set()
+
+        def _row(j):
+            # Row j of the sorted timeline over its leg's full state
+            if not batch_rows:
+                return P_hist[j]
+            j = int(j) % len(P_hist)
+            if j not in rebuilt:
+                rebuilt[j] = np.asarray(
+                    self._batch_row_covariance(int(order[j]), joint_rows), dtype=float)
+            return rebuilt[j]
+
+        def _note_uncarried(j, t):
+            # Batches row j lacks that mapping it to t moves
+            if not batch_rows and j >= 0:
+                uncarried.update(self._uncarried_sequence(
+                    int(order[j]), float(t_hist[j]), float(t), smoothing))
+
+        def _warn_uncarried():
+            if uncarried:
+                warnings.warn(
+                    f"The mapped covariances move the batches {sorted(uncarried)}, "
+                    "which the filter did not carry at the epochs of the rows "
+                    "mapped, so their correlations were not kept: they are mapped "
+                    "as uncorrelated. Set FilterSettings.stochastic_batches=False "
+                    "for exact mapped covariances.",
+                    self.UncarriedStatesWarning,
+                    stacklevel=3,
+                )
 
         def _leg_bounds(i):
             leg = legs_epochs[i]
@@ -1752,6 +2238,124 @@ class SolutionOD:
         t_arc_global_start = float(_leg_bounds(0)[0])
         t_arc_global_end = float(_leg_bounds(nlegs - 1)[1])
 
+        if use_all_data or not legacy_reference:
+            # The selected covariance may lie in another leg. Carry it across
+            # each node in between as the filter does: forward, change the
+            # definition (new states at their a priori) and apply the event
+            # jump Phi_L(start); backward, undo the jump and condition the
+            # states the earlier leg drops on its forward node solution.
+            node_covariances = (getattr(self, "_node_covariances", None)
+                                or getattr(self.filter, "_node_covariances", None) or [])
+            node_informations = (getattr(self, "_node_informations", None)
+                                 or getattr(self.filter, "_node_informations", None) or [])
+            prior_t = t_arc_global_start if apriori_epoch is None else float(apriori_epoch)
+            if apriori_covariance is None:
+                prior = getattr(self.filter, "initial_covariance", None)
+                if prior is None:
+                    prior = getattr(getattr(self.filter, "settings", None),
+                                    "initial_covariance", None)
+                if prior is not None:
+                    apriori_covariance = prior.matrix_without_units()
+
+            def _clamped_leg(t) -> int:
+                return max(0, min(_find_leg(t), nlegs - 1))
+
+            def _check_leaving(i, index):
+                # A no-consider row leaving a leg with considered states: the
+                # states the node drops or changes need its sensitivity
+                if condition and not joint_rows and index >= 0:
+                    definition = self.filter._leg_state_definition(i)
+                    if self.filter._partition_indices(definition)[1].size:
+                        raise ValueError(
+                            "Carrying the no-consider covariance across a node "
+                            "needs the consider-augmented covariance history: "
+                            "enable save_consider_covariance_history."
+                        )
+
+            def _cross_forward(i, t_ref, P_ref):
+                # leg i at t_ref -> leg i + 1 at its start, after the event
+                t_node = _leg_bounds(i)[1]
+                P_node = _prop(P_ref, _phi_ratio(_get_stm_seq(traj, t_node, i),
+                                                 _get_stm_seq(traj, t_ref, i)))
+                P_next = self.filter._map_covariance_definition_node(i + 1, P_node)
+                return _prop(P_next, _get_stm_seq(traj, t_node, i + 1))
+
+            def _cross_backward(i, t_ref, P_ref):
+                # leg i at t_ref -> leg i - 1 at its end, before the event
+                t_node = _leg_bounds(i)[0]
+                Phi_ref = _get_stm_seq(traj, t_ref, i)
+                P_node = np.linalg.solve(Phi_ref, np.linalg.solve(Phi_ref, P_ref).T)
+                P_node = 0.5 * (P_node + P_node.T)
+                if i - 1 < len(node_covariances):
+                    _, P_prev = self.filter._map_back_across_node(
+                        i, None, P_node, None, node_covariances[i - 1],
+                        node_informations[i - 1] if i - 1 < len(node_informations)
+                        else None)
+                else:
+                    P_prev = self.filter._map_covariance_definition_node(
+                        i, P_node, flag_forward=False)
+                return t_node, P_prev
+
+            # Reference per request: the prior (-1) or a timeline row
+            references = []
+            for t in t_req:
+                index = (len(t_hist) - 1 if use_all_data else
+                         int(np.searchsorted(t_hist, t - lookback_s, side="right")) - 1)
+                if index < 0 and smoothing:
+                    index = 0
+                if index < 0 and apriori_covariance is None:
+                    raise ValueError("A prior covariance is required before the first update.")
+                references.append(index)
+
+            # The reference carried into each target leg, shared by requests
+            crossed = {}
+            def _reference_in_leg(index, leg):
+                if (index, leg) not in crossed:
+                    if index < 0:
+                        t_ref, P_ref = prior_t, np.asarray(apriori_covariance, float)
+                    else:
+                        t_ref, P_ref = float(t_hist[index]), _row(index)
+                    i_ref = _clamped_leg(t_ref)
+                    while i_ref < leg:
+                        _check_leaving(i_ref, index)
+                        P_ref = _cross_forward(i_ref, t_ref, P_ref)
+                        i_ref += 1
+                        t_ref = _leg_bounds(i_ref)[0]
+                    while i_ref > leg:
+                        _check_leaving(i_ref, index)
+                        t_ref, P_ref = _cross_backward(i_ref, t_ref, P_ref)
+                        i_ref -= 1
+                    crossed[(index, leg)] = (t_ref, P_ref)
+                return crossed[(index, leg)]
+
+            out_map, fallback_groups = {}, {}
+            for t, index in zip(t_req, references):
+                _note_uncarried(index, t)
+                leg = _clamped_leg(t)
+                t_ref, P_ref = _reference_in_leg(index, leg)
+                if t_ref == float(t):
+                    out_map[float(t)] = 0.5 * (P_ref + P_ref.T)
+                    continue
+                t0_leg, t1_leg = _leg_bounds(leg)
+                if not t0_leg <= float(t) <= t1_leg:
+                    # outside the arc: extend the boundary leg's dynamics
+                    fallback_groups.setdefault((index, leg), []).append(float(t))
+                    continue
+                try:
+                    out_map[float(t)] = _prop(P_ref, _phi_ratio(
+                        _get_stm_seq(traj, t, leg), _get_stm_seq(traj, t_ref, leg)))
+                except ValueError as error:
+                    if "interpolation error" in str(error).lower():
+                        fallback_groups.setdefault((index, leg), []).append(float(t))
+                    else:
+                        raise
+            for (index, leg), t_targets in fallback_groups.items():
+                t_ref, P_ref = _reference_in_leg(index, leg)
+                out_map.update(_propagate_from_reference(
+                    t_ref, P_ref, np.asarray(t_targets, float), leg=leg))
+            _warn_uncarried()
+            return _conditioned([out_map[float(t)] for t in t_req], _clamped_leg)
+
         t_before_all = t_req[t_req < t_arc_global_start]
         t_after_all = t_req[t_req > t_arc_global_end]
         t_inside_all = t_req[
@@ -1771,7 +2375,8 @@ class SolutionOD:
             # shrink as measurements inform them.
             idx_ref = _timeline_idx_at_or_before(float(t))
             t_ref = float(_timeline[idx_ref])
-            P_ref = np.asarray(P_hist[idx_ref], float)
+            P_ref = np.asarray(_row(idx_ref), float)
+            _note_uncarried(idx_ref, t)
 
             # Exact match: t lands on a known filter epoch — return directly.
             if t_ref == float(t):
@@ -1795,26 +2400,32 @@ class SolutionOD:
             out_map.update(
                 _propagate_from_reference(
                     float(_timeline[idx_ref]),
-                    np.asarray(P_hist[idx_ref], float),
+                    np.asarray(_row(idx_ref), float),
                     np.asarray(t_targets, float),
                 )
             )
 
         if len(t_before_all) > 0:
+            for t in t_before_all:
+                _note_uncarried(0, t)
             out_map.update(
                 _propagate_from_reference(
-                    float(t_hist[0]), np.asarray(P_hist[0], float), t_before_all
+                    float(t_hist[0]), np.asarray(_row(0), float), t_before_all
                 )
             )
 
         if len(t_after_all) > 0:
+            for t in t_after_all:
+                _note_uncarried(len(t_hist) - 1, t)
             out_map.update(
                 _propagate_from_reference(
-                    float(t_hist[-1]), np.asarray(P_hist[-1], float), t_after_all
+                    float(t_hist[-1]), np.asarray(_row(len(t_hist) - 1), float), t_after_all
                 )
             )
 
-        return [out_map[float(t)] for t in t_req]
+        _warn_uncarried()
+        return _conditioned([out_map[float(t)] for t in t_req],
+                            lambda t: max(0, min(_find_leg(t), nlegs - 1)))
 
     def propagate_state(
         self,
@@ -1825,6 +2436,7 @@ class SolutionOD:
         use_all_data: bool = False,
         apriori_deviation=None,
         apriori_epoch: Optional[float] = None,
+        original_frames: bool = False,
     ) -> List[StateArray]:
         r"""Map deviations with STMs and add them to the nominal state once.
 
@@ -1841,34 +2453,43 @@ class SolutionOD:
             update at or before t; positive values select the last update at or
             before t-lookback_s. None preserves the legacy convention: continuous
             arcs use the final update inside/after the measurement arc and the
-            first update before it; sequences use the last timeline update.
-            The default is not a causal filtered estimate.
+            first update before it; on sequences, sequential filters use the
+            final update and batch or smoothed histories the last update at or
+            before t. The default is not a causal filtered estimate.
         use_all_data : bool, optional
             Reconstruct every target from the final update. Defaults to False.
-            Cannot be combined with positive lookback. Continuous arcs only.
+            Cannot be combined with positive lookback.
         apriori_deviation : array_like, optional
             Prior correction for an explicit cutoff before the first update,
-            in full nominal component order and units. Defaults to the filter's
+            in full nominal component order and units (on a sequence, those of
+            the leg holding ``apriori_epoch``). Defaults to the filter's
             initial deviation, then its settings, then a zero vector.
         apriori_epoch : float, optional
             TDB epoch of the prior correction. Defaults to the nominal initial
-            state epoch. Ignored when all references are stored updates.
+            state epoch (the first leg start on a sequence). Ignored when all
+            references are stored updates.
+        original_frames : bool, optional
+            If True, give the result in the frames and units the filter's
+            state was given in (see :meth:`_in_given_frames`), as
+            ``Propagator(convert_to_original_frame=True)`` gives its states.
+            Defaults to False: the base frame and the units the state is
+            integrated in (km and km/s, and
+            :attr:`~scarabaeus.StateDefinition.MODEL_UNITS`), those of the
+            stored histories.
 
         Returns
         -------
         list of StateArray
-            One corrected state per target. Component units, frames, owners and
-            ordering follow the nominal model. Sequence leg sizes may differ.
+            One corrected state per target. Component owners and ordering
+            follow the nominal model; frames and units too, unless
+            ``original_frames``. Sequence leg sizes may differ.
 
         Raises
         ------
         ValueError
             If a history or trajectory is absent; histories, epochs, cutoffs or
             dimensions are invalid; an explicit cutoff selects smoothed data;
-            or reference and target belong to different sequence legs.
-        NotImplementedError
-            For positive lookback or all-data reconstruction on sequences;
-            these operations require event transition maps.
+            or a sequence target lies in a gap between legs.
         numpy.linalg.LinAlgError
             If the reference STM is singular.
 
@@ -1888,6 +2509,13 @@ class SolutionOD:
         reintegration on copies, preserving the selected reference update and
         the live filter. Shared sequence boundaries belong to the later leg.
 
+        On a sequence, a correction from another leg is first carried to the
+        target leg node by node: forward with
+        :meth:`FilterOD._map_deviation_definition_node` (new states at their a
+        priori mean) and the next leg's event STM; backward by undoing the
+        event and recovering the dropped states with
+        :meth:`FilterOD._map_back_across_node`.
+
         Examples
         --------
         For an existing solution and target EpochArray ``epochs``::
@@ -1901,14 +2529,21 @@ class SolutionOD:
 
         See Also
         --------
-        propagate_covariance : Covariance mapping with the same reference policy.
+        propagate_covariance : Covariance mapping with the same cutoff options.
         propagate_state_covariance : Return matched state/covariance pairs.
         estimated_trajectory : Read each measurement epoch's own filter update.
         """
         if epochs is None or epochs.size == 0:
             return []
+        if original_frames:
+            states = self.propagate_state(
+                epochs, use_smoothed, lookback_s=lookback_s, use_all_data=use_all_data,
+                apriori_deviation=apriori_deviation, apriori_epoch=apriori_epoch)
+            # Each at its epoch as asked for, in that time system
+            return [self._in_given_frames(state, epoch=epochs.atleast_1d()[k])[0]
+                    for k, state in enumerate(states)]
         t_hist, deviations, smoothing = self._deviation_history(use_smoothed)
-        traj = getattr(self.filter, "trajectory", None)
+        traj = self._reference_trajectory
         if traj is None:
             raise ValueError("Filter has no trajectory attached.")
         legacy_reference = lookback_s is None
@@ -1920,46 +2555,117 @@ class SolutionOD:
         if smoothing and not legacy_reference and not use_all_data:
             raise ValueError("A rolling data cutoff cannot use smoothed deviations.")
         sequence = getattr(self.filter, "flag_sequence", False)
-        if sequence and (lookback_s != 0 or use_all_data):
-            raise NotImplementedError(
-                "Rolling cutoffs and reconstruction across sequence events "
-                "require event transition maps; use a continuous arc.")
         t_req = np.asarray(epochs.et, float).ravel()
         if not np.isfinite(t_req).all():
             raise ValueError("State mapping epochs must be finite.")
+        # Sequence STM lookups say "(no extrapolation)" off the leg grid, a
+        # structured history raises STMEpochOutOfRangeError.
+        off_grid = ("interpolation error", "cannot extrapolate", "no extrapolation")
+
+        def _off_grid(error):
+            return (isinstance(error, Trajectory.STMEpochOutOfRangeError)
+                    or any(key in str(error).lower() for key in off_grid))
+
+        if sequence:
+            legs = [np.asarray(times, float).ravel() for times in self.filter.legs_epochs]
+            node_deviations = (getattr(self, "_node_deviations", None)
+                               or getattr(self.filter, "_node_deviations", None) or [])
+            node_covariances = (getattr(self, "_node_covariances", None)
+                                or getattr(self.filter, "_node_covariances", None) or [])
+            node_informations = (getattr(self, "_node_informations", None)
+                                 or getattr(self.filter, "_node_informations", None) or [])
+            # Batch legs and smoothed histories already hold the solution of
+            # all the data; a sequential filter's rows only the data so far.
+            all_data_rows = smoothing or getattr(self.filter, "_maps_back_sequence", False)
+
+            def _on_leg(leg, t, t_ref, dx):
+                # dx carried from t_ref to t with the leg's local STMs
+                if t == t_ref:
+                    return dx
+                try:
+                    phi_t, phi_ref = [np.asarray(traj.get_STM_sequence(epoch=s, idx_leg=leg), float)
+                                      for s in (t, t_ref)]
+                except ValueError as error:
+                    if not _off_grid(error):
+                        raise
+                    stms, _ = self._integrate_reference({t, t_ref}, leg)
+                    phi_t, phi_ref = stms[t], stms[t_ref]
+                return phi_t @ np.linalg.solve(phi_ref, dx)
+
+            def _cross_forward(i, t_ref, dx):
+                # leg i at t_ref -> leg i + 1 at its start, after the event
+                at_node = _on_leg(i, float(legs[i][-1]), t_ref, dx)
+                dx_next = self.filter._map_deviation_definition_node(i + 1, at_node)
+                start = float(legs[i + 1][0])
+                jump = np.asarray(traj.get_STM_sequence(epoch=start, idx_leg=i + 1), float)
+                return start, jump @ dx_next
+
+            def _cross_backward(i, t_ref, dx):
+                # leg i at t_ref -> leg i - 1 at its end, before the event
+                start = float(legs[i][0])
+                jump = np.asarray(traj.get_STM_sequence(epoch=start, idx_leg=i), float)
+                before_event = np.linalg.solve(jump, _on_leg(i, start, t_ref, dx))
+                if i - 1 < min(len(node_deviations), len(node_covariances)):
+                    # States the earlier leg drops at the node are recovered
+                    # from its forward solution there
+                    at_node, _ = self.filter._map_back_across_node(
+                        i, before_event, None, node_deviations[i - 1], node_covariances[i - 1],
+                        node_informations[i - 1] if i - 1 < len(node_informations) else None)
+                else:
+                    at_node = self.filter._map_deviation_definition_node(
+                        i, before_event, flag_forward=False)
+                return float(legs[i - 1][-1]), np.asarray(at_node, float).ravel()
+
+        # The selected update (or the prior, index -1) carried into the target
+        # leg across each node in between, shared by the requests selecting it
+        crossed = {}
+        def _reference_in_leg(index, leg):
+            if (index, leg) not in crossed:
+                if index < 0:
+                    t_ref = (float(apriori_epoch) if apriori_epoch is not None else
+                             float(legs[0][0]) if sequence else
+                             float(np.asarray(self._reference_model().epoch.et).ravel()[0]))
+                else:
+                    t_ref = float(t_hist[index])
+                i = self._leg_index_for_epoch(t_ref) if sequence else None
+                if sequence and i is None:
+                    i = 0
+                if index < 0:
+                    dx = apriori_deviation
+                    if dx is None:
+                        dx = getattr(self.filter, "initial_deviation", None)
+                    if dx is None:
+                        dx = getattr(getattr(self.filter, "settings", None), "initial_deviation", None)
+                    dx = (np.zeros(self._reference_model(i).size) if dx is None
+                          else np.asarray(dx, float).ravel())
+                else:
+                    dx = deviations[index]
+                    if sequence:
+                        dx = dx[:self._reference_model(i).size]  # storage pads shorter definitions
+                while sequence and i < leg:
+                    t_ref, dx = _cross_forward(i, t_ref, dx)
+                    i += 1
+                while sequence and i > leg:
+                    t_ref, dx = _cross_backward(i, t_ref, dx)
+                    i -= 1
+                crossed[(index, leg)] = (t_ref, dx)
+            return crossed[(index, leg)]
 
         # Group by leg so local STMs are never mixed across a definition change.
         groups = {}
         for t in t_req:
             leg = self._leg_index_for_epoch(t) if sequence else None
             if sequence and leg is None:
-                first = float(np.asarray(self.filter.legs_epochs[0]).ravel()[0])
-                if t > first:
+                if t > legs[0][0]:
                     raise ValueError(f"Epoch {t} lies in a gap between sequence legs.")
                 leg = 0
-            index = (len(t_hist) - 1 if (not sequence and (use_all_data or
-                     (legacy_reference and t >= t_hist[0]))) else
+            final = use_all_data or (legacy_reference and (
+                not all_data_rows if sequence else t >= t_hist[0]))
+            index = (len(t_hist) - 1 if final else
                      int(np.searchsorted(t_hist, t - lookback_s, side="right")) - 1)
             if index < 0 and (smoothing or legacy_reference):
                 index = 0
-            model = self._reference_model(leg)
-            if index < 0:
-                if sequence:
-                    raise ValueError("No state update in this sequence leg at the requested cutoff.")
-                base_t = (float(np.asarray(model.epoch.et).ravel()[0])
-                          if apriori_epoch is None else float(apriori_epoch))
-                prior = apriori_deviation
-                if prior is None:
-                    prior = getattr(self.filter, "initial_deviation", None)
-                if prior is None:
-                    prior = getattr(getattr(self.filter, "settings", None), "initial_deviation", None)
-                dx = np.zeros(model.size) if prior is None else np.asarray(prior, float).ravel()
-            else:
-                base_t, dx = float(t_hist[index]), deviations[index]
-                if sequence:
-                    if self._leg_index_for_epoch(base_t) != leg:
-                        raise ValueError("State reference and target belong to different sequence legs.")
-                    dx = dx[:model.size]  # sequence storage pads shorter definitions
+            base_t, dx = _reference_in_leg(index, leg)
             if not np.isfinite(base_t) or not np.isfinite(dx).all():
                 raise ValueError("State reference epoch and deviation must be finite.")
             groups.setdefault(leg, []).append((float(t), base_t, dx))
@@ -1979,10 +2685,7 @@ class SolutionOD:
                             stms[t] = np.asarray(value, float)
                 nominal = {t: self._nominal_state(t, leg) for t, _, _ in requests}
             except ValueError as error:
-                message = str(error).lower()
-                # Sequence STM lookups say "(no extrapolation)" off the leg grid.
-                if not any(key in message for key in
-                           ("interpolation error", "cannot extrapolate", "no extrapolation")):
+                if not _off_grid(error):
                     raise
                 # Rebuild *both* numerator and denominator on one reference.
                 stms, nominal = self._integrate_reference(needed, leg)
@@ -1990,6 +2693,874 @@ class SolutionOD:
                 mapped = dx if t == base_t else stms[t] @ np.linalg.solve(stms[base_t], dx)
                 result[t] = self._correct_state(nominal[t], mapped)
         return [result[float(t)] for t in t_req]
+
+    def trajectory(self, epochs: EpochArray = None, use_smoothed: bool = True) -> Trajectory:
+        """
+        The post-fit trajectory, as an in-memory :class:`~scarabaeus.Trajectory`.
+
+        Each sample is :meth:`propagate_state` there, with its default
+        reference: the deviation mapped with the STMs and added to the
+        reference nominal, outside the arc along the reference extended by
+        integration. Parameters follow the trajectory rule (see
+        :class:`~scarabaeus.ParameterHistory`): a static parameter has one
+        value per leg, the latest estimate among the samples; a dynamic one a
+        value at each epoch.
+
+        This is not the filter's estimate history (see
+        :meth:`estimate_history`). For a continuous arc every sample inside
+        and after the arc maps the final update; in a sequence each epoch is
+        mapped from the last update at or before it on its leg.
+
+        Parameters
+        ----------
+        epochs : :class:`~scarabaeus.EpochArray`, optional
+            Where to sample; sorted and deduplicated. Defaults to the reference
+            trajectory's own epochs (each leg's, for a sequence). For a
+            sequence, given epochs are split among the legs covering them; a
+            burn node is sampled in both legs (before and after the burn), and
+            epochs before the first leg or after the last go to that leg.
+        use_smoothed : bool, optional
+            Use the smoothed deviations when there are any. Defaults to ``True``.
+
+        Returns
+        -------
+        :class:`~scarabaeus.Trajectory`
+            In memory, with no SPK and no STMs. :meth:`Trajectory.get_states`
+            (at its own samples), :meth:`Trajectory.parameter_history`,
+            :meth:`Trajectory.to` and subtraction work on it. Writing it with
+            :meth:`Trajectory.write_to_spk` gives an SPK for the same body as
+            the reference trajectory, which then shadows the reference in the
+            SPICE pool.
+
+        Raises
+        ------
+        ValueError
+            If the filter has no trajectory or no deviation history, or a leg
+            of a sequence gets no epochs.
+        """
+        ref = self._reference_trajectory
+        if ref is None:
+            raise ValueError("Filter has no trajectory attached.")
+        degree = getattr(ref, "_degree_poly", 3)
+
+        def _states(ets):
+            return self.propagate_state(EpochArray(ets, sys="TDB"), use_smoothed=use_smoothed)
+
+        # Single arc: sample propagate_state at the requested (or reference)
+        # epochs and stack the samples into one history
+        if not getattr(self.filter, "flag_sequence", False):
+            ets = (
+                np.asarray(ref.epoch.et, dtype=float).ravel()
+                if epochs is None
+                else np.asarray(epochs.to(sys="TDB").et, dtype=float).ravel()
+            )
+            ets = np.unique(ets)
+            stacked = self._stack_states(_states(ets), ets)
+            # The reference trajectory's own body is this one's too
+            return Trajectory(state_array=stacked, degree_poly=degree,
+                              body=Trajectory._propagated_body(stacked, getattr(ref, "body", None)))
+
+        # Sequence: each leg's [start, end] span, used to split epochs among legs
+        legs_epochs = self.filter.legs_epochs
+        bounds = [
+            (float(np.min(leg)), float(np.max(leg)))
+            for leg in (np.atleast_1d(np.asarray(leg, dtype=float)) for leg in legs_epochs)
+        ]
+        if epochs is None:
+            # Default sampling: the reference trajectory's own per-leg epochs,
+            # or the filter's leg epochs when the reference is a single leg
+            if ref._is_multi_leg():
+                leg_ets = [np.asarray(leg["epoch_leg"].et, dtype=float) for leg in ref._legs]
+            else:
+                leg_ets = [np.atleast_1d(np.asarray(leg, dtype=float)) for leg in legs_epochs]
+        else:
+            # Give each leg the epochs inside its span (a shared burn node
+            # lands in both); epochs outside all legs go to the first or last
+            ets = np.unique(np.asarray(epochs.to(sys="TDB").et, dtype=float).ravel())
+            leg_ets = []
+            for i, (t0, t1) in enumerate(bounds):
+                keep = (ets >= t0 - 1e-9) & (ets <= t1 + 1e-9)
+                if i == 0:
+                    keep |= ets < t0
+                if i == len(bounds) - 1:
+                    keep |= ets > t1
+                leg_ets.append(ets[keep])
+        leg_states = []
+        for i, ets in enumerate(leg_ets):
+            if ets.size == 0:
+                raise ValueError(f"No epochs fall on leg {i}; each leg needs at least one.")
+            # propagate_state gives a node to the later leg (after the burn);
+            # this leg's own end node is its state before the burn
+            last = i == len(leg_ets) - 1
+            at_end = np.zeros(ets.size, bool) if last else ets >= bounds[i][1] - 1e-9
+            states = dict(zip(ets[~at_end], _states(ets[~at_end]))) if np.any(~at_end) else {}
+            for t in ets[at_end]:
+                states[t] = self._state_on_leg(float(t), i, use_smoothed)
+            # Back in epoch order, one stacked history per leg
+            leg_states.append(self._stack_states([states[t] for t in ets], ets))
+        # Each leg's own body is the reference's on that leg
+        bodies = ([leg["body"] for leg in ref._legs]
+                  if ref._is_multi_leg() and len(ref._legs) == len(leg_states) else None)
+        return Trajectory.from_leg_states(leg_states, degree_poly=degree, bodies=bodies)
+
+    def _state_on_leg(self, t: float, leg: int, use_smoothed: bool = True) -> StateArray:
+        """
+        The post-fit state at ``t`` on sequence leg ``leg``, from that leg's
+        last update at or before ``t``.
+
+        :meth:`propagate_state` with the same mapping, but held to one leg: at
+        a burn node, which belongs to the later leg, it gives the earlier leg's
+        state, before the burn.
+
+        Parameters
+        ----------
+        t : float
+            Epoch, TDB seconds past J2000, within the leg.
+        leg : int
+            Index of the sequence leg.
+        use_smoothed : bool, optional
+            Use the smoothed deviations when there are any. Defaults to ``True``.
+
+        Returns
+        -------
+        StateArray
+            The state in the leg's definition.
+
+        Raises
+        ------
+        ValueError
+            If the leg has no update at or before ``t``.
+        """
+        t_hist, deviations, _ = self._deviation_history(use_smoothed)
+        start, end = (float(v) for v in np.asarray(self.filter.legs_epochs[leg], float).ravel()[[0, -1]])
+        # Updates on this leg at or before t; the end node belongs to the next
+        # leg, so it counts here only for the last leg
+        last = leg == len(self.filter.legs_epochs) - 1
+        on_leg = (t_hist >= start - 1e-9) & (t_hist <= t + 1e-9)
+        on_leg &= (t_hist <= end + 1e-9) if last else (t_hist < end - 1e-9)
+        rows = np.flatnonzero(on_leg)
+        if rows.size == 0:
+            raise ValueError(f"Leg {leg} has no update at or before {t}.")
+        # Latest of those updates, trimmed of any padding past this leg's state
+        base_t = float(t_hist[rows[-1]])
+        model = self._reference_model(leg)
+        dx = deviations[rows[-1]][: model.size]
+        # Map it to t with the leg's STMs: Phi(t) Phi(base_t)^-1 dx
+        traj = self._reference_trajectory
+        if t == base_t:
+            mapped = dx
+        else:
+            stm_t = np.asarray(traj.get_STM_sequence(epoch=t, idx_leg=leg), float)
+            stm_base = np.asarray(traj.get_STM_sequence(epoch=base_t, idx_leg=leg), float)
+            mapped = stm_t @ np.linalg.solve(stm_base, dx)
+        return self._correct_state(self._nominal_state(t, leg), mapped)
+
+    @staticmethod
+    def _stack_states(states: List[StateArray], ets) -> StateArray:
+        """
+        Single-epoch states (one layout) as one history over ``ets``.
+
+        Laid out as a propagator lays out its output: a static component
+        holds one value, every other one a row per epoch. A static
+        parameter's value is the last state's: the latest estimate among the
+        samples. Every sample agrees when they all come from one estimate
+        (the STM carries a static parameter unchanged): a batch or smoothed
+        fit, or a single arc inside the measurement span. They can differ
+        where samples come from other deviation rows: before the arc an
+        unsmoothed sequential filter starts from its first update, and an
+        unsmoothed sequence maps each epoch from its own leg's rows. The last
+        sample is mapped from the latest of those rows.
+        """
+        # The first state sets the layout, units and frames; every other state
+        # must match it component by component
+        first = states[0]
+        last = states[-1]
+        components = []
+        for j, (name, size, est_type, dyn_type, body, value) in enumerate(first.state):
+            if dyn_type == "static":
+                # Static: one value, taken from the last (latest-estimate) state
+                final = last.state[j]
+                if final[0] != name:
+                    raise ValueError(
+                        f"Post-fit states change layout: '{final[0]}' where '{name}' was."
+                    )
+                # In the first state's units
+                q = final[5].quantity
+                if q.units is not None and value.quantity.units is not None:
+                    q = q.convert_to(value.quantity.units)
+                values = np.asarray(q.values, dtype=float).ravel()[:size]
+            else:
+                # Everything else: one row per epoch, each in the first state's units
+                rows = []
+                for state in states:
+                    other = state.state[j]
+                    if other[0] != name:
+                        raise ValueError(
+                            f"Post-fit states change layout: '{other[0]}' where '{name}' was."
+                        )
+                    q = other[5].quantity
+                    if q.units is not None and value.quantity.units is not None:
+                        q = q.convert_to(value.quantity.units)
+                    rows.append(np.asarray(q.values, dtype=float).ravel()[:size])
+                values = np.vstack(rows)
+            # Rewrap with the first state's units and frame
+            components.append((
+                name, size, est_type, dyn_type, body,
+                ArrayWFrame(ArrayWUnits(values, value.quantity.units), value.frame),
+            ))
+        return StateArray(
+            epoch=EpochArray(np.asarray(ets, dtype=float), sys="TDB"),
+            origin=first.origin,
+            state=StateDefinition.from_components(components),
+        )
+
+    def estimate_history(self, smoothed: bool = False) -> EstimateHistory:
+        """
+        The filter's estimate after each update, with its sigmas.
+
+        One row per row of the deviation history (measurement epochs, and
+        event nodes for a sequence): every state component's estimate, the
+        reference nominal plus that row's deviation, and its one-sigma
+        uncertainty from that row's covariance, keyed by ``(name, owner)``.
+        See :class:`~scarabaeus.EstimateHistory` for what a row means for each filter;
+        :meth:`trajectory` gives the post-fit trajectory instead.
+
+        Parameters
+        ----------
+        smoothed : bool, optional
+            The smoothed rows instead of the filtered ones. Defaults to ``False``.
+
+        Returns
+        -------
+        :class:`~scarabaeus.EstimateHistory`
+            Values, sigmas and the full covariance of each row. Sigmas and
+            covariance are absent when no covariance history was stored, or
+            when it is on a different grid from the deviations.
+
+        Raises
+        ------
+        ValueError
+            If there is no deviation history (covariance analysis, or not
+            stored), ``smoothed`` is asked for and there is none, or the
+            deviation rows match neither the timeline nor the measurement
+            epochs.
+        """
+        # Pick the filtered or smoothed deviation and covariance histories
+        if smoothed:
+            dev_source, cov_source = self.deviation_smooth, self.covariance_smooth
+            if dev_source is None:
+                raise ValueError("This solution has no smoothed deviations.")
+        else:
+            dev_source, cov_source = self.deviation_est, self.covariance_est
+            if dev_source is None:
+                raise ValueError("No state deviation history available.")
+        dev_source = np.atleast_2d(np.asarray(dev_source, dtype=float).reshape(len(dev_source), -1))
+        n_rows = dev_source.shape[0]
+        if cov_source is not None and len(cov_source) != n_rows:
+            cov_source = None  # on another grid; no sigmas rather than wrong ones
+
+        # Epoch of each row: the timeline (which includes sequence event nodes)
+        # if it matches, otherwise the measurement epochs
+        timeline = self._timeline_epochs()
+        if timeline is None or len(timeline) != n_rows:
+            timeline = np.asarray(self.timestamps, dtype=float).ravel()
+        if len(timeline) != n_rows:
+            raise ValueError(
+                f"The deviation history has {n_rows} rows, but neither the timeline nor "
+                f"the measurement epochs ({len(timeline)}) match it."
+            )
+        flag_seq = getattr(self.filter, "flag_sequence", False)
+
+        # Every component seen on any row, in order of appearance, one slot each:
+        # [name, owner, estimation, units, frame, size, {row: (value, sigma)}]
+        table, legs, row_covs = [], [], []
+        # A single arc has one layout on every row: its estimates come in one batch
+        batch = self._estimated_rows(timeline, dev_source)
+        slot_index = []  # the batch's component j fills slot slot_index[j] on every row
+        for k in range(n_rows):
+            # This row's estimate (nominal plus deviation) on its own leg's layout
+            t_k = float(timeline[k])
+            if batch is not None:
+                legs.append(-1)
+                entries = batch[0]
+                row_values = [v[k] for v in batch[1]]
+            else:
+                idx_leg = self._leg_index_for_epoch(t_k) if flag_seq else None
+                legs.append(-1 if idx_leg is None else idx_leg)
+                state = self._estimated_state_at(t_k, dev_source[k], idx_leg)
+                entries = list(state.state)
+                row_values = [np.asarray(e[5].quantity.values, dtype=float).ravel()[: e[1]] for e in entries]
+            # Its covariance in state order, and the sigmas from its diagonal
+            sigma_k = cov_k = None
+            if cov_source is not None:
+                cov_k = self._state_order_covariance(
+                    self._full_history_covariance(cov_source, k, smoothed), entries
+                )
+                sigma_k = np.sqrt(np.clip(np.diag(cov_k), 0.0, None))
+            row = 0
+            placed = []  # (slot index, size, unit factor) of this row's components
+            for j, (name, size, est_type, dyn_type, owner, value) in enumerate(entries):
+                # Find this component's slot by (name, owner), or open a new one
+                if batch is not None and k > 0:
+                    slot = table[slot_index[j]]
+                else:
+                    slot = next(
+                        (e for e in table if e[0] == name and self._owner_key_match(e[1], owner)),
+                        None,
+                    )
+                    if slot is None:
+                        slot = [name, owner, est_type, value.quantity.units, value.frame, size, {}, dyn_type]
+                        table.append(slot)
+                    if batch is not None:
+                        slot_index.append(table.index(slot))
+                q = value.quantity
+                vals = row_values[j]
+                sig = None if sigma_k is None else sigma_k[row : row + size]
+                # Convert to the slot's units (set by the first row that had it);
+                # the factor is kept to scale the covariance the same way
+                factor = 1.0
+                if q.units is not None and slot[3] is not None and q.units != slot[3]:
+                    factor = float(np.asarray(ArrayWUnits(1.0, q.units).convert_to(slot[3]).values).ravel()[0])
+                    vals = vals * factor
+                    sig = None if sig is None else sig * factor
+                slot[6][k] = (vals, sig)
+                placed.append((table.index(slot), size, factor))
+                row += size
+            row_covs.append((cov_k, placed))
+
+        # One (n_rows, size) array per slot; NaN on rows that lack the component
+        entries = []
+        for name, owner, est_type, units, frame, size, by_row, dyn_type in table:
+            values = np.full((n_rows, size), np.nan)
+            sigmas = None if cov_source is None else np.full((n_rows, size), np.nan)
+            for k, (vals, sig) in by_row.items():
+                values[k] = vals
+                if sigmas is not None and sig is not None:
+                    sigmas[k] = sig
+            value = ArrayWUnits(values, units)
+            if frame is not None:
+                value = ArrayWFrame(value, frame)
+            entries.append((
+                name, owner, est_type, value,
+                None if sigmas is None else ArrayWUnits(sigmas, units), dyn_type,
+            ))
+        # Full covariance per row in the history's component order and units;
+        # NaN for components a row does not carry
+        covariance = None
+        if cov_source is not None:
+            offsets = np.concatenate([[0], np.cumsum([e[5] for e in table])]).astype(int)
+            n_tab = int(offsets[-1])
+            covariance = np.full((n_rows, n_tab, n_tab), np.nan)
+            for k, (cov_k, placed) in enumerate(row_covs):
+                # Scatter the row's covariance into its slots' indices, scaled
+                # by the same unit factors as the values
+                idx = np.concatenate([offsets[i] + np.arange(size) for i, size, _ in placed])
+                f = np.concatenate([np.full(size, factor) for _, size, factor in placed])
+                covariance[k][np.ix_(idx, idx)] = cov_k * np.outer(f, f)
+        return EstimateHistory(
+            EpochArray(np.asarray(timeline, dtype=float), sys="TDB"),
+            entries,
+            legs=legs if flag_seq else None,
+            smoothed=smoothed,
+            covariance=covariance,
+        )
+
+    @staticmethod
+    def _owner_key_match(a, b) -> bool:
+        """Whether two owner objects are the same body, station or spacecraft."""
+        from scarabaeus.environment.ParameterHistory import ParameterHistory
+
+        return ParameterHistory._same_owner(a, b)
+
+    def _state_order_covariance(self, P, entries) -> np.ndarray:
+        """
+        The covariance of every component of ``entries``, in state order, from
+        a stored covariance.
+
+        The filters store a full covariance in state order, the considered
+        components wherever the state puts them (FilterOD._joint_covariance,
+        FilterOD._no_consider_covariance). A covariance larger than the state
+        (padded sequence legs) is trimmed. A covariance over the estimated
+        partition only leaves NaN for the considered components.
+        """
+        P = np.atleast_2d(np.asarray(P, dtype=float))
+        sizes = [int(e[1]) for e in entries]
+        considered = np.concatenate([
+            np.full(n, e[2] == "considered") for n, e in zip(sizes, entries)
+        ]) if entries else np.zeros(0, bool)
+        n_full = int(sum(sizes))
+        n = P.shape[0]
+        # Padded past this leg's state: trim
+        if n > n_full:
+            return P[:n_full, :n_full].copy()
+        # Estimated partition only: NaN for the considered rows and columns
+        if n == int((~considered).sum()) and n < n_full:
+            out = np.full((n_full, n_full), np.nan)
+            out[np.ix_(~considered, ~considered)] = P
+            return out
+        # Any other size cannot be placed; all NaN rather than a wrong guess
+        if n != n_full:
+            return np.full((n_full, n_full), np.nan)
+        return P.copy()
+
+    def _pin_reference(self) -> None:
+        """
+        Keep the reference this solution was formed on, before the filter
+        replaces it.
+
+        :meth:`FilterOD._reinitialize <scarabaeus.FilterOD._reinitialize>`
+        calls it on the solutions formed since the filter last re-linearized,
+        before it re-propagates: the filter then holds a new trajectory, a new
+        initial state and new sequence leg models, and SPICE answers for the
+        same bodies from the new SPK. The solution keeps the objects it was
+        formed on (the trajectory, with its STMs and its in-memory samples, the
+        initial state and the leg models), and the reference value of every
+        component at its own epochs (its timeline and measurement epochs, and
+        each sequence leg's ends), read now, while SPICE still answers from its
+        kernel. Pinning a solution again keeps what it kept first.
+
+        An epoch the reference cannot answer is not kept; asking for it later
+        raises :class:`ReferenceSupersededError`, from the error reading it
+        gave.
+        """
+        if getattr(self, "_pinned", None) is not None:
+            return
+        filt = self.filter
+        trajectory = getattr(filt, "trajectory", None)
+        if trajectory is None:
+            return
+        propagator = getattr(filt, "propagator", None)
+        sequence = getattr(filt, "flag_sequence", False)
+        x_ref = getattr(propagator, "_x_ref0", None)
+        pinned = {
+            "trajectory": trajectory,
+            "state": getattr(propagator, "full_state_vector", None),
+            "legs_model": list(getattr(filt, "legs_model", None) or []) if sequence else None,
+            "x_ref0": None if x_ref is None else np.array(x_ref, dtype=float),
+            "delta0_total": None if (applied := getattr(filt, "_delta0_total", None)) is None
+                            else np.array(applied, dtype=float),
+            "propagated": getattr(propagator, "propagated_state_array", None),
+            "STM": getattr(propagator, "STM", None),
+            "values": {},
+        }
+
+        # The solution's own epochs, by the leg the reference answers them on
+        times = [np.asarray(t, dtype=float).ravel()
+                 for t in (self._timeline_epochs(), self.timestamps) if t is not None]
+        ts = np.unique(np.concatenate(times)) if times else np.zeros(0)
+        ts = ts[np.isfinite(ts)]
+        groups = {}
+        if sequence and trajectory._is_multi_leg():
+            spans = [np.asarray(s, dtype=float).ravel() for s in getattr(filt, "legs_epochs", None) or []]
+            for i, span in enumerate(spans):
+                if span.size == 0:
+                    continue
+                # The last leg also answers past its end, as _leg_index_for_epoch has it
+                end = np.inf if i == len(spans) - 1 else span[-1]
+                inside = ts[(ts >= span[0]) & (ts <= end)]
+                groups[i] = np.unique(np.r_[inside, span[0], span[-1]])
+        else:
+            groups[None] = ts
+
+        for leg, epochs in groups.items():
+            if epochs.size == 0:
+                continue
+            template = self._state_template(leg, epochs[0])
+            if template is None:
+                continue
+            entries = list(template.state)
+            answered, values, errors = self._read_reference(epochs, entries, leg)
+            pinned["values"][leg] = {
+                "layout": self._layout_key(entries),
+                "epochs": epochs[answered],
+                "values": values,
+                "error": errors[0] if errors else None,
+            }
+        self._pinned = pinned
+
+    def _read_reference(self, epochs, entries, leg):
+        """
+        :meth:`_reference_values` at ``epochs``, skipping those the reference
+        cannot answer.
+
+        The epochs are read at once; if that fails, one at a time, so that
+        an epoch outside the reference (an SPK's coverage, a leg's span) costs
+        only its own value.
+
+        Parameters
+        ----------
+        epochs : array_like
+            TDB seconds past J2000, shape (N,).
+        entries : list
+            The components, as :meth:`_reference_values` takes them.
+        leg : int or None
+            The sequence leg, as :meth:`_reference_values` takes it.
+
+        Returns
+        -------
+        answered : numpy.ndarray of bool, shape (N,)
+            Which epochs were read.
+        values : list of numpy.ndarray or None
+            One (M, size) array per entry, at the M epochs read, in order;
+            ``None`` when none was.
+        errors : list of Exception
+            The error of each epoch that was not read.
+        """
+        epochs = np.atleast_1d(np.asarray(epochs, dtype=float)).ravel()
+        try:
+            values = self._reference_values(epochs, entries, leg)
+            return np.ones(epochs.size, dtype=bool), [np.array(v, dtype=float) for v in values], []
+        except Exception:  # noqa: BLE001 — retried epoch by epoch below
+            pass
+        answered, rows, errors = np.zeros(epochs.size, dtype=bool), [], []
+        for k, t in enumerate(epochs):
+            try:
+                rows.append(self._reference_values([t], entries, leg))
+                answered[k] = True
+            except Exception as error:  # noqa: BLE001 — the caller reports it
+                errors.append(error)
+        if not rows:
+            return answered, None, errors
+        values = [np.concatenate([np.asarray(row[j], dtype=float) for row in rows])
+                  for j in range(len(entries))]
+        return answered, values, errors
+
+    @staticmethod
+    def _layout_key(entries) -> list:
+        """The layout of a state's components, as the values kept for it are
+        matched: name, size and owner (SPICE id and name) of each."""
+        key = []
+        for entry in entries:
+            owner = entry[4]
+            name = owner if isinstance(owner, str) else getattr(owner, "name", None)
+            key.append((entry[0], int(entry[1]), getattr(owner, "spice_id", None), name))
+        return key
+
+    def _pinned_reference_values(self, ts, entries, idx_leg=None) -> list:
+        """
+        :meth:`_reference_values` from what :meth:`_pin_reference` kept.
+
+        Raises
+        ------
+        ReferenceSupersededError
+            If an epoch was not kept, or ``entries`` is not the layout kept.
+        """
+        pinned = self._pinned
+        trajectory = pinned["trajectory"]
+        ts = np.atleast_1d(np.asarray(ts, dtype=float)).ravel()
+        leg = None
+        if trajectory._is_multi_leg():
+            leg = trajectory._leg_index(float(ts[0])) if idx_leg is None else idx_leg
+        kept = pinned["values"].get(leg)
+
+        def superseded(why):
+            error = kept.get("error") if kept else None
+            raise SolutionOD.ReferenceSupersededError(
+                f"A later iteration replaced the reference this solution was "
+                f"formed on, which it kept only at its own epochs; {why}. "
+                "propagate_state gives its state at any epoch."
+            ) from error
+
+        if kept is None or kept["values"] is None:
+            superseded("none were kept" + ("" if leg is None else f" on leg {leg}"))
+        if self._layout_key(entries) != kept["layout"]:
+            superseded("the components asked for are not those of its state")
+        epochs = kept["epochs"]
+        if epochs.size == 1:
+            index = np.zeros(ts.size, dtype=int)
+        else:
+            right = np.clip(np.searchsorted(epochs, ts), 1, epochs.size - 1)
+            index = np.where(np.abs(ts - epochs[right - 1]) <= np.abs(epochs[right] - ts),
+                             right - 1, right)
+        missing = np.abs(epochs[index] - ts) > 1e-6
+        if missing.any():
+            superseded(f"epoch {float(ts[missing][0])} is not one of them")
+        return [values[index] for values in kept["values"]]
+
+    def _reference_values(self, ts, entries, idx_leg=None) -> list:
+        """
+        The reference nominal of every component of ``entries`` at ``ts``.
+
+        Every component is matched by its owner, wherever it sits in the
+        state. Each body's position and velocity are that body's on the
+        reference trajectory (a second propagated body included), read at
+        ``ts``. A parameter is read, at ``ts``, from the parameters the
+        trajectory of its owner carries (:meth:`Trajectory._body_parameter_history
+        <scarabaeus.Trajectory._body_parameter_history>`), or, for an owner
+        that is not propagated (a station's range bias), from those of the
+        body that carries it. A component no trajectory carries keeps its
+        value in ``entries``, the same at every epoch.
+
+        Parameters
+        ----------
+        ts : array_like
+            Epochs, TDB seconds past J2000, shape (N,).
+        entries : list
+            The state's components, ``(name, size, estimation, dynamics,
+            owner, value)``, as :meth:`_state_template` gives them.
+        idx_leg : int, optional
+            The leg every epoch is read on, for a sequence; found from the
+            first epoch when omitted.
+
+        Returns
+        -------
+        list of numpy.ndarray
+            One (N, size) array per entry, in its units.
+
+        Raises
+        ------
+        Trajectory.BodyNotPropagatedError
+            If a body of the state is not propagated by the reference
+            trajectory (on that leg).
+        ReferenceSupersededError
+            If a later iteration replaced the reference this solution was
+            formed on, and it did not keep its values at ``ts``
+            (:meth:`_pin_reference`).
+        """
+        if getattr(self, "_pinned", None) is not None:
+            return self._pinned_reference_values(ts, entries, idx_leg)
+        trajectory = self._reference_trajectory
+        ts = np.atleast_1d(np.asarray(ts, dtype=float)).ravel()
+        n = ts.size
+        # The leg, frame and origin the reference is read on, as Trajectory.get_state reads it
+        multi = trajectory._is_multi_leg()
+        leg = idx_leg
+        if multi:
+            leg = trajectory._leg_index(float(ts[0])) if idx_leg is None else idx_leg
+            frame, origin = trajectory._legs[leg]["frame"], trajectory._legs[leg]["origin"]
+        else:
+            frame, origin = trajectory.ref_frame, trajectory.origin
+        own_id = getattr(trajectory._legs[leg]["body"] if multi else trajectory.body, "spice_id", None)
+
+        # Position and velocity of each body, read once per body; parameters of
+        # each trajectory, evaluated once at ts
+        posvel, at_ts = {}, {}
+
+        def states_of(owner):
+            sid = getattr(owner, "spice_id", None)
+            if sid not in posvel:
+                posvel[sid] = trajectory._reference_posvel(
+                    ts, frame, origin, idx_leg, idx_leg, body=None if sid == own_id else owner
+                )
+            return posvel[sid]
+
+        def parameters_of(sid):
+            if sid not in at_ts:
+                if sid == own_id:
+                    history = (trajectory.parameter_history(idx_leg)
+                               if multi or idx_leg in (None, 0) else None)
+                else:
+                    history = trajectory._body_parameter_history(sid, leg if multi else None)
+                at_ts[sid] = (history.at(ts, degree=trajectory._degree_poly)
+                              if history is not None and len(history) else None)
+            return at_ts[sid]
+
+        km, kms = SpiceManager._spc_pos_units, SpiceManager._spc_vel_units
+        holders = [b.spice_id for b in trajectory.bodies()]
+        values = []
+        for name, size, _, _, owner, value in entries:
+            size = int(size)
+            units = value.quantity.units
+            sid = getattr(owner, "spice_id", None)
+            if name in ("position", "velocity"):
+                # The owner's position or velocity, km or km/s, in the template's units
+                col = slice(0, 3) if name == "position" else slice(3, 6)
+                base = states_of(owner)[:, col]
+                native = km if name == "position" else kms
+                if units is not None and units != native:
+                    base = np.asarray(ArrayWUnits(base, native).convert_to(units).values, dtype=float)
+                values.append(np.asarray(base, dtype=float)[:, :size])
+                continue
+            # A parameter: its owner's trajectory, else the one that carries it
+            # (an owner that is not propagated goes with the first propagated
+            # body; a station is never propagated, whatever its SPICE id)
+            base = None
+            own = [sid] if sid in holders and not isinstance(owner, GroundStation) else []
+            for holder in dict.fromkeys(own + [own_id] + holders):
+                parameters = parameters_of(holder)
+                if parameters is not None and (name, owner) in parameters:
+                    dynamic = parameters._entry((name, owner))[2] == "dynamic"
+                    ref_value = parameters[name, owner]
+                    ref_value = getattr(ref_value, "quantity", ref_value)
+                    if units is not None and ref_value.units is not None:
+                        ref_value = ref_value.convert_to(units)
+                    base = np.asarray(ref_value.values, dtype=float)
+                    base = (base.reshape(n, -1)[:, :size] if dynamic
+                            else np.broadcast_to(base.ravel()[:size], (n, size)))
+                    break
+            # Neither: the template's value, the same at every epoch
+            if base is None:
+                base = np.broadcast_to(np.asarray(value.quantity.values, dtype=float).ravel()[:size], (n, size))
+            values.append(np.asarray(base, dtype=float))
+        return values
+
+    def _estimated_state_at(self, t: float, dev, idx_leg=None) -> StateArray:
+        """
+        The post-fit state at ``t``: the reference nominal plus ``dev``.
+
+        ``t`` must lie on the reference trajectory; :meth:`propagate_state`
+        gives the post-fit state at any epoch. Each component's nominal is its
+        owner's on the reference trajectory at ``t`` (:meth:`_reference_values`):
+        every propagated body's position and velocity, and the parameters the
+        trajectory carries; any other component keeps the nominal value of
+        :meth:`_state_template`.
+
+        Parameters
+        ----------
+        t : float
+            Epoch, TDB seconds past J2000.
+        dev : array_like
+            State deviation at ``t`` (full state, padded, or the estimated
+            partition only).
+        idx_leg : int, optional
+            Sequence leg ``dev`` belongs to; found from ``t`` when omitted.
+
+        Returns
+        -------
+        StateArray
+            Every component of the filter state, at ``t``.
+        """
+        if idx_leg is None and getattr(self.filter, "flag_sequence", False):
+            idx_leg = self._leg_index_for_epoch(float(t))
+        # The leg's state layout, with nominal values for components the
+        # reference trajectory does not carry
+        template = self._state_template(idx_leg, t)
+        entries = list(template.state)
+        epoch = EpochArray(np.array([float(t)]), sys="TDB")
+
+        # Each component's nominal at t, matched by owner, plus its deviation slice
+        nominal = self._reference_values([float(t)], entries, idx_leg)
+        dev = self._full_deviation(dev, entries)
+        components = []
+        row = 0
+        for entry, base in zip(entries, nominal):
+            name, size, est_type, dyn_type, body, value = entry
+            units = value.quantity.units
+            values = base[0] + dev[row : row + size]
+            row += size
+            components.append((
+                name, size, est_type, dyn_type, body,
+                ArrayWFrame(ArrayWUnits(values, units), value.frame),
+            ))
+        return StateArray(
+            epoch=epoch,
+            origin=template.origin,
+            state=StateDefinition.from_components(components),
+        )
+
+    def _estimated_rows(self, ts, devs):
+        """
+        :meth:`_estimated_state_at` for every row of a single arc at once.
+
+        The reference trajectory is read once for all epochs and the post-fit
+        values are formed with array arithmetic, instead of one trajectory
+        query and one :class:`StateArray` per row. Each epoch is answered on
+        its own and each element formed by the same operation, so the numbers
+        are those of :meth:`_estimated_state_at`; the first row is built both
+        ways and compared, and any difference sends the caller back to the
+        row-by-row path.
+
+        Parameters
+        ----------
+        ts : array_like
+            Epochs, TDB seconds past J2000, shape (N,).
+        devs : numpy.ndarray
+            State deviations, one row per epoch, as :meth:`_estimated_state_at`
+            takes them.
+
+        Returns
+        -------
+        (entries, values) or None
+            ``entries``: the components of the post-fit state (layout, units
+            and frames, as the first row's :class:`StateArray` holds them);
+            ``values``: one (N, size) array per entry. ``None`` for a sequence,
+            or when the batch does not reproduce the first row.
+        """
+        # Sequences keep the row-by-row path
+        if getattr(self.filter, "flag_sequence", False):
+            return None
+        ts = np.asarray(ts, dtype=float).ravel()
+        devs = np.atleast_2d(np.asarray(devs, dtype=float))
+        n = ts.size
+        if n == 0:
+            return None
+        # First row the slow way: its layout is what the batch must match
+        first = self._estimated_state_at(float(ts[0]), devs[0], None)
+        entries = list(first.state)
+        template = list(self._state_template(None, ts[0]).state)
+        if [(e[0], int(e[1]), e[2]) for e in entries] != [(e[0], int(e[1]), e[2]) for e in template]:
+            return None
+
+        # Every component's nominal at every epoch, as _estimated_state_at reads each
+        nominal = self._reference_values(ts, template, None)
+
+        # Full deviations: trimmed, as _full_deviation trims a full or padded one; an
+        # estimated-only one goes row by row through _full_deviation for its zeros
+        total = sum(int(e[1]) for e in template)
+        if devs.shape[1] >= total:
+            dev = devs[:, :total]
+        else:
+            dev = np.stack([self._full_deviation(d, template) for d in devs])
+
+        # Reference value of each component plus its deviation, all rows at once
+        values, row = [], 0
+        for (_, size, _, _, _, _), base in zip(template, nominal):
+            size = int(size)
+            values.append(base + dev[:, row : row + size])
+            row += size
+
+        # The first row both ways: any difference means the batch is not the row-by-row result
+        for entry, v in zip(entries, values):
+            built = np.asarray(entry[5].quantity.values, dtype=float).ravel()[: int(entry[1])]
+            if not np.array_equal(built, v[0]):
+                return None
+        return entries, values
+
+    @staticmethod
+    def _full_deviation(dev, entries) -> np.ndarray:
+        """
+        A deviation over every component of ``entries``.
+
+        A deviation right-padded past the state (sequence legs of different
+        widths are stacked) is trimmed; one over the estimated partition only
+        gets zeros for the considered components.
+        """
+        dev = np.asarray(dev, dtype=float).ravel()
+        sizes = [int(entry[1]) for entry in entries]
+        considered = [entry[2] == "considered" for entry in entries]
+        # Full or padded: trim to the state
+        if dev.size >= sum(sizes):
+            return dev[: sum(sizes)]
+        # Estimated partition only: walk the state, zeros for considered components
+        if dev.size == sum(n for n, c in zip(sizes, considered) if not c):
+            pieces, k = [], 0
+            for n, c in zip(sizes, considered):
+                pieces.append(np.zeros(n) if c else dev[k : k + n])
+                k += 0 if c else n
+            return np.concatenate(pieces)
+        raise ValueError(
+            f"State deviation size ({dev.size}) fits neither the full state "
+            f"({sum(sizes)}) nor its estimated partition."
+        )
+
+    def _state_template(self, idx_leg=None, t=None) -> StateArray:
+        """
+        The filter's state at its epoch, for a single arc or a sequence leg.
+
+        It gives the layout, units, frames and origin of a post-fit state, and
+        the nominal value of every component the reference trajectory does not
+        carry.
+        """
+        # A sequence leg has its own state model; fall back to the propagator's
+        # state when the leg is unknown or has none
+        if getattr(self.filter, "flag_sequence", False):
+            if idx_leg is None and t is not None:
+                idx_leg = self._leg_index_for_epoch(float(t))
+            legs = self._reference_legs
+            if legs and idx_leg is not None and 0 <= idx_leg < len(legs):
+                if isinstance(legs[idx_leg], StateArray):
+                    return legs[idx_leg]
+        return self._reference_initial_state
 
     def propagate_state_covariance(
         self,
@@ -2002,6 +3573,7 @@ class SolutionOD:
         apriori_deviation=None,
         apriori_covariance=None,
         apriori_epoch: Optional[float] = None,
+        original_frames: bool = False,
     ) -> List[tuple]:
         """Map state and covariance using the same data cutoff and smoothing.
 
@@ -2019,12 +3591,12 @@ class SolutionOD:
             t; positive values use data through t-lookback_s.
         use_all_data : bool, optional
             Reconstruct every target from the final update. Defaults to False;
-            cannot be combined with positive lookback. Continuous arcs only.
+            cannot be combined with positive lookback.
         include_consider : bool, optional
             Include consider-augmented covariance when the filter has considered
-            parameters. Defaults to True. Falls back to the estimated-only
-            covariance, with a RuntimeWarning, when no augmented history fits
-            (always the case when smoothing).
+            parameters. Defaults to True. False gives the no-consider
+            covariance, as :meth:`propagate_covariance`, which is also given,
+            with a RuntimeWarning, when no augmented history fits.
         apriori_deviation : array_like, optional
             Prior correction in nominal component units for cutoffs before data.
             Defaults to the filter's initial deviation or zero.
@@ -2035,21 +3607,28 @@ class SolutionOD:
         apriori_epoch : float, optional
             Shared TDB epoch of the prior deviation and covariance. Defaults to
             the nominal initial state epoch.
+        original_frames : bool, optional
+            If True, give the result in the frames and units the filter's
+            state was given in (see :meth:`_in_given_frames`), as
+            ``Propagator(convert_to_original_frame=True)`` gives its states.
+            Defaults to False: the base frame and the units the state is
+            integrated in (km and km/s, and
+            :attr:`~scarabaeus.StateDefinition.MODEL_UNITS`), those of the
+            stored histories.
 
         Returns
         -------
         list of tuple of (StateArray, ndarray)
             One pair per target in request order, retaining duplicates. Each
             covariance has shape (state.size, state.size) and uses its state's
-            component ordering, frames and units.
+            component ordering, frames and units, the given ones with
+            ``original_frames``.
 
         Raises
         ------
         ValueError
             If only one smoothed history is stored, output counts/dimensions
             differ, or either mapper rejects the input/history.
-        NotImplementedError
-            For cutoffs/reconstruction requiring sequence event transition maps.
         numpy.linalg.LinAlgError
             If an STM needed by either mapper is singular.
 
@@ -2058,6 +3637,8 @@ class SolutionOD:
         Both quantities are mapped about the fitted reference. Mapping adds no
         process noise; reconstruction is not a stochastic backward smoother.
         See the individual mappers for prior selection and integration fallback.
+        On a sequence, the legacy state of a sequential filter is its final
+        update, so the covariance is then reconstructed from that update too.
 
         Examples
         --------
@@ -2078,6 +3659,12 @@ class SolutionOD:
         smooth_cov = self.covariance_smooth is not None and len(self.covariance_smooth) > 0
         if use_smoothed and smooth_state != smooth_cov:
             raise ValueError("Both smoothed deviations and covariance are required for a paired mapping.")
+        # A sequential filter's legacy sequence state is its final update;
+        # pair it with that update's covariance, not the leg's filtered one
+        if (lookback_s is None and getattr(self.filter, "flag_sequence", False)
+                and not (use_smoothed and smooth_state)
+                and not getattr(self.filter, "_maps_back_sequence", False)):
+            use_all_data = True
         common = dict(use_smoothed=use_smoothed, lookback_s=lookback_s,
                       use_all_data=use_all_data, apriori_epoch=apriori_epoch)
         states = self.propagate_state(epochs, apriori_deviation=apriori_deviation, **common)
@@ -2089,6 +3676,10 @@ class SolutionOD:
         for state, covariance in zip(states, covariances):
             if covariance.shape != (state.size, state.size):
                 raise ValueError("Mapped state and covariance dimensions differ.")
+        if original_frames:
+            # Each at its epoch as asked for, in that time system
+            return [self._in_given_frames(state, covariance, epoch=epochs.atleast_1d()[k])
+                    for k, (state, covariance) in enumerate(zip(states, covariances))]
         return list(zip(states, covariances))
 
     def state_covariance_to_elements(
@@ -2188,11 +3779,473 @@ class SolutionOD:
             # indices cut this body's block out of a multi-body matrix.
             block = np.asarray(cov, dtype=float)[np.ix_(indices, indices)]
             el, cov_el, _ = OrbitalElements.covariance_to_elements(mu, r, v, block)
-            times[k] = float(np.asarray(state.epoch.times.values).ravel()[0])
+            times[k] = float(np.asarray(state.epoch.et, dtype=float).ravel()[0])
             elements[k] = el
             covariances.append(cov_el)
 
         return times, elements, covariances
+
+    # ------------------------------------------------------------------------
+    # State errors against a truth
+    # ------------------------------------------------------------------------
+
+    #: Axes :meth:`mapped_state_errors` resolves errors in.
+    ERROR_FRAMES = ("LOS", "RTN", "J2000")
+
+    @staticmethod
+    def _error_frame(frame, center):
+        """
+        Center of the rotation, axis labels and a description for a frame name.
+
+        ``"LOS"``: the line of sight from Earth and two axes spanning the plane
+        of sky, built as the RTN axes of the spacecraft's motion relative to
+        Earth (PoS 1 along that motion, PoS 2 normal to it). ``"RTN"``: radial,
+        transverse and normal axes of the orbit about ``center``. ``"J2000"``:
+        no rotation.
+        """
+        if frame == "LOS":
+            return "EARTH", ("LOS", "PoS 1", "PoS 2"), "line of sight (LOS) and plane of sky (PoS) from Earth"
+        if frame == "RTN":
+            return center, ("R", "T", "N"), f"RTN about the {str(center).title()}"
+        if frame == "J2000":
+            return None, ("x", "y", "z"), "J2000 axes"
+        raise ValueError(f"frame must be one of {SolutionOD.ERROR_FRAMES}, got {frame!r}")
+
+    @staticmethod
+    def _truth_states(truth, epochs, frame, origin, body=None) -> np.ndarray:
+        """
+        (N, 6) states of a truth at ``epochs``, km and km/s: a Trajectory, read
+        with its ``get_states``, or a body whose trajectory is in the kernel pool.
+
+        A Trajectory that propagates ``body`` (one of several bodies of a
+        truth state) gives that body's states; any other gives its own body's.
+        """
+        # A Trajectory answers itself, for the body asked for when it holds it;
+        # a body is read from the kernel pool
+        if hasattr(truth, "get_states"):
+            holds = body is not None and hasattr(truth, "propagates") and truth.propagates(body)
+            _, p, v = truth.get_states(epochs, frame=frame, origin=origin, **({"body": body} if holds else {}))
+            return np.hstack([p.quantity.values, v.quantity.values])
+        return np.asarray(scarabaeus.SpiceManager.get_states(truth, epochs, frame, origin).values, dtype=float)
+
+    @staticmethod
+    def _rtn_axes(states) -> np.ndarray:
+        """
+        (N, 3, 3) rotations whose rows are R, T, N of each (N, 6) state: R along
+        the position, N along r × v, T = N × R.
+        """
+        states = np.asarray(states, dtype=float).reshape(-1, 6)
+        r, v = states[:, :3], states[:, 3:]
+        # R along r, N along r x v, T = N x R; rows of each 3x3
+        R = r / np.linalg.norm(r, axis=1, keepdims=True)
+        h = np.cross(r, v)
+        N = h / np.linalg.norm(h, axis=1, keepdims=True)
+        T = np.cross(N, R)
+        return np.stack([R, T, N], axis=1)
+
+    def _error_body(self, body=None):
+        """The body whose errors are taken: ``body``, or the reference trajectory's."""
+        if body is not None:
+            return body
+        ref = self._reference_trajectory
+        return ref._single_body() if ref._is_multi_leg() else ref.body
+
+    def state_errors(self, truth, epochs=None, source: str = "updates", use_smoothed: bool = True,
+                     rtn_about=None, body=None):
+        """
+        Position and velocity errors against a truth, with their one-sigma.
+
+        Two sources, which answer different questions:
+
+        * ``"updates"``: the filter's estimate at each update
+          (:meth:`estimate_history`, smoothed when asked for and available)
+          with that update's own covariance. A consistency check of the
+          filter. ``epochs`` must be update epochs; ``None`` takes every row.
+        * ``"post_fit"``: the post-fit state (:meth:`propagate_state`) with
+          the propagated covariance (:meth:`propagate_covariance`), at any
+          epochs, outside the arc included. ``None`` takes the reference
+          trajectory's epochs.
+
+        The truth is read at the same epochs in the estimate's own frame and
+        about its origin, so the two are compared in the same coordinates.
+
+        Parameters
+        ----------
+        truth : :class:`~scarabaeus.Trajectory`, Body or str
+            The truth: a trajectory, or a body whose trajectory is in the
+            kernel pool.
+        epochs : :class:`~scarabaeus.EpochArray`, optional
+            Epochs to evaluate. Defaults to ``None``, the source's own (see
+            above).
+        source : str, optional
+            ``"updates"`` or ``"post_fit"``. Defaults to ``"updates"``.
+        use_smoothed : bool, optional
+            Use the smoothed estimates and covariances when the solution has
+            them. Defaults to ``True``.
+        rtn_about : Body, str or int, optional
+            A body (or its name or SPICE id, e.g. ``"EARTH"``) whose RTN axes
+            the errors and covariance are rotated into. Defaults to ``None``,
+            no rotation.
+        body : Body, str or int, optional
+            The estimated body whose errors are taken, when the state holds
+            several. Defaults to ``None``, the reference trajectory's body.
+            ``truth`` is that body's truth.
+
+        Returns
+        -------
+        ets : numpy.ndarray
+            (N,) epochs, TDB seconds past J2000.
+        errors : numpy.ndarray
+            (N, 6) estimate minus truth, km and km/s.
+        sigmas : numpy.ndarray
+            (N, 6) one-sigma, km and km/s.
+
+        Raises
+        ------
+        ValueError
+            If ``source`` is neither ``"updates"`` nor ``"post_fit"``, or, for
+            ``"updates"``, the solution has no covariance history.
+
+        Notes
+        -----
+        With ``rtn_about`` the errors and the covariance are rotated, row by
+        row, into the RTN axes of the truth's state relative to that body: R
+        along the position from the body, N along the orbit normal r × v,
+        T = N × R. About the Earth, R is the line of sight from the Earth (what
+        range and Doppler see) and T, N span the plane of the sky. The velocity
+        errors are the inertial velocity errors resolved along R, T, N (the
+        frame's rotation is not removed). The sigmas are those of the rotated
+        covariance.
+        """
+        ets, err, cov = self._state_errors_covariance(truth, epochs, source, use_smoothed, rtn_about, body)
+        return ets, err, np.sqrt(np.clip(np.diagonal(cov, axis1=1, axis2=2), 0.0, None))
+
+    def mapped_state_errors(self, truth, epochs=None, frame: str = "LOS", center="SUN", source: str = "post_fit",
+                            body=None, **mapping) -> dict:
+        """
+        Estimate minus truth and the estimate's covariance, in the axes that
+        say most about a deep-space solution.
+
+        What :meth:`state_errors` gives, resolved along the line of sight from
+        Earth and the plane of sky, or the RTN axes about a body, with the full
+        covariance. The input of :meth:`~scarabaeus.Plotting.plot_consistency`
+        and :meth:`~scarabaeus.Plotting.plot_covariance_shape`: computed once,
+        it feeds several plots.
+
+        Parameters
+        ----------
+        truth : :class:`~scarabaeus.Trajectory`, Body or str
+            The truth: a :class:`~scarabaeus.Trajectory` (a multi-leg one
+            included), or a body whose trajectory is in the kernel pool (a
+            truth SPK, or a reference ephemeris such as the flight
+            reconstruction).
+        epochs : :class:`~scarabaeus.EpochArray`, optional
+            ``source="post_fit"``: any epochs, inside or after the data arc
+            (required). ``"updates"``: update epochs, or ``None`` (default) for
+            every update.
+        frame : {"LOS", "RTN", "J2000"}
+            ``"LOS"`` (default): the line of sight from Earth and the plane of
+            sky, what Earth-based radiometric tracking does and does not
+            measure. ``"RTN"``: the axes of the orbit about ``center``, in
+            which a trajectory error evolves. ``"J2000"``: the estimate's own
+            axes.
+        center : str
+            Center of the orbit for ``frame="RTN"``. Defaults to the Sun.
+        source : {"post_fit", "updates"}
+            ``"post_fit"`` (default): the post-fit state and covariance mapped
+            to ``epochs`` (:meth:`propagate_state_covariance`). ``"updates"``:
+            the filter's estimate and covariance at each update, smoothed when
+            the solution has it (a consistency check of the filter).
+        body : Body, str or int, optional
+            The estimated body, when the state holds several. Defaults to the
+            reference trajectory's body.
+        **mapping
+            ``"post_fit"``: passed to :meth:`propagate_state_covariance`
+            (``use_smoothed``, ``lookback_s``, ``use_all_data``, ...).
+            ``"updates"``: ``use_smoothed`` only.
+
+        Returns
+        -------
+        dict
+            ``t`` (TDB seconds), ``error`` (n, 6), ``covariance`` (n, 6, 6),
+            ``axes`` (labels), ``frame``, ``center``, ``frame_text`` and
+            ``measurement_epochs`` (the solution's timestamps, to mark the
+            tracking periods).
+
+        Raises
+        ------
+        ValueError
+            If ``source`` is unknown, or ``"post_fit"`` has no ``epochs``.
+        TypeError
+            If ``"updates"`` is given a mapping option other than
+            ``use_smoothed``.
+        """
+        # Axes and labels of the frame; LOS is RTN about the Earth
+        center, axes, frame_text = self._error_frame(frame, center)
+        use_smoothed = mapping.pop("use_smoothed", True)
+        # Check the arguments each source takes
+        if source == "updates":
+            if mapping:
+                raise TypeError(f"source='updates' takes use_smoothed only, not {sorted(mapping)}")
+        elif source == "post_fit":
+            if epochs is None:
+                raise ValueError("source='post_fit' needs the epochs to map the solution to")
+        else:
+            raise ValueError(f"source must be 'post_fit' or 'updates', not {source!r}")
+        # Errors and covariance rotated into the frame, plus what the plots label
+        t, error, P = self._state_errors_covariance(truth, epochs, source, use_smoothed, center, body,
+                                                    paired=True, **mapping)
+        return {"t": t, "error": error, "covariance": P, "axes": axes, "frame": frame, "center": center,
+                "frame_text": frame_text, "measurement_epochs": np.asarray(self.timestamps, dtype=float)}
+
+    def _state_errors_covariance(self, truth, epochs, source, use_smoothed, rtn_about, body=None,
+                                 paired=False, **mapping):
+        """
+        :meth:`state_errors` with the full (N, 6, 6) covariance instead of its
+        sigmas.
+
+        ``paired`` maps the post-fit state and covariance together
+        (:meth:`propagate_state_covariance`, with ``mapping``), as
+        :meth:`mapped_state_errors` does; otherwise they are mapped one after
+        the other, as :meth:`state_errors` always has.
+        """
+        # Everything in km and km/s, for the body asked for
+        km, kms = scarabaeus.SpiceManager._spc_pos_units, scarabaeus.SpiceManager._spc_vel_units
+        body = self._error_body(body)
+
+        if source == "updates":
+            # The estimate and covariance of each update, read from the estimate history
+            smoothed = bool(use_smoothed and self.deviation_smooth is not None)
+            hist = self.estimate_history(smoothed=smoothed)
+            if epochs is not None:
+                hist = hist.select(hist.rows(epochs))
+            ets = np.asarray(hist.epochs.et, dtype=float).ravel()
+            pos, vel = hist["position", body], hist["velocity", body]
+            est = np.hstack([
+                pos.quantity.convert_to(km).values, vel.quantity.convert_to(kms).values
+            ])
+            hist.sigma(("position", body))  # raises without a covariance history
+            # Unit factors to km and km/s, applied to the covariance blocks
+            f = np.concatenate([
+                np.full(3, float(np.asarray(ArrayWUnits(1.0, pos.quantity.units).convert_to(km).values).ravel()[0])),
+                np.full(3, float(np.asarray(ArrayWUnits(1.0, vel.quantity.units).convert_to(kms).values).ravel()[0])),
+            ])
+            keys = [("position", body), ("velocity", body)]
+            cov = np.block([[hist.covariance(a, b) for b in keys] for a in keys]) * np.outer(f, f)
+            # Each row's frame and origin: its leg's
+            legs = hist.legs if hist.legs is not None else np.full(len(ets), -1)
+            frames = [pos.frame] * len(ets)
+            origins = [
+                self._state_template(None if leg < 0 else int(leg)).origin for leg in legs
+            ]
+        elif source == "post_fit":
+            # The post-fit state and covariance mapped to the epochs
+            if epochs is None:
+                epochs = self._reference_trajectory.epoch
+            ets = np.asarray(epochs.to(sys="TDB").et, dtype=float).ravel()
+            epoch_array = EpochArray(ets, sys="TDB")
+            if paired:
+                pairs = self.propagate_state_covariance(epoch_array, use_smoothed=use_smoothed, **mapping)
+                states, covs = [p[0] for p in pairs], [p[1] for p in pairs]
+            else:
+                states = self.propagate_state(epoch_array, use_smoothed=use_smoothed)
+                covs = self.propagate_covariance(epoch_array, use_smoothed=use_smoothed)
+            # Pick the body's position/velocity and their covariance block, row by row
+            est = np.zeros((len(ets), 6))
+            cov = np.zeros((len(ets), 6, 6))
+            frames, origins = [], []
+            for k, state in enumerate(states):
+                # The body's position and velocity rows in this state
+                row, found = 0, {}
+                for name, size, _, _, owner, value in state.state:
+                    if name in ("position", "velocity") and name not in found and self._owner_key_match(owner, body):
+                        found[name] = (row, value)
+                    row += size
+                if len(found) < 2:
+                    raise ValueError(f"the post-fit state has no position and velocity of {getattr(body, 'name', body)!r}")
+                # Values and covariance block in km and km/s
+                P = np.asarray(covs[k], dtype=float)
+                idx, f = [], []
+                for col, name, units in ((0, "position", km), (3, "velocity", kms)):
+                    start, value = found[name]
+                    q = value.quantity
+                    factor = float(np.asarray(ArrayWUnits(1.0, q.units).convert_to(units).values))
+                    est[k, col : col + 3] = np.asarray(q.values, dtype=float).ravel()[:3] * factor
+                    idx += list(range(start, start + 3))
+                    f += [factor] * 3
+                cov[k] = P[np.ix_(idx, idx)] * np.outer(f, f)
+                frames.append(found["position"][1].frame)
+                origins.append(state.origin)
+        else:
+            raise ValueError(f"source must be 'updates' or 'post_fit', not {source!r}.")
+
+        # The truth in each row's frame and about its origin, one read per (frame, origin)
+        truth_states = np.full((len(ets), 6), np.nan)
+        about = np.full((len(ets), 6), np.nan)
+        groups = {}
+        for k, (frame, origin) in enumerate(zip(frames, origins)):
+            key = (frame.with_origin(None).name, getattr(origin, "spice_id", origin))
+            groups.setdefault(key, (frame.with_origin(None), origin, []))[2].append(k)
+        for frame, origin, rows in groups.values():
+            ep = EpochArray(ets[rows], sys="TDB")
+            truth_states[rows] = self._truth_states(truth, ep, frame, origin, body)
+            if rtn_about is not None:
+                # The truth about the RTN body, in the same axes as the errors
+                about[rows] = self._truth_states(truth, ep, frame, rtn_about, body)
+        # Errors: estimate minus truth
+        err = est - truth_states
+        if rtn_about is not None:
+            # Rotate errors and covariance into the RTN axes of the truth about that body
+            C = self._rtn_axes(about)
+            R6 = np.zeros((len(ets), 6, 6))
+            R6[:, :3, :3] = C
+            R6[:, 3:, 3:] = C
+            err = np.einsum("nij,nj->ni", R6, err)
+            cov = R6 @ cov @ np.transpose(R6, (0, 2, 1))
+        return ets, err, cov
+
+    # ------------------------------------------------------------------------
+    # The solution at one epoch
+    # ------------------------------------------------------------------------
+
+    @staticmethod
+    def epoch_record(source, epoch=None) -> dict:
+        """
+        The metadata and epoch solution of a solution, laid out as
+        :meth:`save` writes them.
+
+        Parameters
+        ----------
+        source : SolutionOD, str, Path, dict or EstimateHistory
+            A solution (its record is built with the full covariance), a saved
+            one (a path, read; or its loaded dict, returned as it is), or, with
+            ``epoch``, an estimate history.
+        epoch : EpochArray or float, optional
+            An update epoch: the estimate and covariance of that update
+            (:meth:`EstimateHistory.epoch_record
+            <scarabaeus.EstimateHistory.epoch_record>`), from the solution's
+            estimate history (smoothed when it has one). Defaults to ``None``,
+            the solution epoch.
+
+        Returns
+        -------
+        dict
+            ``metadata`` (``apriori``, ``state_components``, ...) and
+            ``final["epoch_solution"]`` (``state``, ``covariance``, ``epoch``).
+        """
+        # At an update: from the (smoothed, if any) estimate history
+        if epoch is not None:
+            if hasattr(source, "estimate_history"):
+                smoothed = getattr(source, "deviation_smooth", None) is not None
+                source = source.estimate_history(smoothed=smoothed)
+            return source.epoch_record(epoch)
+        # A saved solution file
+        if isinstance(source, (str, Path)):
+            with open(source) as f:
+                return json.load(f)
+        if hasattr(source, "_epoch_solution") and hasattr(source, "_output_metadata"):  # a solution
+            return {"metadata": source._output_metadata("full"), "final": {"epoch_solution": source._epoch_solution()}}
+        # Already a record
+        return source
+
+    @staticmethod
+    def solution_at_epoch(record, frame: str = "J2000", center="SUN", origin="SUN", truth=None,
+                          truth_values=None) -> dict:
+        """
+        The a priori and the posterior of a solution at its epoch, position and
+        velocity resolved in ``frame``.
+
+        Parameters
+        ----------
+        record : dict
+            What :meth:`epoch_record` returns: a solution's, a saved one's, or
+            an update's (with a NaN a priori).
+        frame : {"LOS", "RTN", "J2000"}, optional
+            Axes of position and velocity, as in :meth:`mapped_state_errors`:
+            the line of sight from Earth and the plane of sky, RTN about
+            ``center`` (of the posterior state), or J2000. Defaults to
+            ``"J2000"``.
+        center : str, optional
+            Center of ``frame="RTN"``. Defaults to the Sun.
+        origin : str, optional
+            Origin of the solution's state. Defaults to the Sun.
+        truth : Body or Trajectory, optional
+            Read at the epoch for the true position and velocity. With several
+            bodies in the state, it is the truth of the body it names (same
+            SPICE id or name), or of the first one when it names none.
+        truth_values : dict, optional
+            ``{component name: true value}`` for the other components, or
+            ``{(name, owner name): true value}`` for one owner's.
+
+        Returns
+        -------
+        dict
+            ``prior_x``, ``prior_P``, ``post_x``, ``post_P`` and ``true_x``
+            (NaN where unknown), ``components`` (the record's
+            ``state_components``), ``axes`` (labels of the position and
+            velocity axes) and ``epoch`` (TDB seconds). With considered
+            parameters ``post_P`` is the consider covariance. Each body's
+            position and velocity are rotated into the axes of its own state.
+        """
+        # A priori and posterior state and covariance from the record
+        meta, final = record["metadata"], record["final"]["epoch_solution"]
+        prior_x = np.asarray(meta["apriori"]["state"], dtype=float)
+        prior_P = np.asarray(meta["apriori"]["covariance"], dtype=float)
+        post_x = np.asarray(final["state"], dtype=float)
+        # With considered parameters the data-only covariance is not the honest one (and in 2.0 it is not
+        # even positive semi-definite); the consider covariance includes their uncertainty.
+        consider = final.get("covariance_consider")
+        post_P = np.asarray(consider if consider is not None else final["covariance"], dtype=float)
+        epoch = float(final["epoch"])
+        true_x = np.full(prior_x.size, np.nan)
+
+        # Position and velocity indices of each body (owner) with both, in state order
+        components = meta["state_components"]
+        bodies = {}
+        for c in components:
+            if c["name"] in ("position", "velocity"):
+                owner = (c.get("spice_id"), c.get("owner"))
+                bodies.setdefault(owner if any(o is not None for o in owner) else None, {})[c["name"]] = c
+        bodies = {owner: np.r_[c["position"]["index_start"]:c["position"]["index_end"],
+                               c["velocity"]["index_start"]:c["velocity"]["index_end"]]
+                  for owner, c in bodies.items() if set(c) == {"position", "velocity"}}
+        axes = ("x", "y", "z")
+        if bodies:
+            epochs = EpochArray([epoch], sys="TDB")
+            if truth is not None:
+                # The body the truth names, else the first one
+                named = [owner for owner in bodies if owner is not None and (
+                    (owner[0] is not None and owner[0] == getattr(truth, "spice_id", None))
+                    or (owner[1] is not None and str(owner[1]).lower() == str(getattr(truth, "name", "")).lower()))]
+                pv = bodies[named[0] if named else next(iter(bodies))]
+                true_x[pv] = truth.get_state(epochs, reference_frame="J2000", origin=origin).quantity.values
+            center, frame_axes, _ = SolutionOD._error_frame(frame, center)
+            if center is not None:
+                # Rotate each body's position and velocity into the RTN axes of its posterior about the center
+                center_state = scarabaeus.CelestialBody.from_constants(center).get_state(
+                    epochs, reference_frame="J2000", origin=origin).quantity.values
+                R = np.eye(prior_x.size)
+                for pv in bodies.values():
+                    relative = post_x[pv] - center_state
+                    A = scarabaeus.DynamicalUtils.rtn(relative[:3], relative[3:])[0].T
+                    R[np.ix_(pv, pv)] = np.kron(np.eye(2), A)
+                # Rotate deviations about the a priori, so the a-priori value maps to itself
+                unknown = np.isnan(true_x)  # elements without a truth stay without one
+                prior_x, post_x, true_x = R @ prior_x, R @ post_x, R @ np.nan_to_num(true_x, nan=0.0)
+                true_x[unknown] = np.nan
+                prior_P, post_P = R @ prior_P @ R.T, R @ post_P @ R.T
+                axes = frame_axes
+        # Known true values of the other components: by (name, owner), else by name
+        values = {(k if isinstance(k, tuple) else (k, None)): v for k, v in (truth_values or {}).items()}
+        for c in components:
+            owner = str(c.get("owner") or "").lower()
+            match = next((v for (name, who), v in values.items() if name == c["name"] and who is not None
+                          and str(getattr(who, "name", who)).lower() == owner), values.get((c["name"], None)))
+            if match is not None:
+                true_x[c["index_start"]:c["index_end"]] = np.atleast_1d(match)
+
+        return dict(prior_x=prior_x, prior_P=prior_P, post_x=post_x, post_P=post_P, true_x=true_x,
+                    components=components, axes=axes, epoch=epoch)
 
     @staticmethod
     def _body_state_entries(state: StateArray, body=None):
@@ -2345,7 +4398,8 @@ class SolutionOD:
         }
 
         dump(output_dict, filepath, fmt=fmt)
-        print(f"[SolutionOD] Saved → {filepath}")
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(f"SolutionOD: saved to {filepath}")
 
     def UQ_compute(
         self,
@@ -2500,42 +4554,48 @@ class SolutionOD:
 
     def print_stats(
         self,
-        verbose: bool = True,
+        verbose: Union[int, bool] = True,
     ) -> None:
         """
-        Print statistical summary of the OD solution.
+        Print a statistical summary of the OD solution.
+
+        A report: it prints when called, whatever the library default
+        (:class:`~scarabaeus.Verbosity`).
 
         Parameters
         ----------
-        verbose : bool, optional
-            Print detailed statistics. Defaults to True.
+        verbose : int or bool, optional
+            ``2`` (or ``True``, the default) prints every section; ``1`` the
+            overview, particle, NIS and smoother sections, without the
+            chi-squared test and the covariance; ``0`` (or ``False``) nothing.
         """
-        print("=" * 70)
-        print("ORBIT DETERMINATION SOLUTION STATISTICS")
-        print("=" * 70)
+        level = Verbosity.resolve(verbose)
+        if level < Verbosity.SUMMARY:
+            return
+        full = level >= Verbosity.FULL
 
-        print(f"\nSolution Overview:")
-        print(f"  Number of epochs:        {self.n_epochs}")
-        print(f"  Number of states:        {self.n_states}")
-        print(f"  Covariance analysis:     {self.is_covariance_analysis}")
+        Verbosity.banner("SolutionOD: statistics")
+        Verbosity.fields([
+            ("epochs", self.n_epochs),
+            ("states", self.n_states),
+            ("covariance analysis", "yes" if self.is_covariance_analysis else "no"),
+        ])
 
         # Particle statistics, as written by UQ_compute
         if self.uq_metrics is not None:
             ess = np.asarray(self.uq_metrics["effective_sample_size"], dtype=float)
             std_final = np.asarray(self.uq_metrics["std"], dtype=float)[-1]
-            print(f"\nParticle Statistics:")
-            print(f"  Number of particles:     {self.uq_metrics['n_particles']}")
-            print(f"  Number of epochs:        {self.uq_metrics['n_epochs']}")
-            print(f"  Mean effective size:     {float(np.mean(ess)):.1f}")
-            print(f"  Final-epoch max std:     {float(np.max(std_final)):.6e}")
-            print(
-                f"  Final-epoch max |skew|:  "
-                f"{float(np.max(np.abs(self.uq_metrics['skewness'][-1]))):.4f}"
-            )
-            print(
-                f"  Final-epoch max |kurt|:  "
-                f"{float(np.max(np.abs(self.uq_metrics['kurtosis'][-1]))):.4f}"
-            )
+            skew_final = np.abs(np.asarray(self.uq_metrics["skewness"][-1], dtype=float))
+            kurt_final = np.abs(np.asarray(self.uq_metrics["kurtosis"][-1], dtype=float))
+            Verbosity.heading("SolutionOD: particles")
+            Verbosity.fields([
+                ("particles", self.uq_metrics["n_particles"]),
+                ("epochs", self.uq_metrics["n_epochs"]),
+                ("mean effective sample size", f"{float(np.mean(ess)):.1f}"),
+                ("final max std", f"{float(np.max(std_final)):.6e}"),
+                ("final max |skewness|", f"{float(np.max(skew_final)):.4f}"),
+                ("final max |kurtosis|", f"{float(np.max(kurt_final)):.4f}"),
+            ])
 
         # Chi-squared test
         # ``postfits`` is the ``{dataset: [[residual, sigma], ...]}`` mapping;
@@ -2546,84 +4606,62 @@ class SolutionOD:
             else (float("nan"), 0)
         )
         degrees_of_freedom = n_measurements - self.n_states
-        if n_measurements > 0 and degrees_of_freedom > 0 and verbose:
+        if n_measurements > 0 and degrees_of_freedom > 0 and full:
             normalized_chi_squared = chi_squared / degrees_of_freedom
-
-            print(f"\nChi-Squared Test:")
-            print(f"  Chi-squared value:       {chi_squared:.4f}")
-            print(f"  Degrees of freedom:      {degrees_of_freedom}")
-            print(f"  Normalized chi-squared:  {normalized_chi_squared:.4f}")
-
-            # Rule of thumb: normalized chi-squared should be close to 1
+            # Rule of thumb: normalized chi-squared should be close to 1. Below,
+            # the residuals are smaller than their sigmas: the noise assumed is
+            # too large and the covariance pessimistic. Above, the reverse.
             if normalized_chi_squared < 0.5:
-                print(
-                    f"  Status:                  Filter may be over-confident (χ²/dof < 0.5)"
-                )
+                status = "the filter may be under-confident (χ²/dof < 0.5)"
             elif normalized_chi_squared > 2.0:
-                print(
-                    f"  Status:                  Filter may be under-confident (χ²/dof > 2.0)"
-                )
+                status = "the filter may be over-confident (χ²/dof > 2)"
             else:
-                print(f"  Status:                  Filter appears well-tuned")
+                status = "the filter appears well tuned"
+            Verbosity.heading("SolutionOD: chi-squared test")
+            Verbosity.fields([
+                ("chi-squared", f"{chi_squared:.4f}"),
+                ("degrees of freedom", degrees_of_freedom),
+                ("χ²/dof", f"{normalized_chi_squared:.4f}, {status}"),
+            ])
 
         # NIS statistics
         if self.debug is not None and "nis_statistics" in self.debug:
             nis = self.debug["nis_statistics"]
             nis_clean = nis[~np.isnan(nis)]
             if len(nis_clean) > 0:
-                print(f"\nNormalized Innovation Squared (NIS):")
-                print(f"  Mean NIS:                {np.mean(nis_clean):.4f}")
-                print(f"  Std NIS:                 {np.std(nis_clean):.4f}")
-                print(f"  Min NIS:                 {np.min(nis_clean):.4f}")
-                print(f"  Max NIS:                 {np.max(nis_clean):.4f}")
+                Verbosity.heading("SolutionOD: normalized innovation squared")
+                Verbosity.fields([
+                    ("mean", f"{np.mean(nis_clean):.4f}"),
+                    ("std", f"{np.std(nis_clean):.4f}"),
+                    ("min", f"{np.min(nis_clean):.4f}"),
+                    ("max", f"{np.max(nis_clean):.4f}"),
+                ])
 
-        # Covariance information
-        if self.covariance_est is not None and verbose:
-            print(f"\nCovariance Information:")
+        # Covariance information, 1-sigma, at the first and last epochs
+        if self.covariance_est is not None and full:
+            def sigmas(covariance, block, unit):
+                std = np.sqrt(np.diag(covariance)[block])
+                values = "  ".join(f"{value:.6e}" for value in std)
+                return f"{values} {unit}, RSS {np.linalg.norm(std):.6e} {unit}"
 
-            # Position uncertainty (1-sigma)
-            initial_pos_std = np.sqrt(np.diag(self.covariance_est[0])[:3])
-            final_pos_std = np.sqrt(np.diag(self.covariance_est[-1])[:3])
-
-            print(f"  Initial position uncertainty (1σ):")
-            print(f"    X: {initial_pos_std[0]:.6e} km")
-            print(f"    Y: {initial_pos_std[1]:.6e} km")
-            print(f"    Z: {initial_pos_std[2]:.6e} km")
-            print(f"    RSS: {np.linalg.norm(initial_pos_std):.6e} km")
-
-            print(f"  Final position uncertainty (1σ):")
-            print(f"    X: {final_pos_std[0]:.6e} km")
-            print(f"    Y: {final_pos_std[1]:.6e} km")
-            print(f"    Z: {final_pos_std[2]:.6e} km")
-            print(f"    RSS: {np.linalg.norm(final_pos_std):.6e} km")
-
-            # Velocity uncertainty (1-sigma)
-            initial_vel_std = np.sqrt(np.diag(self.covariance_est[0])[3:6])
-            final_vel_std = np.sqrt(np.diag(self.covariance_est[-1])[3:6])
-
-            print(f"  Initial velocity uncertainty (1σ):")
-            print(f"    VX: {initial_vel_std[0]:.6e} km/s")
-            print(f"    VY: {initial_vel_std[1]:.6e} km/s")
-            print(f"    VZ: {initial_vel_std[2]:.6e} km/s")
-            print(f"    RSS: {np.linalg.norm(initial_vel_std):.6e} km/s")
-
-            print(f"  Final velocity uncertainty (1σ):")
-            print(f"    VX: {final_vel_std[0]:.6e} km/s")
-            print(f"    VY: {final_vel_std[1]:.6e} km/s")
-            print(f"    VZ: {final_vel_std[2]:.6e} km/s")
-            print(f"    RSS: {np.linalg.norm(final_vel_std):.6e} km/s")
+            Verbosity.heading("SolutionOD: covariance (1σ)")
+            Verbosity.fields([
+                ("initial position", sigmas(self.covariance_est[0], slice(0, 3), "km")),
+                ("final position", sigmas(self.covariance_est[-1], slice(0, 3), "km")),
+                ("initial velocity", sigmas(self.covariance_est[0], slice(3, 6), "km/s")),
+                ("final velocity", sigmas(self.covariance_est[-1], slice(3, 6), "km/s")),
+            ])
 
         # Smoothed solution info
         if self.deviation_smooth is not None:
-            print(f"\nSmoothed Solution:")
-            print(f"  Smoothed solution available: Yes")
+            Verbosity.heading("SolutionOD: smoothed solution")
             if self.covariance_smooth is not None:
                 smoothed_pos_std = np.sqrt(np.diag(self.covariance_smooth[-1])[:3])
-                print(
-                    f"  Final smoothed position uncertainty (1σ): {np.linalg.norm(smoothed_pos_std):.6e} km"
-                )
-
-        print("=" * 70)
+                Verbosity.fields([
+                    ("final position 1σ, RSS", f"{np.linalg.norm(smoothed_pos_std):.6e} km"),
+                ])
+            else:
+                Verbosity.fields([("covariance", "not kept")])
 
     def serialize(
         self,
@@ -2659,7 +4697,7 @@ class SolutionOD:
         try:
             run_metadata = self._run_metadata()
         except Exception as exc:  # noqa: BLE001
-            print(f"[SolutionOD] Run metadata not serialized: {exc}")
+            warnings.warn(f"SolutionOD: run metadata not serialized: {exc}", RuntimeWarning)
             run_metadata = {}
 
         # Create a copy of the object's state without the filter reference
@@ -2673,6 +4711,12 @@ class SolutionOD:
             "covariance_est": self.covariance_est,
             "covariance_smooth": self.covariance_smooth,
             "covariance_consider": self.covariance_consider,
+            "covariance_consider_smooth": self.covariance_consider_smooth,
+            "covariance_states": self.covariance_states,
+            "covariance_fill": self.covariance_fill,
+            "covariance_fill_smooth": self.covariance_fill_smooth,
+            "covariance_epoch": self.covariance_epoch,
+            "covariance_consider_epoch": self.covariance_consider_epoch,
             "prefits": self.prefits,
             "postfits": self.postfits,
             "postfits_smoother": self.postfits_smoother,
@@ -2689,6 +4733,8 @@ class SolutionOD:
             "prefit_epochs": self.prefit_epochs,
             "postfit_epochs": self.postfit_epochs,
             "postfit_epochs_smooth": self.postfit_epochs_smooth,
+            "dataset_types": self.dataset_types,
+            "dataset_units": self.dataset_units,
             "multi_arc_global": self.multi_arc_global,
             "sequence_extras": self._sequence_extras(),
             "filter_metadata": {
@@ -2703,8 +4749,11 @@ class SolutionOD:
         with open(filepath, "wb") as f:
             pickle.dump(state_dict, f, protocol=protocol)
 
-        print(f"Solution serialized to {filepath}")
-        print(f"File size: {filepath.stat().st_size / 1024:.2f} KB")
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(
+                f"SolutionOD: serialized to {filepath}, "
+                f"{filepath.stat().st_size / 1024:.2f} KB"
+            )
 
     @classmethod
     def deserialize(
@@ -2781,6 +4830,12 @@ class SolutionOD:
         solution.covariance_est = state_dict["covariance_est"]
         solution.covariance_smooth = state_dict["covariance_smooth"]
         solution.covariance_consider = state_dict["covariance_consider"]
+        solution.covariance_consider_smooth = state_dict.get("covariance_consider_smooth")
+        solution.covariance_states = state_dict.get("covariance_states")
+        solution.covariance_fill = state_dict.get("covariance_fill")
+        solution.covariance_fill_smooth = state_dict.get("covariance_fill_smooth")
+        solution.covariance_epoch = state_dict.get("covariance_epoch")
+        solution.covariance_consider_epoch = state_dict.get("covariance_consider_epoch")
         solution.prefits = state_dict["prefits"]
         solution.postfits = state_dict["postfits"]
         solution.postfits_smoother = state_dict["postfits_smoother"]
@@ -2797,10 +4852,13 @@ class SolutionOD:
         solution.prefit_epochs = state_dict.get("prefit_epochs")
         solution.postfit_epochs = state_dict.get("postfit_epochs")
         solution.postfit_epochs_smooth = state_dict.get("postfit_epochs_smooth")
+        solution.dataset_types = state_dict.get("dataset_types")
+        solution.dataset_units = state_dict.get("dataset_units")
         solution.multi_arc_global = state_dict.get("multi_arc_global")
         solution._saved_sequence_extras = state_dict.get("sequence_extras", {})
 
-        print(f"Solution deserialized from {filepath}")
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(f"SolutionOD: deserialized from {filepath}")
         return solution
 
     def estimated_trajectory(self, epochs: EpochArray, use_smoothed: bool = True):
@@ -2826,19 +4884,25 @@ class SolutionOD:
         Returns
         -------
         estimated_pos : numpy.ndarray, shape (n, 3)
-            Estimated position at each epoch [km].
+            Estimated position at each epoch [km], of the reference
+            trajectory's own body (each leg's), wherever it sits in the state.
         estimated_vel : numpy.ndarray, shape (n, 3)
-            Estimated velocity at each epoch [km/s].
+            Estimated velocity at each epoch [km/s], of the same body.
         estimated_params : numpy.ndarray or list or None
-            Estimated parameters at each requested epoch, or ``None`` if absent.
-            For sequences, a list per leg containing only the requested rows
-            for that leg, in request order (empty for unrequested legs).
+            Estimated parameters at each requested epoch, in state order and
+            the units of the filter's state, or ``None`` if absent: those the
+            reference trajectory carries (its body's, and those of owners no
+            trajectory propagates, such as a station's bias). For sequences, a
+            list per leg holding every parameter of the leg, containing only
+            the requested rows for that leg, in request order (empty for
+            unrequested legs).
 
         Raises
         ------
         ValueError
-            If any requested epoch does not correspond to a filter measurement epoch.
-            Use :meth:`propagate_state` for arbitrary epochs.
+            If any requested epoch does not correspond to a filter measurement epoch
+            (use :meth:`propagate_state` for arbitrary epochs), or the state holds
+            no position and velocity of the reference trajectory's body.
         """
         t_req = np.asarray(epochs.et, float).ravel()
         if len(t_req) == 0:
@@ -2854,41 +4918,64 @@ class SolutionOD:
                 "use solution.propagate_state(epochs) for arbitrary epochs."
             ) from error
         timeline, deviations, _ = self._deviation_history(use_smoothed)
-        trajectory = getattr(self.filter, "trajectory", None)
+        trajectory = self._reference_trajectory
         if trajectory is None:
             raise ValueError("Filter has no trajectory attached.")
         sequence = getattr(self.filter, "flag_sequence", False)
-        positions, velocities, parameters = [], [], []
-        leg_parameters = [[] for _ in self.filter.legs_epochs] if sequence else None
-        for t in matched:
-            index = self._matching_epoch_index(timeline, t)
-            leg = self._leg_index_for_epoch(t) if sequence else None
-            nominal = trajectory.get_state(
-                epoch_input=EpochArray(t, sys="TDB"), idx_leg_input=leg)
-            dx = deviations[index]
-            positions.append(np.asarray(nominal["position"].values).ravel() + dx[:3])
-            velocities.append(np.asarray(nominal["velocity"].values).ravel() + dx[3:6])
-            p = nominal.get("parameters")
-            if p is None:
-                values = np.empty(0)
-            else:
-                values = np.asarray(p.values).ravel()
-                par_dev = self._parameter_deviation(dx, *self._parameter_layout(leg, t))
-                if par_dev.size < values.size:
-                    raise ValueError("Nominal parameters and deviation dimensions differ.")
-                values = values + par_dev[: values.size]
-            parameters.append(values)
-            if sequence:
-                if leg is None:
-                    raise ValueError(f"Measurement epoch {t} does not belong to a sequence leg.")
-                leg_parameters[leg].append(values)
+        legs = [self._leg_index_for_epoch(t) if sequence else None for t in matched]
+        for t, leg in zip(matched, legs):
+            if sequence and leg is None:
+                raise ValueError(f"Measurement epoch {t} does not belong to a sequence leg.")
+        groups = {}
+        for k, leg in enumerate(legs):
+            groups.setdefault(leg, []).append(k)
+
+        km, kms = SpiceManager._spc_pos_units, SpiceManager._spc_vel_units
+        n = len(matched)
+        positions, velocities = np.zeros((n, 3)), np.zeros((n, 3))
+        parameters = [np.empty(0)] * n
+        for leg, ks in groups.items():
+            ts = np.asarray([matched[k] for k in ks], dtype=float)
+            entries = list(self._state_template(leg, ts[0]).state)
+            # Every component's reference at the leg's epochs, plus its correction
+            reference = self._reference_values(ts, entries, leg)
+            dev = np.stack([self._full_deviation(deviations[self._matching_epoch_index(timeline, t)], entries)
+                            for t in ts])
+            estimated, column = {}, 0
+            for entry, base in zip(entries, reference):
+                size = int(entry[1])
+                estimated[id(entry)] = np.asarray(base, dtype=float).reshape(len(ts), -1) + dev[:, column:column + size]
+                column += size
+            # The reference trajectory's own body, wherever it sits in the state
+            own = (trajectory._legs[leg]["body"] if leg is not None and trajectory._is_multi_leg()
+                   else trajectory.body)
+            key = Trajectory._body_key(own)
+            for name, native, out in (("position", km, positions), ("velocity", kms, velocities)):
+                entry = next((e for e in entries if e[0] == name and Trajectory._is_body(e[4], key)), None)
+                if entry is None:
+                    raise ValueError(
+                        f"The state holds no {name} of {getattr(own, 'name', own)}, "
+                        "the reference trajectory's body.")
+                values = estimated[id(entry)][:, :3]
+                units = entry[5].quantity.units
+                if units is not None and units != native:
+                    values = np.asarray(ArrayWUnits(values, units).convert_to(native).values, dtype=float)
+                out[ks] = values
+            # The parameters the reference trajectory carries: its body's, and
+            # those of owners nobody propagates (a sequence leg carries them all)
+            own_id = None if sequence else getattr(own, "spice_id", None)
+            selected = StateDefinition.parameter_entries(entries, own_id, own_id)
+            for j, k in enumerate(ks):
+                parameters[k] = (np.concatenate([estimated[id(e)][j] for e in selected])
+                                 if selected else np.empty(0))
         if not any(len(p) for p in parameters):
             output_parameters = None
         elif sequence:
-            output_parameters = leg_parameters
+            output_parameters = [[parameters[k] for k in range(n) if legs[k] == leg]
+                                 for leg in range(len(self.filter.legs_epochs))]
         else:
             output_parameters = np.stack(parameters)
-        return np.asarray(positions), np.asarray(velocities), output_parameters
+        return positions, velocities, output_parameters
 
     def map_state_deviation_to_epoch(
         self, map_back_sequence: bool = False, use_smoothed: bool = True
@@ -2936,9 +5023,12 @@ class SolutionOD:
 
         The first measurement may follow the initial epoch, and the stored
         initial STM need not be identity. Both are handled explicitly. Shared
-        sequence nodes belong to the later leg. Mapping through nodes uses
-        the filter's existing definition transformations; it does not run a
-        smoother or add new observations. States a later leg drops (e.g. the
+        sequence nodes belong to the later leg. A later leg's correction is
+        first taken back across that leg's first STM (an impulsive burn's jump,
+        identity otherwise), since the node lies before the burn. Mapping
+        through nodes uses the filter's existing definition transformations;
+        it does not run a smoother or add new observations. States a later leg
+        drops (e.g. the
         parameters of a burn followed by a coast) are recovered from the
         forward solution at the node when the filter stored one (LKF, SRIF,
         SRIFB, LSB), see :meth:`FilterOD._map_back_across_node`.
@@ -2954,7 +5044,7 @@ class SolutionOD:
             n = getattr(self.filter, "n", getattr(self.filter, "n_states", 6))
             return np.zeros(n)
         timeline, deviations, _ = self._deviation_history(use_smoothed)
-        trajectory = getattr(self.filter, "trajectory", None)
+        trajectory = self._reference_trajectory
         if trajectory is None:
             raise ValueError("Filter has no trajectory attached.")
 
@@ -2984,7 +5074,7 @@ class SolutionOD:
                 If the STM at ``t`` is singular.
             """
             if leg is None:
-                initial = getattr(getattr(self.filter, "propagator", None), "full_state_vector", None)
+                initial = self._reference_initial_state
                 start = None if initial is None else float(np.asarray(initial.epoch.et).ravel()[0])
                 phi = np.asarray(trajectory.get_STM(epoch=t), float)
                 phi0 = np.eye(phi.shape[0]) if start is None else np.asarray(trajectory.get_STM(epoch=start), float)
@@ -3019,22 +5109,41 @@ class SolutionOD:
         result = [map_to_start(float(timeline[index]), deviations[index], last)]
         node_deviations = getattr(self, "_node_deviations", None) or []
         node_covariances = getattr(self, "_node_covariances", None) or []
+        node_informations = getattr(self, "_node_informations", None) or []
         for leg in range(last, 0, -1):
+            # The node lies before the leg's event: undo the jump of its
+            # impulsive burn, the leg's first STM, as the covariance does
+            start = float(np.asarray(self.filter.legs_epochs[leg]).ravel()[0])
+            before_event = np.linalg.solve(
+                np.asarray(trajectory.get_STM_sequence(epoch=start, idx_leg=leg), float),
+                np.asarray(result[0], float))
             if leg - 1 < min(len(node_deviations), len(node_covariances)):
                 # States the previous leg drops at the node are recovered from
                 # its forward solution there, conditioned on the mapped estimate
                 at_node, _ = self.filter._map_back_across_node(
-                    leg, result[0], None,
-                    node_deviations[leg - 1], node_covariances[leg - 1])
+                    leg, before_event, None,
+                    node_deviations[leg - 1], node_covariances[leg - 1],
+                    node_informations[leg - 1] if leg - 1 < len(node_informations)
+                    else None)
             else:
                 at_node = self.filter._map_deviation_definition_node(
-                    leg, result[0], flag_forward=False)
+                    leg, before_event, flag_forward=False)
             end = float(np.asarray(self.filter.legs_epochs[leg - 1]).ravel()[-1])
             result.insert(0, map_to_start(end, np.asarray(at_node).ravel(), leg - 1))
         return result
 
+    def _applied_corrections(self) -> Optional[np.ndarray]:
+        """The corrections :meth:`FilterOD.fit` had applied to the reference
+        when this solution was formed (``filter._delta0_total``), kept as
+        :meth:`_reference_state_values` is. None if the filter has none."""
+        pinned = getattr(self, "_pinned", None)
+        if pinned is not None:
+            return pinned["delta0_total"]
+        return getattr(self.filter, "_delta0_total", None)
+
     def _reference_state_values(self) -> Optional[np.ndarray]:
-        """Current reference initial state as one flat vector, in state order.
+        """The reference initial state this solution was formed on, as one
+        flat vector, in state order.
 
         Returns
         -------
@@ -3046,13 +5155,15 @@ class SolutionOD:
         Notes
         -----
         :meth:`FilterOD.fit` moves this reference by every correction it
-        applies, so it is the latest pass's reference, not the a priori state.
+        applies, so it is this pass's reference, not the a priori state; a
+        solution of an earlier pass keeps its own (:meth:`_pin_reference`).
         """
-        prop = getattr(self.filter, "propagator", None)
-        x_ref = getattr(prop, "_x_ref0", None)
+        pinned = getattr(self, "_pinned", None)
+        x_ref = (pinned["x_ref0"] if pinned is not None
+                 else getattr(getattr(self.filter, "propagator", None), "_x_ref0", None))
         if x_ref is not None:
             return np.asarray(x_ref, dtype=float).ravel()
-        state = getattr(prop, "full_state_vector", None)
+        state = self._reference_initial_state
         if state is None:
             return None
         return np.asarray(state.values0.values, dtype=float).ravel()
@@ -3066,7 +5177,7 @@ class SolutionOD:
             Epoch of ``propagator.full_state_vector``, TDB seconds past J2000,
             or None when the filter has no propagator or initial state.
         """
-        state = getattr(getattr(self.filter, "propagator", None), "full_state_vector", None)
+        state = self._reference_initial_state
         if state is None:
             return None
         return float(np.asarray(state.epoch.et).ravel()[0])
@@ -3098,7 +5209,7 @@ class SolutionOD:
 
         apriori: Dict = {"epoch": self._initial_epoch()}
         if reference is not None:
-            applied = getattr(self.filter, "_delta0_total", None)
+            applied = self._applied_corrections()
             applied = (np.zeros_like(reference) if applied is None
                        else np.asarray(applied, dtype=float).ravel())
             apriori["state"] = ((reference - applied).tolist()
@@ -3191,6 +5302,12 @@ class SolutionOD:
         numpy.linalg.LinAlgError
             If a reference STM is singular.
 
+        Warns
+        -----
+        UncarriedStatesWarning
+            When stochastic batches leave the covariance incomplete (see
+            Notes).
+
         Notes
         -----
         The deviation is the one :meth:`FilterOD.fit` tests for convergence
@@ -3199,11 +5316,26 @@ class SolutionOD:
         read from the filter, so this describes the filter's latest solution.
 
         The covariance comes from the same row r as the deviation (first
-        smoothed, else last filtered) and is mapped as :math:`A P A^T` with
-        :math:`A = \Phi(t_0)\Phi(r)^{-1}`, then symmetrized. The consider
-        covariance is mapped from a filtered row only. A covariance whose size
-        differs from the STM's, and any sequence covariance (the legs' layouts
-        differ), is left None. A covariance analysis has no deviation fields.
+        smoothed, else last filtered; in a covariance analysis, first smoothed
+        when the covariances were smoothed) and is mapped as :math:`A P A^T` with
+        :math:`A = \Phi(t_0)\Phi(r)^{-1}`, then symmetrized, and so is the
+        consider covariance of that row. With stochastic batches
+        (:attr:`FilterSettings.stochastic_batches`) a row holds only the states
+        the filter carried at its epoch: a batch filter's full covariance at
+        its epoch (:attr:`covariance_epoch`) is mapped instead, with
+        :math:`A = \Phi(t_0)`; for a sequential filter the row is mapped when
+        the mapping moves no batch it does not hold (the first smoothed row:
+        the batches that have not started are laid uncorrelated, and an
+        :class:`UncarriedStatesWarning` says so), else the covariances are left
+        None with that warning (the last filtered row, whose closed batches the
+        filter dropped). With considered states, ``covariance``
+        is the no-consider covariance split from the mapped consider covariance
+        (:meth:`FilterOD._split_consider_covariance`), or from the mapped
+        no-consider one when no consider covariance was saved: the STM couples
+        estimated and considered states, so the mapped no-consider covariance
+        is not conditional on them. A covariance whose size differs from the
+        STM's, and any sequence covariance (the legs' layouts differ), is left
+        None. A covariance analysis has no deviation fields.
         """
         prop = getattr(self.filter, "propagator", None)
         t0 = self._initial_epoch()
@@ -3221,13 +5353,15 @@ class SolutionOD:
 
         if not self.is_covariance_analysis and self.deviation_est is not None:
             if sequence:
+                # Smoothed legs already hold the solution of all the data
+                smoothed = self.deviation_smooth is not None and len(self.deviation_smooth) > 0
                 dx = self.map_state_deviation_to_epoch(
-                    map_back_sequence=not self.filter._maps_back_sequence)
+                    map_back_sequence=not (self.filter._maps_back_sequence or smoothed))
                 dx = prop._deviation_history_to_global_dx(dx)
             else:
                 dx = self.map_state_deviation_to_epoch()
             dx = np.asarray(dx, dtype=float).ravel()
-            applied = getattr(self.filter, "_delta0_total", None)
+            applied = self._applied_corrections()
             applied = (np.zeros_like(dx) if applied is None
                        else np.asarray(applied, dtype=float).ravel())
             reference = self._reference_state_values()
@@ -3237,8 +5371,9 @@ class SolutionOD:
             if reference is not None and reference.size == dx.size:
                 out["state"] = (reference + dx).tolist()
 
-        smooth = (not self.is_covariance_analysis
-                  and self.deviation_smooth is not None and len(self.deviation_smooth) > 0
+        # A covariance analysis smooths the covariances alone
+        smooth = ((self.is_covariance_analysis
+                   or (self.deviation_smooth is not None and len(self.deviation_smooth) > 0))
                   and self.covariance_smooth is not None and len(self.covariance_smooth) > 0)
         rows = self.covariance_smooth if smooth else self.covariance_est
         timeline = self._timeline_epochs()
@@ -3250,36 +5385,82 @@ class SolutionOD:
         ordered = timeline[order]
         k = self._matching_epoch_index(ordered, ordered[0]) if smooth else len(ordered) - 1
         r = int(order[k])
-        trajectory = self.filter.trajectory
-        phi = np.asarray(trajectory.get_STM(epoch=float(timeline[r])), dtype=float)
+        t_r = float(timeline[r])
+        trajectory = self._reference_trajectory
         phi0 = np.asarray(trajectory.get_STM(epoch=t0), dtype=float)
-        A = phi0 @ np.linalg.solve(phi, np.eye(phi.shape[0]))
+        consider = self.covariance_consider_smooth if smooth else self.covariance_consider
+        has_joint = (consider is not None and len(consider) == len(rows)
+                     and consider[r] is not None)
+        states = self.covariance_states
+        if states is not None and self.covariance_epoch is not None:
+            # The rows hold only some states (stochastic batches): the batch
+            # filter's full covariance at its epoch instead
+            A = phi0
+            P_row = self.covariance_epoch[0]
+            P_joint = (self.covariance_consider_epoch or [None])[0] if has_joint else None
+        else:
+            phi = np.asarray(trajectory.get_STM(epoch=t_r), dtype=float)
+            A = phi0 @ np.linalg.solve(phi, np.eye(phi.shape[0]))
+            # Batches the row does not hold that the mapping moves
+            uncarried = self._uncarried_states(r, t_r, t0, smooth)
+            if uncarried.size:
+                warnings.warn(
+                    f"Epoch covariance not formed: mapping the "
+                    f"{'smoothed' if smooth else 'filtered'} covariance of epoch "
+                    f"{t_r} to {t0} moves the states {uncarried.tolist()}, "
+                    "batches the filter did not carry there, so their "
+                    "correlations were not kept. Smooth the solution "
+                    "(if_sequential_smooth) or set "
+                    "FilterSettings.stochastic_batches=False.",
+                    self.UncarriedStatesWarning,
+                    stacklevel=2,
+                )
+                return out
+            if self._uncarried_states(r, t_r, t0, smooth, include_row=True).size:
+                warnings.warn(
+                    f"Epoch covariance from the {'smoothed' if smooth else 'filtered'} "
+                    f"covariance of epoch {t_r}: the batches the filter did not "
+                    "carry there are laid uncorrelated with the other states, "
+                    "which their solution does not compute.",
+                    self.UncarriedStatesWarning,
+                    stacklevel=2,
+                )
+            P_row = self._full_history_covariance(rows, r, smooth)
+            P_joint = self._full_history_covariance(consider, r, smooth) if has_joint else None
 
         def _map(P):
-            r"""Map a covariance from the stored epoch to the initial epoch.
+            r"""Map a covariance to the initial epoch.
 
             Parameters
             ----------
             P : array_like
-                Covariance at the stored epoch, (n, n).
+                Covariance at the epoch ``A`` maps from, (n, n).
 
             Returns
             -------
-            list of list of float or None
-                :math:`A P A^T` with :math:`A = \Phi(t_0)\Phi(t_r)^{-1}`,
-                symmetrized, or None when ``P`` does not match the STM size.
+            numpy.ndarray or None
+                :math:`A P A^T`, symmetrized, or None when ``P`` does not match
+                the STM size.
             """
             P = np.asarray(P, dtype=float)
             if P.shape != A.shape:
                 return None
             P = A @ P @ A.T
-            return (0.5 * (P + P.T)).tolist()
+            return 0.5 * (P + P.T)
 
-        out["covariance"] = _map(rows[r])
-        consider = self.covariance_consider
-        if (not smooth and consider is not None and len(consider) == len(rows)
-                and consider[r] is not None):
-            out["covariance_consider"] = _map(consider[r])
+        covariance = _map(P_row)
+        joint = None if P_joint is None else _map(P_joint)
+        if getattr(self.filter, "has_consider", False):
+            # The STM couples estimated and considered states: the mapped
+            # no-consider covariance is split from the mapped joint one, or
+            # from the mapped no-consider row, which gives the same in a leg
+            source = covariance if joint is None else joint
+            if source is not None:
+                covariance = self.filter._split_consider_covariance(0, source)[0]
+        if covariance is not None:
+            out["covariance"] = covariance.tolist()
+        if joint is not None:
+            out["covariance_consider"] = joint.tolist()
         return out
 
     @staticmethod
@@ -3352,7 +5533,8 @@ class SolutionOD:
         Notes
         -----
         Covariances are written either as full matrices (``covariance_full``,
-        ``covariance_smooth_full``, ``covariance_consider_full``) or as their
+        ``covariance_smooth_full``, ``covariance_consider_full``,
+        ``covariance_consider_smooth_full``) or as their
         diagonals (``*_diagonals``), never both: the diagonals of a full matrix
         are redundant. Consider rows of epochs without consider states are None.
         """
@@ -3370,17 +5552,20 @@ class SolutionOD:
             d["deviation_smoothed"] = self.deviation_smooth.tolist()
 
         full = self._full_covariance_output(final)
-        for name, rows in (
-            ("covariance", self.covariance_est),
-            ("covariance_smooth", self.covariance_smooth),
-            ("covariance_consider", self.covariance_consider),
+        for name, rows, smoothed in (
+            ("covariance", self.covariance_est, False),
+            ("covariance_smooth", self.covariance_smooth, True),
+            ("covariance_consider", self.covariance_consider, False),
+            ("covariance_consider_smooth", self.covariance_consider_smooth, True),
         ):
             if rows is None:
                 continue
+            # Over each leg's full state (stochastic batches)
+            expanded = (self._full_history_covariance(rows, i, smoothed) for i in range(len(rows)))
             d[f"{name}_full" if full else f"{name}_diagonals"] = [
                 None if P is None
                 else (np.asarray(P).tolist() if full else np.diag(P).tolist())
-                for P in rows
+                for P in expanded
             ]
 
         d["prefits"] = self._residuals_to_list(self.prefits, self.prefit_epochs)
@@ -3389,6 +5574,9 @@ class SolutionOD:
             d["postfits_smoother"] = self._residuals_to_list(
                 self.postfits_smoother, self.postfit_epochs_smooth
             )
+        if self.dataset_types is not None:
+            d["dataset_types"] = dict(self.dataset_types)
+            d["dataset_units"] = dict(self.dataset_units)
         nis = (self.debug or {}).get("nis_statistics")
         if nis is not None:
             d["nis_statistics"] = np.asarray(nis).tolist()
@@ -3408,7 +5596,7 @@ class SolutionOD:
         try:
             return self._epoch_solution()
         except Exception as exc:  # noqa: BLE001
-            print(f"[SolutionOD] Epoch solution not saved: {exc}")
+            warnings.warn(f"SolutionOD: epoch solution not saved: {exc}", RuntimeWarning)
             return None
 
     def _output_metadata(self, covariance_storage) -> Dict:
@@ -3529,7 +5717,8 @@ class SolutionOD:
         output["final"]["epoch_solution"] = self._guarded_epoch_solution()
 
         dump(output, filepath, fmt=fmt)
-        print(f"[SolutionOD] All iterations saved → {filepath}")
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(f"SolutionOD: all iterations saved to {filepath}")
 
         # ------------------------------------------------------------------
         # Companion artifacts (reference trajectory + estimated trajectory).
@@ -3540,21 +5729,27 @@ class SolutionOD:
         if getattr(self.output_settings, "save_reference_trajectory", True):
             try:
                 ref_bsp = self._save_reference_trajectory(base)
-                print(f"[SolutionOD] Reference trajectory saved → {ref_bsp}")
+                if Verbosity.resolve() >= Verbosity.SUMMARY:
+                    print(f"SolutionOD: reference trajectory saved to {ref_bsp}")
             except Exception as exc:  # noqa: BLE001
-                print(f"[SolutionOD] Reference trajectory not saved: {exc}")
+                warnings.warn(
+                    f"SolutionOD: reference trajectory not saved: {exc}", RuntimeWarning
+                )
         if getattr(self.output_settings, "save_estimated_trajectory", True):
             try:
                 est_json = self._save_estimated_trajectory(base)
-                if est_json is not None:
-                    print(f"[SolutionOD] Estimated trajectory saved → {est_json}")
-                else:
-                    print(
-                        "[SolutionOD] Estimated trajectory not saved: "
-                        "no estimated parameters in the state."
+                if est_json is None:
+                    warnings.warn(
+                        "SolutionOD: estimated trajectory not saved: no estimated "
+                        "parameters in the state",
+                        RuntimeWarning,
                     )
+                elif Verbosity.resolve() >= Verbosity.SUMMARY:
+                    print(f"SolutionOD: estimated trajectory saved to {est_json}")
             except Exception as exc:  # noqa: BLE001
-                print(f"[SolutionOD] Estimated trajectory not saved: {exc}")
+                warnings.warn(
+                    f"SolutionOD: estimated trajectory not saved: {exc}", RuntimeWarning
+                )
 
     def _capture_initial_frame_units(self):
         """
@@ -3617,8 +5812,9 @@ class SolutionOD:
 
         Notes
         -----
-        Uses the nominal states and STMs currently held by the propagator;
-        estimated corrections are not applied. An existing SPK at this path is
+        Uses the nominal states and STMs the propagator held when this solution
+        was formed (kept by :meth:`_pin_reference` once a later iteration
+        replaced them); estimated corrections are not applied. An existing SPK at this path is
         removed before writing. Sidecar formats and STM inclusion follow
         :meth:`_trajectory_write_formats`. If propagator settings cannot be
         serialized with ``to_dict()``, the trajectory is written without them.
@@ -3626,20 +5822,26 @@ class SolutionOD:
         from scarabaeus import Trajectory
 
         prop = getattr(self._filter, "propagator", None)
-        if prop is None or getattr(prop, "propagated_state_array", None) is None:
+        # The reference this solution was formed on, kept when a later pass
+        # replaced the filter's (_pin_reference)
+        pinned = getattr(self, "_pinned", None)
+        states = (pinned["propagated"] if pinned is not None
+                  else getattr(prop, "propagated_state_array", None))
+        if prop is None or states is None:
             raise ValueError("Filter has no propagated reference trajectory.")
-
-        states = prop.propagated_state_array
+        stms = pinned["STM"] if pinned is not None else getattr(prop, "STM", None)
         try:
             settings = prop.to_dict()
         except Exception:
             settings = None
 
+        # The propagator's primary body is the trajectory's own, with the STMs
         ref = Trajectory(
             state_array=states,
-            STMs=getattr(prop, "STM", None),
+            STMs=stms,
             STMs_timestamp=list(np.atleast_1d(states.epoch.et)),
             propagator_settings_dict=settings,
+            body=Trajectory._propagated_body(states, getattr(prop, "primary_body", None)),
         )
         bsp = f"{base}_reference.bsp"
         if Path(bsp).exists():
@@ -3694,7 +5896,7 @@ class SolutionOD:
         ------
         ValueError
             If :meth:`estimated_trajectory` rejects the stored epochs/history,
-            or unequal sequence parameter layouts cannot form a NumPy array.
+            or the parameter rows of one sequence leg differ in width.
         OSError
             If the output file cannot be written. Trajectory query and JSON
             serialization errors also propagate to the caller.
@@ -3703,14 +5905,19 @@ class SolutionOD:
         -----
         Calls :meth:`estimated_trajectory` with its default smoothing selection.
         The JSON contains frame/unit metadata, measurement timestamps in TDB
-        seconds, position in km, velocity in km/s, and native-unit parameters
-        (or None). Existing output is replaced by the JSON writer.
+        seconds, position in km, velocity in km/s, and parameters in the
+        units of the filter's state (or None). Existing output is replaced by the JSON writer.
+
+        For a continuous arc the parameters are one ``(n_epochs, n_params)``
+        array. For a sequence they are a list with one such array per leg, in
+        leg order, since legs estimate different parameters (a burn leg its
+        burn, a coast leg none) and need not share a width; a leg without
+        measurement epochs gives an empty list.
 
         The size guard assumes a single body's six Cartesian components; it
         does not inspect component names to establish whether parameters exist.
-        Sequence parameter lists are converted to an ndarray, so ragged leg
-        layouts are not supported by this writer. These errors propagate here
-        and are handled by the enclosing :meth:`save` method.
+        These errors propagate here and are handled by the enclosing
+        :meth:`save` method.
         """
         # No estimated parameters (position + velocity = 6) -> nothing to save.
         if self.n_states <= 6:
@@ -3719,15 +5926,21 @@ class SolutionOD:
         epochs = EpochArray(np.asarray(self.timestamps, dtype=float), sys="TDB")
         est_pos, est_vel, est_params = self.estimated_trajectory(epochs)
 
+        if est_params is None:
+            parameters = None
+        elif isinstance(est_params, list):
+            # Sequence: one block per leg, each as wide as its own parameters
+            parameters = [np.stack(rows) if rows else [] for rows in est_params]
+        else:
+            parameters = np.asarray(est_params)
+
         payload = {
             "frame": self._state_frame,
             "units": self._state_units,
             "timestamps": np.asarray(self.timestamps),
             "position": np.asarray(est_pos),
             "velocity": np.asarray(est_vel),
-            "parameters": (
-                np.asarray(est_params) if est_params is not None else None
-            ),
+            "parameters": parameters,
         }
         path = f"{base}_estimated.json"
         dump_json(payload, path)

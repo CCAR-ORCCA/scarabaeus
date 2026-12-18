@@ -2,12 +2,14 @@
 # SPDX-License-Identifier: ISC
 from scarabaeus import constants, PCInfo, Body, Units, ArrayWUnits, Frame, GroundStation
 import sys, inspect
+from numbers import Integral
 
 if sys.version_info >= (3, 11):
     from typing import Self, Tuple
 
 # define units
-kg, km, sec, mu = Units.get_units(["kg", "km", "sec", "mu"])
+from scarabaeus.units import kg, km, sec
+mu = km**3 / sec**2
 
 # class definition
 class CelestialBody(Body):
@@ -288,6 +290,18 @@ class CelestialBody(Body):
         return self._barycenter_GM
 
     @property
+    def is_barycenter(self) -> bool:
+        """ Whether the object is a system barycentre: the solar system's
+            (SPICE ID 0) or a planetary system's (SPICE IDs 1 to 9).
+        """
+        spice_id = self.spice_id
+        return (
+            isinstance(spice_id, Integral)
+            and not isinstance(spice_id, bool)
+            and 0 <= int(spice_id) <= 9
+        )
+
+    @property
     def gs_list(self) -> list[GroundStation]:
         """ All GroundStation objects attached to the surface of the CelestialBody. """
         return self._gs_list
@@ -415,19 +429,20 @@ class CelestialBody(Body):
         #------------------#
         # input validation #
         #------------------#
-        # must be a string
-        # if not isinstance(cb_name, str):
-        #     not_str_err = (
-        #         "Argument [ccb_name] must be an object of "
-        #         f"type string. Received: {type(cb_name)}"
-        #     )
-        #     raise TypeError(not_str_err)
         if not isinstance(cb_names, list):
             cb_names = [cb_names]
 
         to_return = [None] * len(cb_names)
 
         for i, cb_name in enumerate(cb_names):
+            # must be a string
+            if not isinstance(cb_name, str):
+                not_str_err = (
+                    "Argument [cb_names] must contain only objects of "
+                    f"type string. Received: {type(cb_name)}"
+                )
+                raise TypeError(not_str_err)
+
             # must be defined in Constants
             if not hasattr(constants, cb_name.upper()):
                 not_def_err = (f"Requested constant {cb_name.upper()} not defined for CelestialBody "
@@ -504,3 +519,51 @@ class CelestialBody(Body):
                              base_frame = self._base_frame,
                              spice_id = None,
                              barycenter_id = self._barycenter_id)
+
+    def system_holds(self, spice_id) -> bool:
+        """ Whether a body belongs to the system whose barycentre this object is.
+
+            The forces between the bodies of a system cancel in the motion of
+            its centre of mass, so such a body does not accelerate the
+            barycentre. Force models with a barycentre as origin use this to
+            leave the pull of those bodies on the origin out.
+
+            Parameters
+            ----------
+            spice_id : int or None
+                SPICE ID of the body.
+
+            Returns
+            -------
+            bool
+                ``True`` when this object is the solar system barycentre and
+                ``spice_id`` is any other body, or when it is the barycentre of
+                planetary system :math:`P` and ``spice_id`` is the planet
+                (:math:`P99`) or one of its satellites (:math:`P01` to
+                :math:`P98`). ``False`` otherwise, and always when this object
+                is not a barycentre (see :attr:`is_barycenter`).
+
+            Notes
+            -----
+            Membership follows the NAIF integer ID convention for planets and
+            satellites [1]_. Satellites numbered outside it, such as the
+            five-digit IDs of provisionally designated satellites, are not
+            recognised as members.
+
+            References
+            ----------
+            .. [1] NAIF, *NAIF Integer ID codes*, NAIF IDs Required Reading.
+
+            Examples
+            --------
+            >>> import scarabaeus as scb
+            >>> emb = scb.CelestialBody.from_constants('EARTH').barycenter()
+            >>> emb.system_holds(301), emb.system_holds(10)
+            (True, False)
+        """
+        if not self.is_barycenter or spice_id is None:
+            return False
+        system, body = int(self.spice_id), int(spice_id)
+        if system == 0:
+            return body != 0
+        return 100 * system + 1 <= body <= 100 * system + 99

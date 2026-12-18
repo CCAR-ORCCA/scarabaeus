@@ -1,17 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
+import asyncio
+import warnings
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
 from matplotlib.widgets import LassoSelector, Button, TextBox
 from matplotlib.path import Path
 from matplotlib.patches import Patch
-from scipy.stats import chi2
-from sklearn.ensemble import IsolationForest
-from sklearn.linear_model import HuberRegressor
-from datetime import datetime
 
-from scarabaeus import ArrayWUnits, Units
+from scarabaeus import ArrayWUnits, Units, SpiceManager
+from scarabaeus.utils.Verbosity import Verbosity
 
 sec = Units.get_units("sec")
 
@@ -32,6 +31,13 @@ _RCPARAMS = {
 _C_ACTIVE = "#1f77b4"
 _C_OUTLIER = "#d62728"
 
+# Lasso line: drawn above the scatters (zorder 3) in a colour they never use.
+# Backends without blitting (WebAgg) draw it as an ordinary artist, where the
+# matplotlib default (blue C0, zorder 2) hides it under the points. The
+# selector is only asked to blit where the canvas supports it (see
+# _build_lasso_figure).
+_LASSO_PROPS = {"color": "black", "linewidth": 1.5, "zorder": 5}
+
 
 # -----------------------#
 #    Class Definition   #
@@ -41,7 +47,8 @@ class MeasurementEditing:
 
     Provides these editing modes:
 
-    1. **Lasso Selector** — graphically select points to flag as outliers on a plot.
+    1. **Lasso Selector** — graphically select points on a plot to flag as
+       outliers, or to return to good.
     2. **Chi-Squared** — automatically flag points whose residuals exceed a chi-squared threshold.
     3. **Kurtosis** — automatically trim the heaviest tails until the residual
        kurtosis falls below a target (3, the Gaussian value, by default).
@@ -315,9 +322,15 @@ class MeasurementEditing:
         """
         Open an interactive matplotlib figure for lasso-based outlier selection.
 
-        Left-click drag draws a lasso; enclosed *visible* points are toggled as
-        outliers. Buttons:
+        Left-click drag draws a lasso around *visible* points. They are flagged
+        as outliers, unless every one of them was flagged already, in which
+        case they are returned to good. The points of the last lasso stay
+        ringed. Buttons:
 
+        * **[Unflag]** — return the ringed points to good, both those the lasso
+          flagged and those rejected before. To recover rejected points, show
+          them (Show/Hide Rejected), lasso them and press Unflag. Confirm and
+          Reset drop the rings.
         * **[Confirm]** — commit the current flags to the editor, hide the
           rejected points, and rescale the axes to the remaining points.
           The figure stays open so editing can continue.
@@ -326,7 +339,10 @@ class MeasurementEditing:
           editor opened), rescaling the axes each time. Hidden points cannot
           be lassoed.
         * **[Reset]** — clear all flags for the displayed dataset(s).
-        * **[Done]** — commit and close the figure.
+        * **[Done]** — commit and close the figure. On WebAgg, where a closed
+          figure stays on the browser page, the figure is frozen and marked
+          done instead, and Done on the last open figure stops the WebAgg
+          server so the script carries on without Ctrl+C.
 
         Multiple datasets of the same data type can be edited together (e.g.
         all range measurements regardless of which measurement model produced
@@ -348,8 +364,7 @@ class MeasurementEditing:
             Plot title override.
         """
         names = self._resolve_names(dataset_name)
-        self._build_lasso_figure(names, x_field, y_field, title)
-        plt.show()
+        self._show([self._build_lasso_figure(names, x_field, y_field, title)])
 
     def _resolve_names(self, dataset_name):
         """Resolve a dataset selector (str, list of str, or None = all) to a
@@ -372,9 +387,10 @@ class MeasurementEditing:
         all at once with a single ``plt.show()``.
 
         Each figure is fully interactive on its own (its own lasso plus the
-        Confirm / Show-Hide Rejected / Reset / Done buttons); committing writes
+        Show-Hide Rejected / Unflag / Reset / Confirm / Done buttons); committing writes
         the flags back to that dataset. Control returns once every figure has
-        been closed.
+        been closed: on WebAgg, once Done has been pressed on every figure
+        (or on Ctrl+C, as before).
 
         Use this instead of calling :meth:`lasso_editor` in a per-dataset loop.
         Looping blocks on each dataset's ``plt.show()``, which is clunky on
@@ -401,7 +417,65 @@ class MeasurementEditing:
             self._build_lasso_figure([name], x_field, y_field, title)
             for name in names
         ]
+        self._show(self._open_figs)
+
+    @staticmethod
+    def _show(figs):
+        """
+        Display the editor figures ``figs`` with a single ``plt.show()``.
+
+        Run from a script on WebAgg, ``plt.show()`` blocks in the server loop
+        until Ctrl+C, and closing a figure does not take it off the browser
+        page. The figures are marked so that their Done button
+        (:meth:`_close_figure`) can stop the server once the last open figure
+        is done. Under an event loop that is already running (a notebook),
+        ``plt.show()`` does not block and nothing is marked.
+        """
+        try:
+            asyncio.get_running_loop()
+            blocks = False
+        except RuntimeError:
+            blocks = True
+        serves = blocks and matplotlib.get_backend().lower() == "webagg"
+        for fig in figs:
+            fig._webagg_blocking = serves
         plt.show()
+
+    @staticmethod
+    def _close_figure(fig, widgets=()):
+        """
+        Close an editor figure from its Done button.
+
+        A figure marked by :meth:`_show` stays on the WebAgg page and keeps
+        receiving events after it is closed, so its ``widgets`` are switched
+        off and its title marked done first. Once no figure is left open, the
+        WebAgg server is stopped the way its own Ctrl+C handler does it, and
+        the blocking ``plt.show()`` returns.
+        """
+        on_webagg = getattr(fig, "_webagg_blocking", False)
+        if on_webagg:
+            for widget in widgets:
+                widget.set_active(False)
+            ax = fig.axes[0]
+            ax.set_title(f"{ax.get_title()}  |  done")
+            fig.canvas.draw()  # pushes the frame to the page right away
+        plt.close(fig)
+        if not on_webagg or plt.get_fignums():
+            return
+
+        import tornado.ioloop
+        from matplotlib.backends.backend_webagg import WebAggApplication
+
+        loop = tornado.ioloop.IOLoop.current()
+
+        def _stop():
+            loop.stop()
+            # Lets a later plt.show() in the same script serve again
+            WebAggApplication.started = False
+            if Verbosity.resolve() >= Verbosity.SUMMARY:
+                print("MeasurementEditing: all editor figures done, WebAgg server stopped")
+
+        loop.add_callback(_stop)
 
     def _build_lasso_figure(
         self,
@@ -432,6 +506,7 @@ class MeasurementEditing:
         x = np.concatenate(xs)
         y = np.concatenate(ys)
         sel = np.concatenate(sel_parts)  # working selection (True = rejected)
+        lassoed = np.zeros_like(sel)  # points of the last lasso, for [Unflag]
         owner = np.concatenate(owners)
         xy = np.column_stack([x, y])
 
@@ -455,6 +530,13 @@ class MeasurementEditing:
         scatter_out = ax.scatter(
             [], [], s=14, c=_C_OUTLIER, alpha=0.6, marker="x", zorder=3
         )
+        # Rings round the points of the last lasso, in the lasso's colour,
+        # between the points and the lasso line.
+        (rings,) = ax.plot(
+            [], [], linestyle="none", marker="o", markersize=9,
+            markerfacecolor="none", markeredgecolor=_LASSO_PROPS["color"],
+            markeredgewidth=1.0, zorder=4, label="Last lasso",
+        )
 
         ax.axhline(0, color="gray", linewidth=0.8, linestyle="--")
         ax.set_xlabel(x_field)
@@ -466,6 +548,7 @@ class MeasurementEditing:
                     for i in range(len(names))
                 ),
                 Patch(color=_C_OUTLIER, label="Rejected"),
+                rings,
             ],
             fontsize=9,
         )
@@ -486,6 +569,8 @@ class MeasurementEditing:
                 if m_out.any()
                 else np.empty((0, 2))
             )
+            m_ring = lassoed & _visible_mask()
+            rings.set_data(x[m_ring], y[m_ring])
             ax.set_title(
                 title
                 or f"Lasso Editor — {label}  |  {int(sel.sum())} outliers flagged"
@@ -512,18 +597,30 @@ class MeasurementEditing:
                 sel[inside] = False
             else:
                 sel[inside] = True
+            lassoed[:] = inside
             _refresh()
 
-        lasso = LassoSelector(ax, _lasso_callback, useblit=True)
+        # Blit only where the canvas can. From matplotlib 3.11 the selector
+        # makes its line animated whenever useblit is asked for, even on a
+        # canvas that cannot blit (WebAgg); the full redraws WebAgg falls
+        # back to skip animated artists, so the lasso was never painted.
+        lasso = LassoSelector(
+            ax,
+            _lasso_callback,
+            useblit=fig.canvas.supports_blit,
+            props=_LASSO_PROPS,
+        )
 
         # Buttons
-        ax_toggle = plt.axes([0.10, 0.04, 0.20, 0.06])
-        ax_reset = plt.axes([0.34, 0.04, 0.14, 0.06])
-        ax_confirm = plt.axes([0.52, 0.04, 0.14, 0.06])
-        ax_done = plt.axes([0.70, 0.04, 0.14, 0.06])
+        ax_toggle = plt.axes([0.06, 0.04, 0.20, 0.06])
+        ax_unflag = plt.axes([0.29, 0.04, 0.13, 0.06])
+        ax_reset = plt.axes([0.45, 0.04, 0.13, 0.06])
+        ax_confirm = plt.axes([0.61, 0.04, 0.13, 0.06])
+        ax_done = plt.axes([0.77, 0.04, 0.13, 0.06])
         btn_toggle = Button(
             ax_toggle, "Show/Hide Rejected", color="#fff3e0", hovercolor="#ffe0b2"
         )
+        btn_unflag = Button(ax_unflag, "Unflag", color="#f1f8e9", hovercolor="#dcedc8")
         btn_reset = Button(ax_reset, "Reset", color="#e8eaf6", hovercolor="#c5cae9")
         btn_confirm = Button(
             ax_confirm, "Confirm", color="#c8e6c9", hovercolor="#a5d6a7"
@@ -534,24 +631,34 @@ class MeasurementEditing:
             for i, name in enumerate(names):
                 new_flags = sel[owner == i].copy()
                 self._outlier_flags[name] = new_flags
-                print(
-                    f"[MeasurementEditing] Lasso: {int(new_flags.sum())} outliers "
-                    f"flagged in '{name}'."
-                )
+                if Verbosity.resolve() >= Verbosity.SUMMARY:
+                    print(
+                        f"MeasurementEditing: lasso, {int(new_flags.sum())} outliers "
+                        f"flagged in '{name}'"
+                    )
 
         def _on_confirm(_):
             # Commit, hide rejected points, rescale, and keep editing
             _commit()
             show_rejected[0] = False
+            lassoed[:] = False
             _refresh(rescale=True)
 
         def _on_done(_):
             _commit()
-            plt.close(fig)
+            self._close_figure(fig, fig._lasso_widgets)
 
         def _on_reset(_):
             sel[:] = False
+            lassoed[:] = False
             _refresh(rescale=True)
+
+        def _on_unflag(_):
+            # Only the ringed points: a hidden rejected point stays rejected
+            ringed = lassoed & _visible_mask()
+            sel[ringed] = False
+            lassoed[ringed] = False
+            _refresh()
 
         def _on_toggle(_):
             show_rejected[0] = not show_rejected[0]
@@ -561,9 +668,12 @@ class MeasurementEditing:
         btn_done.on_clicked(_on_done)
         btn_reset.on_clicked(_on_reset)
         btn_toggle.on_clicked(_on_toggle)
+        btn_unflag.on_clicked(_on_unflag)
 
         # Keep widget references alive for the lifetime of the figure
-        fig._lasso_widgets = (lasso, btn_toggle, btn_reset, btn_confirm, btn_done)
+        fig._lasso_widgets = (
+            lasso, btn_toggle, btn_unflag, btn_reset, btn_confirm, btn_done
+        )
 
         _refresh(rescale=True)
         return fig
@@ -644,10 +754,11 @@ class MeasurementEditing:
 
             newly[name] = np.nonzero(outside & keep)[0]
             self._outlier_flags[name] = self._outlier_flags[name] | outside
-            print(
-                f"[MeasurementEditing] Residual interval ({mean:.6g} +/- {half_width:.6g}): "
-                f"{newly[name].size} new outliers flagged in '{name}'."
-            )
+            if Verbosity.resolve() >= Verbosity.SUMMARY:
+                print(
+                    f"MeasurementEditing: residual interval ({mean:.6g} +/- {half_width:.6g}), "
+                    f"{newly[name].size} new outliers flagged in '{name}'"
+                )
         return newly
 
     # -----------------------------------
@@ -825,60 +936,8 @@ class MeasurementEditing:
             min_points=self._pass_min_points if min_pass_points is None else min_pass_points,
         )
 
-        global_median = float(np.median(residuals[keep]))
-        detrended = np.array(residuals, dtype=float)
-        for segment in segments:
-            fit_idx = segment[keep[segment]]
-            if fit_idx.size < 3:
-                # Too few points for a trend. Centre on the median of the whole
-                # dataset, never on the segment's own median: for a segment of
-                # one that subtracts the point from itself, so the residual is
-                # exactly zero and a gross outlier becomes invisible to the
-                # threshold below -- silently un-flagging the very points this
-                # filter exists to catch.
-                detrended[segment] = residuals[segment] - global_median
-                continue
-
-            # Centre and normalise the epoch before fitting. The times are
-            # absolute ephemeris seconds (~6.6e8) spanning a pass of a few
-            # thousand, so the raw feature is badly scaled for the solver. This
-            # is a pure reparameterisation -- the fitted line, and therefore
-            # ``detrended``, is unchanged -- applied identically to the fit and
-            # the prediction.
-            t0 = float(np.mean(times[fit_idx]))
-            t_scale = float(np.std(times[fit_idx])) or 1.0
-            t_fit = (times[segment] - t0) / t_scale
-            t_fit_keep = (times[fit_idx] - t0) / t_scale
-
-            # The residuals are centred and scaled too: good points and
-            # acquisition rows can span 1e5, which leaves the l-BFGS solver
-            # ill-conditioned even on a normalised epoch.
-            r_fit = residuals[fit_idx]
-            r_mid = float(np.median(r_fit))
-            r_scale = float(np.median(np.abs(r_fit - r_mid))) or (float(np.std(r_fit)) or 1.0)
-
-            huber = HuberRegressor()
-            try:
-                huber.fit(t_fit_keep[:, np.newaxis], (r_fit - r_mid) / r_scale)
-                detrended[segment] = residuals[segment] - (
-                    huber.predict(t_fit[:, np.newaxis]) * r_scale + r_mid
-                )
-            except Exception:
-                # scikit-learn's Huber solver aborts on residuals with an
-                # extreme dynamic range -- a single gross outlier among
-                # otherwise smooth values, which for sequential ranging is what
-                # a modulo wrap looks like (one point at -1.1e6 RU against a
-                # trend of ~2.2e3). That is exactly the case this filter exists
-                # to catch, so failing the whole run here would be perverse.
-                #
-                # Fall back to a constant detrend about the median. The linear
-                # trend is not removed, which makes the test slightly less
-                # sensitive, but the MAD scale and the rejection below are
-                # unaffected and the gross outlier is still caught on the next
-                # pass.
-                detrended[segment] = residuals[segment] - np.median(
-                    residuals[fit_idx]
-                )
+        # The per-pass trend, subtracted before the robust scale is taken
+        detrended = residuals - MeasurementEditing._huber_trend(residuals, times, keep, segments)
 
         median = np.median(detrended[keep])
         robust_std = mad_scale * np.median(np.abs(detrended[keep] - median))
@@ -920,6 +979,123 @@ class MeasurementEditing:
                     sigma_new = float(np.std(pooled, ddof=1))
 
         return new_flags, sigma_new
+
+    def huber_mad_trend(self, name, mad_scale=1.4826, pass_gap_sec=None, min_pass_points=None) -> dict:
+        """
+        The per-pass trend and robust scale :meth:`huber_mad_filter` tests a
+        dataset against, without flagging anything.
+
+        Steps 1 to 3 of :meth:`_huber_mad_evaluate`: the passes, the Huber
+        trend of each, and the MAD of the detrended residuals. A point lies
+        outside the filter's band when
+        ``|residual - trend - center| > n_sigma * scale``.
+
+        Parameters
+        ----------
+        name : str
+            Name of the dataset.
+        mad_scale : float, optional
+            Factor from the median absolute deviation to the scale, as in
+            :meth:`huber_mad_filter`. Defaults to 1.4826.
+        pass_gap_sec, min_pass_points : optional
+            As in :meth:`_huber_mad_evaluate`.
+
+        Returns
+        -------
+        dict
+            ``times`` and ``residuals`` (the dataset's ``t1`` and residual
+            columns), ``keep`` (points not already flagged), ``trend`` (per
+            point), ``center`` (median of the detrended kept residuals) and
+            ``scale`` (the robust scale). With fewer than three kept points the
+            trend is their median and the scale zero.
+        """
+        # Residuals, epochs and the points not yet flagged
+        dset = self._get_dataset(name)
+        residuals = np.array(dset.data["residuals"], dtype=float).ravel()
+        times = np.array(dset.data["t1"], dtype=float).ravel()
+        keep = ~np.asarray(self._outlier_flags[name], dtype=bool)
+        # Too few points for a trend or a scale
+        if int(keep.sum()) < 3:
+            middle = float(np.median(residuals[keep])) if keep.any() else 0.0
+            return {"times": times, "residuals": residuals, "keep": keep,
+                    "trend": np.full(residuals.shape, middle), "center": 0.0, "scale": 0.0}
+        # Steps 1-3 of the filter: passes, per-pass trend, MAD scale
+        segments = MeasurementEditing._pass_segments(
+            times,
+            gap_threshold_sec=self._pass_gap_sec if pass_gap_sec is None else pass_gap_sec,
+            keep=keep,
+            min_points=self._pass_min_points if min_pass_points is None else min_pass_points,
+        )
+        trend = MeasurementEditing._huber_trend(residuals, times, keep, segments)
+        detrended = residuals - trend
+        center = float(np.median(detrended[keep]))
+        scale = mad_scale * float(np.median(np.abs(detrended[keep] - center)))
+        return {"times": times, "residuals": residuals, "keep": keep, "trend": trend,
+                "center": center, "scale": scale}
+
+    @staticmethod
+    def _huber_trend(residuals, times, keep, segments) -> np.ndarray:
+        """
+        The trend :meth:`_huber_mad_evaluate` subtracts from each pass, one
+        value per point: a Huber line in time fitted to the pass's kept points,
+        the pass median when the fit fails, the dataset median for a pass with
+        fewer than three kept points.
+        """
+        # Deferred: scikit-learn takes most of a second to import, and only
+        # the editing filters need it
+        from sklearn.linear_model import HuberRegressor
+
+        global_median = float(np.median(residuals[keep]))
+        trend = np.full(residuals.shape, global_median)
+        for segment in segments:
+            fit_idx = segment[keep[segment]]
+            if fit_idx.size < 3:
+                # Too few points for a trend. Centre on the median of the whole
+                # dataset, never on the segment's own median: for a segment of
+                # one that subtracts the point from itself, so the residual is
+                # exactly zero and a gross outlier becomes invisible to the
+                # threshold below -- silently un-flagging the very points this
+                # filter exists to catch.
+                trend[segment] = global_median
+                continue
+
+            # Centre and normalise the epoch before fitting. The times are
+            # absolute ephemeris seconds (~6.6e8) spanning a pass of a few
+            # thousand, so the raw feature is badly scaled for the solver. This
+            # is a pure reparameterisation -- the fitted line, and therefore
+            # ``detrended``, is unchanged -- applied identically to the fit and
+            # the prediction.
+            t0 = float(np.mean(times[fit_idx]))
+            t_scale = float(np.std(times[fit_idx])) or 1.0
+            t_fit = (times[segment] - t0) / t_scale
+            t_fit_keep = (times[fit_idx] - t0) / t_scale
+
+            # The residuals are centred and scaled too: good points and
+            # acquisition rows can span 1e5, which leaves the l-BFGS solver
+            # ill-conditioned even on a normalised epoch.
+            r_fit = residuals[fit_idx]
+            r_mid = float(np.median(r_fit))
+            r_scale = float(np.median(np.abs(r_fit - r_mid))) or (float(np.std(r_fit)) or 1.0)
+
+            huber = HuberRegressor()
+            try:
+                huber.fit(t_fit_keep[:, np.newaxis], (r_fit - r_mid) / r_scale)
+                trend[segment] = huber.predict(t_fit[:, np.newaxis]) * r_scale + r_mid
+            except Exception:
+                # scikit-learn's Huber solver aborts on residuals with an
+                # extreme dynamic range -- a single gross outlier among
+                # otherwise smooth values, which for sequential ranging is what
+                # a modulo wrap looks like (one point at -1.1e6 RU against a
+                # trend of ~2.2e3). That is exactly the case this filter exists
+                # to catch, so failing the whole run here would be perverse.
+                #
+                # Fall back to a constant detrend about the median. The linear
+                # trend is not removed, which makes the test slightly less
+                # sensitive, but the MAD scale and the rejection below are
+                # unaffected and the gross outlier is still caught on the next
+                # pass.
+                trend[segment] = np.median(residuals[fit_idx])
+        return trend
 
     @staticmethod
     def _pass_segments(
@@ -1014,10 +1190,11 @@ class MeasurementEditing:
         if sigma_new is not None:
             self._refit_sigmas[name] = sigma_new
         n = int(new_flags.sum())
-        print(
-            f"[MeasurementEditing] Huber/MAD ({n_sigma}x): "
-            f"{n} new outliers flagged in '{name}'."
-        )
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(
+                f"MeasurementEditing: Huber/MAD ({n_sigma}x), "
+                f"{n} new outliers flagged in '{name}'"
+            )
         
     # -----------------------------------
     #     Chi-Squared Auto Filter
@@ -1048,6 +1225,9 @@ class MeasurementEditing:
         preview : bool
             If True, show a summary plot before applying flags.
         """
+        # Deferred like scikit-learn: scipy.stats is slow to import
+        from scipy.stats import chi2
+
         names = self._resolve_names(dataset_name) if dataset_name else list(self._outlier_flags.keys())
         threshold = chi2.ppf(chi2.cdf(sigma_scale**2, df=1), df=dof)
 
@@ -1097,6 +1277,9 @@ class MeasurementEditing:
         preview : bool
             If True, show the summary plots before applying flags.
         """
+        # Deferred like scikit-learn: scipy.stats is slow to import
+        from scipy.stats import chi2
+
         names = self._resolve_names(dataset_name)
         threshold = chi2.ppf(chi2.cdf(sigma_scale**2, df=1), df=dof)
 
@@ -1157,10 +1340,11 @@ class MeasurementEditing:
         """
         self._outlier_flags[name] = self._outlier_flags[name] | new_flags
         n = int(new_flags.sum())
-        print(
-            f"[MeasurementEditing] Chi-squared ({sigma_scale}σ): "
-            f"{n} new outliers flagged in '{name}'."
-        )
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(
+                f"MeasurementEditing: chi-squared ({sigma_scale}σ), "
+                f"{n} new outliers flagged in '{name}'"
+            )
 
     def _chi2_preview(
         self, name, residuals, sigma, chi2_vals, new_flags, threshold, sigma_scale
@@ -1508,23 +1692,26 @@ class MeasurementEditing:
         n = int(new_flags.sum())
 
         if curve.size == 0:
-            print(
-                f"[MeasurementEditing] Kurtosis (target {target_kurtosis}): "
-                f"'{name}' has fewer than 4 active points, nothing flagged."
-            )
+            if Verbosity.resolve() >= Verbosity.SUMMARY:
+                print(
+                    f"MeasurementEditing: kurtosis (target {target_kurtosis}), "
+                    f"'{name}' has fewer than 4 active points, nothing flagged"
+                )
             return
 
         k_start, k_end = curve[0], curve[n_remove]
-        print(
-            f"[MeasurementEditing] Kurtosis (target {target_kurtosis}): "
-            f"{n} new outliers flagged in '{name}' "
-            f"(kurtosis {k_start:.2f} → {k_end:.2f})."
-        )
-        if k_end > target_kurtosis:
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
             print(
-                f"[MeasurementEditing] WARNING: '{name}' is still at kurtosis "
-                f"{k_end:.2f} after removing the {n}-point cap — raise "
-                f"max_fraction to keep trimming."
+                f"MeasurementEditing: kurtosis (target {target_kurtosis}), "
+                f"{n} new outliers flagged in '{name}' "
+                f"(kurtosis {k_start:.2f} → {k_end:.2f})"
+            )
+        if k_end > target_kurtosis:
+            warnings.warn(
+                f"MeasurementEditing: '{name}' is still at kurtosis "
+                f"{k_end:.2f} after removing the {n}-point cap; raise "
+                f"max_fraction to keep trimming",
+                RuntimeWarning,
             )
 
     def _kurtosis_preview(
@@ -1669,11 +1856,12 @@ class MeasurementEditing:
 
         Parameters
         ----------
-        t_start : float or str
-            Start of the window. Either a numeric epoch (seconds) or ISO 8601 string
-            (e.g. "2024-01-01T00:00:00").
-        t_end : float or str
-            End of the window (same format as t_start).
+        t_start : float, str or EpochArray
+            Start of the window: TDB seconds past J2000, a time string (UTC
+            unless it names another scale, e.g. "2024-01-01T00:00:00"), or an
+            EpochArray in any time system (see :meth:`_to_epoch`).
+        t_end : float, str or EpochArray
+            End of the window (same formats as t_start).
         dataset_name : str, list of str, or None
             Dataset(s) to apply to. ``None`` applies to all datasets.
         action : str
@@ -1694,16 +1882,18 @@ class MeasurementEditing:
 
             if action == "flag":
                 self._outlier_flags[name][in_win] = True
-                print(
-                    f"[MeasurementEditing] Date range: {n} measurements flagged "
-                    f"in '{name}' between {t_start} and {t_end}."
-                )
+                if Verbosity.resolve() >= Verbosity.SUMMARY:
+                    print(
+                        f"MeasurementEditing: date range, {n} measurements flagged "
+                        f"in '{name}' between {t_start} and {t_end}"
+                    )
             elif action == "unflag":
                 self._outlier_flags[name][in_win] = False
-                print(
-                    f"[MeasurementEditing] Date range: {n} measurements unflagged "
-                    f"in '{name}' between {t_start} and {t_end}."
-                )
+                if Verbosity.resolve() >= Verbosity.SUMMARY:
+                    print(
+                        f"MeasurementEditing: date range, {n} measurements unflagged "
+                        f"in '{name}' between {t_start} and {t_end}"
+                    )
             else:
                 raise ValueError(f"action must be 'flag' or 'unflag', got '{action}'.")
 
@@ -1717,7 +1907,8 @@ class MeasurementEditing:
         * **Flag**   — apply :meth:`date_range_filter` with ``action='flag'`` to
           all target datasets for the entered epoch range.
         * **Unflag** — apply :meth:`date_range_filter` with ``action='unflag'``.
-        * **Done**   — close the figure and return.
+        * **Done**   — close the figure and return (on WebAgg: freeze the
+          figure and stop the server, see :meth:`lasso_editor`).
 
         Both text boxes accept numeric epoch strings (seconds, e.g.
         ``"705427200.0"``) or ISO 8601 date strings (e.g.
@@ -1786,7 +1977,7 @@ class MeasurementEditing:
                 t0 = self._to_epoch(tb_t0.text.strip())
                 t1 = self._to_epoch(tb_t1.text.strip())
             except Exception as e:
-                print(f"[MeasurementEditing] Bad date input: {e}")
+                print(f"MeasurementEditing: bad date input: {e}")
                 return
             for nm in names:
                 self.date_range_filter(t0, t1, dataset_name=nm, action=action)
@@ -1794,10 +1985,14 @@ class MeasurementEditing:
 
         btn_flag.on_clicked(lambda _: _apply("flag"))
         btn_unflag.on_clicked(lambda _: _apply("unflag"))
-        btn_close.on_clicked(lambda _: plt.close(fig))
+        btn_close.on_clicked(
+            lambda _: self._close_figure(
+                fig, (tb_t0, tb_t1, btn_flag, btn_unflag, btn_close)
+            )
+        )
 
         _refresh()
-        plt.show()
+        self._show([fig])
 
     # -----------------------------------
     #     Isolation Forest
@@ -1948,6 +2143,10 @@ class MeasurementEditing:
         new_flags : numpy.ndarray of bool
             Points this filter would newly flag.
         """
+        # Deferred: scikit-learn takes most of a second to import, and only
+        # the editing filters need it
+        from sklearn.ensemble import IsolationForest
+
         dsets = [self._get_dataset(name) for name in names]
         columns = [np.asarray(d.data["residuals"], dtype=float).ravel() for d in dsets]
         points = np.column_stack(columns)
@@ -2006,16 +2205,18 @@ class MeasurementEditing:
 
         label = " + ".join(names)
         if threshold is None:
-            print(
-                f"[MeasurementEditing] {label}: fewer than "
-                f"{self._isolation_forest_min_points} active points, left "
-                "untouched."
-            )
+            if Verbosity.resolve() >= Verbosity.SUMMARY:
+                print(
+                    f"MeasurementEditing: {label}, fewer than "
+                    f"{self._isolation_forest_min_points} active points, left "
+                    "untouched"
+                )
         else:
-            print(
-                f"[MeasurementEditing] {label}: flagged {n_new} point(s) "
-                f"above the knee threshold {threshold:.4f}."
-            )
+            if Verbosity.resolve() >= Verbosity.SUMMARY:
+                print(
+                    f"MeasurementEditing: {label}, {n_new} new outliers flagged "
+                    f"above the knee threshold {threshold:.4f}"
+                )
 
     def _build_isolation_forest_figure(
         self, names, points, scores, threshold, new_flags
@@ -2227,7 +2428,8 @@ class MeasurementEditing:
         """
         for dset in self._datasets:
             dset.data["outlier_flag"] = self._outlier_flags[dset.set_name].copy()
-        print("[MeasurementEditing] Outlier flags written back to all datasets.")
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print("MeasurementEditing: outlier flags written back to all datasets")
 
     def get_datasets(self):
         """
@@ -2242,7 +2444,7 @@ class MeasurementEditing:
 
     def summary(self):
         """Print a per-dataset summary of flagged vs. total measurements."""
-        print("\n── MeasurementEditing Summary ──")
+        Verbosity.heading("MeasurementEditing: summary")
         for name, flags in self._outlier_flags.items():
             total = len(flags)
             flagged = int(flags.sum())
@@ -2263,7 +2465,8 @@ class MeasurementEditing:
         names = [dataset_name] if dataset_name else list(self._outlier_flags.keys())
         for name in names:
             self._outlier_flags[name][:] = False
-        print(f"[MeasurementEditing] Flags reset for: {names}")
+        if Verbosity.resolve() >= Verbosity.SUMMARY:
+            print(f"MeasurementEditing: flags reset for {names}")
 
     # -----------------------------------
     #     Internals
@@ -2299,16 +2502,35 @@ class MeasurementEditing:
     @staticmethod
     def _to_epoch(value):
         """
-        Convert value to a float epoch (seconds).
-        Accepts floats/ints directly, or ISO 8601 strings via datetime.fromisoformat.
+        Convert a window bound to TDB seconds past J2000, the time scale of the
+        datasets' ``t1``/``t2``/``t3`` columns it is compared with.
+
+        Parameters
+        ----------
+        value : float, int, str or EpochArray
+            A number is taken as TDB seconds past J2000 already, as is a string
+            that reads as one (``'886950000'``, ``'8.8695e8'``). Any other
+            string is a time string SPICE parses (``str2et``): a calendar or
+            ISO 8601 date, UTC unless it names another scale (e.g.
+            ``'2024-01-01T00:00:00'``, ``'2024 JAN 01 00:00:00 TDB'``). An
+            :class:`~scarabaeus.EpochArray` gives its first epoch, in whatever
+            time system it is defined in.
+
+        Returns
+        -------
+        float
+            TDB seconds past J2000.
         """
-        if isinstance(value, (int, float, np.floating)):
+        if isinstance(value, (int, float, np.floating, np.integer)):
             return float(value)
+        if hasattr(value, "et"):
+            return float(np.asarray(value.et, dtype=float).ravel()[0])
         if isinstance(value, str):
             try:
                 # handles '886950000', '8.8695e8', '8.8695E+08' but not '8.8695*1e8'
                 return float(value.replace("*", "e").replace("x", "e"))
             except ValueError:
-                dt = datetime.fromisoformat(value)
-                return dt.timestamp()
+                # A date: SPICE reads it in its own scale (UTC by default),
+                # not the POSIX seconds of datetime.timestamp()
+                return float(SpiceManager.cal2et(value))
         raise TypeError(f"Cannot convert {type(value)} to epoch.")

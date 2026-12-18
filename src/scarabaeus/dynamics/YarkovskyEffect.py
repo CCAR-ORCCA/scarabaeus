@@ -8,7 +8,7 @@ from scarabaeus import (
     ArrayWUnits,
     Units,
 )
-import numpy as np
+import scarabaeus.utils.NumpyWrapper as np
 
 kg, km, sec, N, unitless = Units.get_units(["kg", "km", "sec", "N", "unitless"])
 
@@ -87,7 +87,7 @@ class YarkovskyEffect(DynamicModel):
         if r0 is None:
             self._r0_km = 1.495978707e8  # 1 au in km
         else:
-            self._r0_km = float(r0.to(km).values)
+            self._r0_km = float(ArrayWUnits.get_value_in_target_units(r0, km))
 
         # A body is Yarkovsky-active when the propagated state carries its
         # parameter; that is checked per evaluation by _is_active, so no state
@@ -107,6 +107,18 @@ class YarkovskyEffect(DynamicModel):
     def param_name(self) -> str:
         """Name of the A2 Yarkovsky parameter as stored in the state (e.g. ``"A2_yark"``)."""
         return self._param_name
+
+    @property
+    def depends_on_velocity(self) -> bool:
+        """
+        Whether the acceleration is a function of velocity.
+
+        Always True: the along-track direction is
+        :math:`\\hat{\\mathbf t} = \\mathbf v/\\lVert\\mathbf v\\rVert`. The force
+        model reads this to add
+        :math:`\\partial \\mathbf a / \\partial \\mathbf v` to the A matrix.
+        """
+        return True
 
     @property
     def yarkovsky_bodies(self) -> set[int]:
@@ -197,8 +209,8 @@ class YarkovskyEffect(DynamicModel):
             )
 
         v = current_state[key]
-        v = v.values if hasattr(v, "values") else np.asarray(v)
-        return np.asarray(v, dtype=float)
+        v = v.values if hasattr(v, "values") else v
+        return np.atleast_1d(v).astype(float).reshape(3)
 
     # ----------------#
     #      Methods    #
@@ -234,7 +246,7 @@ class YarkovskyEffect(DynamicModel):
         if not self._is_active(spice_id, current_state):
             return np.zeros(3, dtype=float)
 
-        r_vec = np.asarray(position, dtype=float)
+        r_vec = np.atleast_1d(position).astype(float).reshape(3)
         r = np.linalg.norm(r_vec)
         if r == 0.0:
             return np.zeros(3, dtype=float)
@@ -271,7 +283,7 @@ class YarkovskyEffect(DynamicModel):
         if not self._is_active(spice_id, current_state):
             return np.zeros(3, dtype=float)
 
-        r_vec = np.asarray(position, dtype=float)
+        r_vec = np.atleast_1d(position).astype(float).reshape(3)
         r = np.linalg.norm(r_vec)
         if r == 0.0:
             return np.zeros(3, dtype=float)
@@ -331,7 +343,7 @@ class YarkovskyEffect(DynamicModel):
         if not self._is_active(spice_id, current_state):
             return np.zeros((3, 3), dtype=float)
 
-        r_vec = np.asarray(position, dtype=float).reshape(3)
+        r_vec = np.atleast_1d(position).astype(float).reshape(3)
         r = np.linalg.norm(r_vec)
         if r == 0.0:
             return np.zeros((3, 3), dtype=float)
@@ -378,7 +390,7 @@ class YarkovskyEffect(DynamicModel):
         if not self._is_active(spice_id, current_state):
             return np.zeros((3, 3), dtype=float)
 
-        r_vec = np.asarray(position, dtype=float).reshape(3)
+        r_vec = np.atleast_1d(position).astype(float).reshape(3)
         r = np.linalg.norm(r_vec)
         if r == 0.0:
             return np.zeros((3, 3), dtype=float)
@@ -388,7 +400,6 @@ class YarkovskyEffect(DynamicModel):
         except ValueError:
             return np.zeros((3, 3), dtype=float)
 
-        v_vec = np.asarray(v_vec, dtype=float).reshape(3)
         v_norm = np.linalg.norm(v_vec)
         if v_norm == 0.0:
             return np.zeros((3, 3), dtype=float)

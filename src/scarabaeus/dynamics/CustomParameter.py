@@ -7,12 +7,6 @@ from scarabaeus import (
 
 import numpy as np
 
-km, sec = Units.get_units(["km", "sec"])
-
-# Units of an acceleration contribution, built once: every CustomParameter
-# derives its partial-derivative units from it.
-_U_KM_S2 = km * sec**-2
-
 
 class CustomParameter:
     """ Declaration of a user-defined solve-for parameter of a custom force model.
@@ -52,9 +46,11 @@ class CustomParameter:
     dimension : int, optional
         Number of scalar elements. Defaults to 1.
     units : Units, optional
-        Units of the parameter itself. Used for the state-vector physical-type
-        check and to label the partial derivatives. ``None`` (default) means
-        dimensionless / unchecked.
+        Units a :class:`~scarabaeus.CustomDynamicModel` reads the parameter
+        in. The :class:`~scarabaeus.Propagator` converts a state value given
+        in other units of the same dimension to these before the model sees
+        it, and the user callables and their Jacobians work in them.
+        ``None`` (default) means the value is read as given.
     default : float or array_like, optional
         Fallback value used when the parameter is absent from the propagated
         state (i.e. when the model runs without estimating it). Defaults to
@@ -176,19 +172,6 @@ class CustomParameter:
                 )
             self._step = step_values
 
-        # Units of d(acceleration)/d(parameter), precomputed once: the STM block
-        # is rebuilt on every RHS evaluation during propagation.
-        self._acceleration_partial_units = (
-            _U_KM_S2 if units is None else _U_KM_S2 / units
-        )
-
-        # Units of the parameter's own equation of motion and of its Jacobians.
-        self._rate_units = sec**-1 if units is None else units / sec
-        self._rate_partial_units = {
-            "position": self._rate_units / km,
-            "velocity": self._rate_units / (km / sec),
-        }
-
         if register:
             StateDefinition.register_custom_parameter(
                 self._name,
@@ -211,7 +194,7 @@ class CustomParameter:
 
     @property
     def units(self) -> Units | None:
-        """Units of the parameter value, or ``None`` when dimensionless."""
+        """Units the model reads the parameter in, or ``None`` when read as given."""
         return self._units
 
     @property
@@ -248,32 +231,6 @@ class CustomParameter:
     def partial_dynamics_by_velocity(self):
         """User callable returning :math:`\\partial \\dot p / \\partial \\mathbf v`, or ``None``."""
         return self._partial_dynamics_by_velocity
-
-    @property
-    def acceleration_partial_units(self) -> Units:
-        """Units of :math:`\\partial \\mathbf a / \\partial p`."""
-        return self._acceleration_partial_units
-
-    @property
-    def rate_units(self) -> Units:
-        """Units of :math:`\\dot p`."""
-        return self._rate_units
-
-    def rate_partial_units(self, with_respect_to: str) -> Units:
-        """
-        Units of a Jacobian of :math:`\\dot p` w.r.t. position or velocity.
-
-        Parameters
-        ----------
-        with_respect_to : str
-            ``"position"`` or ``"velocity"``.
-
-        Returns
-        -------
-        Units
-            Units of the requested Jacobian block.
-        """
-        return self._rate_partial_units[with_respect_to]
 
     # endregion Properties #
     # ----------------------#

@@ -1,0 +1,28 @@
+{
+    "BodyName": "Planet Peebo",
+    "ReferenceRadius": 10000,
+    "GravitationalParameter": 100000.0,
+    "Normalized": false,
+    "MaxDegree": 1,
+    "Coefficients": [
+        {
+            "degree":0,
+            "order":0,
+            "Cnm":1.000000000000000E-01,
+            "Snm":0.000000000000000E+00
+        },
+        {
+            "degree":1,
+            "order":0,
+            "Cnm":2.000000000000000E-02,
+            "Snm":0.000000000000000E+00
+        },
+        {
+            "degree":1,
+            "order":1,
+            "Cnm":3.000000000000000E-03,
+            "Snm":0.000000000000000E+00
+        }
+    ],
+    "source":"Zack's mind palace"
+}

@@ -124,7 +124,7 @@ class ForceModelRotation(ForceModel):
     def _collect_partials(
         self,
         name: str,
-        position: ArrayWUnits,
+        position: np.ndarray,
         current_state: dict,
         epoch: float,
         body: CelestialBody,
@@ -142,7 +142,7 @@ class ForceModelRotation(ForceModel):
         ----------
         name : str
             Partial-derivative key (e.g. ``"alpha@-10_by_omega@-10"``).
-        position : ArrayWUnits
+        position : numpy.ndarray
             Spacecraft position in km. Reserved for future use.
         current_state : dict
             Current state parameters. Reserved for future use.
@@ -163,7 +163,7 @@ class ForceModelRotation(ForceModel):
     def _collect_parameter_dynamics(
         self,
         name: str,
-        position: ArrayWUnits,
+        position: np.ndarray,
         current_state: dict,
         epoch: float,
         body: CelestialBody,
@@ -181,7 +181,7 @@ class ForceModelRotation(ForceModel):
         ----------
         name : str
             Parameter name whose ODE is requested.
-        position : ArrayWUnits
+        position : numpy.ndarray
             Spacecraft position in km. Reserved for future use.
         current_state : dict
             Current state parameters. Reserved for future use.

@@ -10,7 +10,6 @@ from scarabaeus import (
     EpochArray,
     Spacecraft,
     Instrument,
-    Noise,
     StateDefinition,
 )
 
@@ -137,6 +136,9 @@ class RangeRateIdeal(Measurement):
             observed_meas=obs_quantities_rangerate,
         )
     """
+
+    # Units of the computed range rate and of the files the model writes
+    _MEAS_UNITS = km / sec
 
     # --------------------#
     # region Constructor #
@@ -296,12 +298,14 @@ class RangeRateIdeal(Measurement):
         for epoch in epoch_array:
             bias_awu = self._bias_at_epoch(_bias_full, epoch)
 
-            relative_state = self._relative_state(target, epoch, frame)
-
-
-            range_meas = relative_state[0:3].norm()
-            # Get range rate measurement as AWU
-            range_rate_meas = (relative_state[0:3] @ relative_state[3:6]) / range_meas
+            # km and km/s (Measurement._relative_state): the range rate is
+            # taken on the values, then given its units, km/s
+            rel = np.asarray(
+                self._relative_state(target, epoch, frame).values, dtype=float
+            ).reshape(-1)
+            range_rate_meas = ArrayWUnits(
+                (rel[0:3] @ rel[3:6]) / np.linalg.norm(rel[0:3]), km / sec
+            )
 
             # Apply bias
             if bias_awu is not None:
@@ -309,10 +313,9 @@ class RangeRateIdeal(Measurement):
 
             # Add noise if requested
             if noisy:
-                range_rate_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma.values,
-                    units=self.sigma.units,
+                range_rate_meas += ArrayWUnits(
+                    self._measurement_noise(range_rate_meas.units),
+                    range_rate_meas.units,
                 )
             meas_list.append(range_rate_meas)  # list of AWU measurements
 
@@ -361,23 +364,13 @@ class RangeRateIdeal(Measurement):
            Orbit Determination*. Elsevier Academic Press. ISBN
            978-0-12-683630-1, p. 161, eq. 4.2.6.
         """
-        range_val = relative_state[0:3].norm()
-        range_rate = (relative_state[0:3] @ relative_state[3:6]) / range_val
-        h_tilde = [
-            (
-                (relative_state[3] / range_val)
-                - (relative_state[0] * range_rate) / (range_val * range_val)
-            ).values,
-            (
-                (relative_state[4] / range_val)
-                - (relative_state[1] * range_rate) / (range_val * range_val)
-            ).values,
-            (
-                (relative_state[5] / range_val)
-                - (relative_state[2] * range_rate) / (range_val * range_val)
-            ).values,
-        ]
-        return np.array(h_tilde)
+        # km and km/s (Measurement._relative_state): plain values, since the
+        # units arithmetic of each product costs more than the epoch's update
+        rel = np.asarray(relative_state.values, dtype=float).reshape(-1)
+        position, velocity = rel[0:3], rel[3:6]
+        range_val = np.linalg.norm(position)
+        range_rate = (position @ velocity) / range_val
+        return velocity / range_val - position * range_rate / (range_val * range_val)
 
     # velocity
     def _compute_h_tilde_vel(self, relative_state: ArrayWUnits) -> list:
@@ -405,13 +398,10 @@ class RangeRateIdeal(Measurement):
            Orbit Determination*. Elsevier Academic Press. ISBN
            978-0-12-683630-1, p. 161, eq. 4.2.6.
         """
-        range_val = relative_state[0:3].norm()
-        h_tilde = [
-            (relative_state[0] / range_val).values,
-            (relative_state[1] / range_val).values,
-            (relative_state[2] / range_val).values,
-        ]
-        return np.array(h_tilde)
+        # km and km/s (Measurement._relative_state): plain values, since the
+        # units arithmetic of each product costs more than the epoch's update
+        rel = np.asarray(relative_state.values, dtype=float).reshape(-1)
+        return rel[0:3] / np.linalg.norm(rel[0:3])
 
     # eta_srp
     def _compute_h_tilde_eta_srp(self) -> list:
@@ -562,9 +552,10 @@ class RangeRateIdeal(Measurement):
                 elif "rangerate_bias" in state_allowed and state_allowed[
                     "rangerate_bias"
                 ][2].match(component):
+                    # Per unit the bias is given in, the range rate in km/s
                     h_tilde.extend(
                         self._bias_partials(
-                            component, component_def[1], comp_body, epoch
+                            component, component_def[1], comp_body, epoch, km / sec
                         )
                     )
                 elif any(
@@ -577,7 +568,7 @@ class RangeRateIdeal(Measurement):
                     # Range rate sees the station through both its position and
                     # its velocity, so the chain rule needs both partials.
                     h_tilde.extend(self._compute_h_tilde_station(
-                        component_def, epoch.times.values, frame,
+                        component_def, epoch.et, frame,
                         self._compute_h_tilde_pos(relative_state),
                         self._compute_h_tilde_vel(relative_state))[0])
 

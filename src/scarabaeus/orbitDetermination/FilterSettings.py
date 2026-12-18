@@ -19,9 +19,22 @@ class FilterSettings:
     Parameters
     ----------
     initial_covariance : CovarianceMatrix
-        Initial covariance matrix :math:`P_0`.
-    initial_deviation : np.ndarray, optional
-        Initial state deviation :math:`x_0`. ``None`` means zero deviation.
+        Initial covariance matrix :math:`P_0`. The filter converts each
+        variance to the square of the units its state element is integrated in
+        (km and km/s, and :attr:`~scarabaeus.StateDefinition.MODEL_UNITS` for
+        the parameters the force models read); a dimensionless variance is
+        taken as already in them. Each body's position and velocity are then
+        rotated from the covariance's ``frame`` (a SPICE frame, or ``'RTN'``)
+        to the base frame the state is integrated in.
+    initial_deviation : np.ndarray or list of ArrayWUnits and ArrayWFrame, optional
+        A priori state deviation :math:`\\bar x_0`: the a priori state is the
+        initial state of the propagator plus it, and the filters take it as
+        the mean of the prior. Numbers are in the base frame and the units the
+        state is integrated in (km and km/s, and
+        :attr:`~scarabaeus.StateDefinition.MODEL_UNITS`). One quantity per
+        state component may be in any units of its dimension and, for a
+        position or velocity, any frame: the filter converts them, each
+        body's position and velocity together. ``None`` means zero deviation.
     process_noise : ProcessNoiseSettings or list of ProcessNoiseSettings, optional
         Process noise model configuration, one per noised body (see
         :attr:`~scarabaeus.ProcessNoiseSettings.body`). ``None`` disables
@@ -52,6 +65,37 @@ class FilterSettings:
         a list of strings = a specific subset.
     editing_kwargs : dict, optional
         Extra keyword arguments forwarded to the editing method.
+    editing_start_iteration : int, optional
+        First :meth:`FilterOD.fit` iteration whose residuals are edited;
+        iteration 1 is the one about the a priori trajectory. Defaults to
+        ``1``. With a poor a priori, a statistical method (``'chi2'``,
+        ``'kurtosis'``) flags most residuals on that pass: start at 2, and
+        set ``editing_accumulate=False``, to edit about a converged reference.
+    editing_accumulate : bool, optional
+        If ``True``, a point flagged in one iteration stays flagged in every
+        later one. If ``False``, each iteration's residuals are edited from
+        scratch, so a point flagged about an earlier, worse reference comes
+        back once the reference fits it. Flags stored on the observations
+        (``ObsData.meas_outliers``) apply either way. Defaults to ``True``.
+    stochastic_batches : bool, optional
+        How the filters carry the batches of a batched acceleration
+        (``a_pfogm``, ``a_ppoly``) whose propagation keeps a structured STM
+        history. ``True`` (the default) treats them as stochastic parameters
+        (Bierman 1977, ch. VII): the filter state holds only the batches
+        active at the current epoch; a batch enters at the start of its
+        window with its a priori and leaves at its end, its information
+        kept. The sequential filters (:class:`~scarabaeus.LKF`,
+        :class:`~scarabaeus.SRIF`) keep it for the smoother, and
+        :meth:`~scarabaeus.FilterOD.fit` smooths every iteration so that
+        every batch is estimated from all the data and the reference is moved
+        by the smoothed solution. The batch filters
+        (:class:`~scarabaeus.LSB`, :class:`~scarabaeus.SRIFB`) move a closed
+        batch into the epoch state, which carries its effect on the later
+        data (Bierman 1977, appendix VII.B), and keep its rows to put the
+        whole state back together where they solve, so their solution is
+        the one with every batch in the state. Either way the per-epoch
+        covariances hold the states in the filter at that epoch. ``False``
+        keeps every batch in the filter state for the whole arc.
 
     See Also
     --------
@@ -66,6 +110,9 @@ class FilterSettings:
     omitted, an all-default :class:`~scarabaeus.OutputSettings` is created
     automatically.
     """
+
+    class StochasticBatchesError(ValueError):
+        """``stochastic_batches`` is not a bool."""
 
     # ------------------------------------------------------------------
     # Properties
@@ -82,7 +129,8 @@ class FilterSettings:
 
     @property
     def initial_deviation(self) -> Optional[np.ndarray]:
-        """Initial state deviation :math:`x_0`. ``None`` means zero deviation."""
+        """A priori state deviation :math:`\\bar x_0`, as given (see the class
+        docstring). ``None`` means zero deviation."""
         return self._initial_deviation
 
     @initial_deviation.setter
@@ -155,6 +203,47 @@ class FilterSettings:
         self._editing_datasets = value
 
     @property
+    def editing_start_iteration(self) -> int:
+        """First iteration whose residuals are edited; iteration 1 is the
+        one about the a priori trajectory."""
+        return self._editing_start_iteration
+
+    @editing_start_iteration.setter
+    def editing_start_iteration(self, value):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+            raise ValueError(
+                f"editing_start_iteration must be an integer of at least 1, got {value!r}."
+            )
+        self._editing_start_iteration = int(value)
+
+    @property
+    def editing_accumulate(self) -> bool:
+        """Whether a point flagged in one iteration stays flagged in every
+        later one, rather than each iteration being edited from scratch."""
+        return self._editing_accumulate
+
+    @editing_accumulate.setter
+    def editing_accumulate(self, value):
+        if not isinstance(value, (bool, np.bool_)):
+            raise ValueError(f"editing_accumulate must be True or False, got {value!r}.")
+        self._editing_accumulate = bool(value)
+
+    @property
+    def stochastic_batches(self) -> bool:
+        """Whether the filters carry only the active batches of a batched
+        acceleration, as stochastic parameters (see the class docstring)."""
+        return self._stochastic_batches
+
+    @stochastic_batches.setter
+    def stochastic_batches(self, value):
+        # Strict bool: 0/1 or strings are rejected
+        if not isinstance(value, (bool, np.bool_)):
+            raise self.StochasticBatchesError(
+                f"stochastic_batches must be True or False, got {value!r}."
+            )
+        self._stochastic_batches = bool(value)
+
+    @property
     def editing_kwargs(self) -> Optional[Dict]:
         """Extra keyword arguments forwarded to the editing method.
         E.g. ``{"sigma_scale": 4.0}`` for ``'chi2'``, or
@@ -182,6 +271,9 @@ class FilterSettings:
         editing_method: Optional[str] = None,
         editing_datasets: Optional[str | list] = None,
         editing_kwargs: Optional[Dict] = None,
+        editing_start_iteration: int = 1,
+        editing_accumulate: bool = True,
+        stochastic_batches: bool = True,
     ):
         self.initial_covariance = initial_covariance
         self.initial_deviation = initial_deviation
@@ -192,3 +284,6 @@ class FilterSettings:
         self.editing_method = editing_method
         self.editing_datasets = editing_datasets
         self.editing_kwargs = editing_kwargs
+        self.editing_start_iteration = editing_start_iteration
+        self.editing_accumulate = editing_accumulate
+        self.stochastic_batches = stochastic_batches

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 from scarabaeus import (
+    ArrayWUnits,
+    Units,
     Body,
     EpochArray,
     StateArray,
@@ -32,11 +34,16 @@ class FirstOrderGaussMarkov(DynamicModel):
     The :math:`\\beta_i` can be estimated as static parameters via
     ``("beta_fogm", spice_id)`` state entries.
 
-    In deterministic propagation only the drift term is used:
+    In deterministic propagation, without the process noise, this has the
+    closed-form solution
 
     .. math::
 
-        \\dot{\\mathbf a}_{gm} = -\\mathbf B \\, \\mathbf a_{gm}
+        \\mathbf a_{gm}(t) = e^{-\\mathbf B (t - t_0)}\\,\\mathbf a_{gm}(t_0),
+
+    which :class:`~scarabaeus.Propagator` applies to the state and to its rows
+    of the state transition matrix instead of integrating them
+    (:meth:`_transition`).
 
     The continuous-time process noise intensity consistent with the stationary
     first-order Gauss-Markov model is:
@@ -57,11 +64,11 @@ class FirstOrderGaussMarkov(DynamicModel):
         Spacecraft object associated with the propagated body.
     base_frame : Frame
         Reference frame of the propagator.
-    default_beta : np.ndarray, optional
-        Default inverse correlation coefficients
-        :math:`[\\beta_x, \\beta_y, \\beta_z]` in 1/TU.  Used when
-        ``beta_fogm`` is not found in the state array.  Defaults to
-        isotropic unit decay ``[1, 1, 1]``.
+    default_beta : ArrayWUnits, optional
+        Inverse correlation times :math:`[\\beta_x, \\beta_y, \\beta_z]`, of
+        dimension 1/time, one for every axis or one per axis. Used when
+        ``beta_fogm`` is not found in the state array. Without it the state
+        must carry ``beta_fogm``: the model has no rate of its own.
     frame : str, optional
         Frame the components of :math:`\\mathbf a_{gm}` (and of
         :math:`\\boldsymbol\\beta`) are expressed in: ``"inertial"`` (the
@@ -73,6 +80,17 @@ class FirstOrderGaussMarkov(DynamicModel):
     relative_body : str or Body, optional
         Body the RTN triad is built about, when that is not the propagation
         origin. Defaults to the propagation origin.
+
+    Raises
+    ------
+    BetaUnitsError
+        If ``default_beta`` is not an ArrayWUnits of dimension 1/time.
+    BetaSizeError
+        If ``default_beta`` has neither 1 nor 3 components.
+    DynamicalUtils.InvalidFrameError
+        If ``frame`` is not one of the supported frames.
+    DynamicalUtils.MissingBodyFixedFrameError
+        If ``frame="body_fixed"`` is requested without ``body_fixed_frame``.
 
     See Also
     --------
@@ -93,8 +111,8 @@ class FirstOrderGaussMarkov(DynamicModel):
 
     The Gauss-Markov state lives in the chosen frame: in ``"RTN"`` its three
     components are radial, along-track and cross-track, each with its own
-    correlation time, and the drift :math:`-\\mathbf B\\,\\mathbf a_{gm}`
-    acts on those components. Only the applied acceleration
+    correlation time, and the decay :math:`e^{-\\mathbf B (t - t_0)}` acts
+    on those components. Only the applied acceleration
     :math:`\\mathbf T\\,\\mathbf a_{gm}` is rotated, so
     :math:`\\partial \\mathbf a / \\partial \\mathbf a_{gm} = \\mathbf T`.
     The RTN triad is built from the state, which adds the position and
@@ -103,8 +121,8 @@ class FirstOrderGaussMarkov(DynamicModel):
 
     The model is linear in :math:`\\mathbf a_{gm}` for fixed :math:`\\mathbf B`.
     If process noise is needed in a filter, this class provides the deterministic
-    drift and Jacobians; the user should inject the corresponding process noise
-    covariance separately.
+    transition and Jacobians; the user should inject the corresponding process
+    noise covariance separately.
 
     References
     ----------
@@ -138,12 +156,23 @@ class FirstOrderGaussMarkov(DynamicModel):
         )
     """
 
+    class BetaUnitsError(ValueError):
+        """Raised when the decay rates are not an ArrayWUnits of dimension
+        1/time."""
+
+    class BetaSizeError(ValueError):
+        """Raised when the decay rates have neither 1 nor 3 components."""
+
+    class MissingBetaError(ValueError):
+        """Raised when the decay rates are needed and neither the state
+        (``beta_fogm``) nor the model (``default_beta``) gives them."""
+
     def __init__(
         self,
         origin: Body,
         spacecraft: Spacecraft,
         base_frame: Frame,
-        default_beta: np.ndarray | None = None,
+        default_beta: ArrayWUnits | None = None,
         frame: str = "inertial",
         body_fixed_frame=None,
         relative_body=None,
@@ -161,12 +190,55 @@ class FirstOrderGaussMarkov(DynamicModel):
         self._beta_map: dict[int, np.ndarray] = {}
         self._a0_map: dict[int, np.ndarray] = {}
 
+        # Kept internally in inverse seconds, the propagator time axis; None
+        # when the rates come from the beta_fogm state
         self._default_beta = (
-            np.array(default_beta, dtype=float)
-            if default_beta is not None
-            else np.ones(3, dtype=float)
+            self._rates_per_axis(default_beta) if default_beta is not None else None
         )
 
+    @staticmethod
+    def _rates_per_axis(beta: ArrayWUnits) -> np.ndarray:
+        """
+        Read the decay rates as one per axis, in inverse seconds.
+
+        Parameters
+        ----------
+        beta : ArrayWUnits
+            Decay rates, of dimension 1/time, with 1 or 3 components.
+
+        Returns
+        -------
+        np.ndarray
+            Rates ``[beta_x, beta_y, beta_z]`` in inverse seconds.
+
+        Raises
+        ------
+        BetaUnitsError
+            If ``beta`` is not an ArrayWUnits of dimension 1/time.
+        BetaSizeError
+            If ``beta`` has neither 1 nor 3 components.
+        """
+        cls = FirstOrderGaussMarkov
+        if not isinstance(beta, ArrayWUnits):
+            raise cls.BetaUnitsError(
+                "The decay rates are rates: give them with units, as an "
+                f"ArrayWUnits of dimension 1/time, not {beta!r}."
+            )
+        try:
+            rates = ArrayWUnits.values_in(
+                beta, Units.get_units("sec") ** -1
+            ).reshape(-1)
+        except ValueError as error:
+            raise cls.BetaUnitsError(
+                f"The decay rates are of dimension 1/time: {error}"
+            ) from error
+        if rates.size == 1:
+            return np.full(3, float(rates[0]))
+        if rates.size == 3:
+            return np.array(rates, dtype=float)
+        raise cls.BetaSizeError(
+            f"The decay rates take 1 or 3 components, got {rates.size}."
+        )
 
     @property
     def origin(self) -> Body:
@@ -210,14 +282,12 @@ class FirstOrderGaussMarkov(DynamicModel):
         return self._frame == "RTN"
 
     @property
-    def default_beta(self) -> np.ndarray:
-        """Default inverse correlation coefficients used when not specified in state."""
-        return self._default_beta
-
-    @default_beta.setter
-    def default_beta(self, input_val):
-        """Set the default inverse correlation coefficients."""
-        self._default_beta = input_val
+    def default_beta(self) -> ArrayWUnits | None:
+        """Decay rates used when ``beta_fogm`` is not in the state, one per
+        axis, or ``None`` when the state is the only source."""
+        if self._default_beta is None:
+            return None
+        return ArrayWUnits(self._default_beta, Units.get_units("sec") ** -1)
 
     def _get_a_fogm(self, current_state: dict, body: Body) -> np.ndarray:
         """
@@ -246,25 +316,36 @@ class FirstOrderGaussMarkov(DynamicModel):
 
     def _get_beta_fogm(self, current_state: dict, body: Body) -> np.ndarray:
         """
-        Resolve the inverse correlation coefficients for the given body.
+        Resolve the inverse correlation coefficients for the given body, in
+        inverse seconds.
 
         Priority:
         1. current_state[('beta_fogm', spice_id)]
         2. cached StateArray value
-        3. fallback default_beta
+        3. default_beta
+
+        Raises
+        ------
+        MissingBetaError
+            If none of the three gives the rates.
         """
         spice_id = getattr(body, "spice_id", None)
-        if spice_id is None:
-            return self._default_beta
-
         key = ("beta_fogm", spice_id)
-        if key in current_state:
+        if spice_id is not None and key in current_state:
             val = current_state[key]
             return np.atleast_1d(val.values if hasattr(val, "values") else val).astype(
                 float
             )[:3]
 
-        return self._beta_map.get(spice_id, self._default_beta)
+        beta = self._beta_map.get(spice_id, self._default_beta)
+        if beta is None:
+            raise self.MissingBetaError(
+                "The first-order Gauss-Markov acceleration has no decay rates: "
+                "carry ('beta_fogm', spice_id) in the state, or give them to "
+                "ForceModelTranslation as fogm_beta (an ArrayWUnits of "
+                "dimension 1/time)."
+            )
+        return beta
 
     def compute_acceleration(
         self,
@@ -396,97 +477,86 @@ class FirstOrderGaussMarkov(DynamicModel):
             self, np.eye(3), position, current_state, epoch, body
         )
 
-    def _compute_acceleration_state_derivative(
+    def _transition(
         self,
-        position,
         current_state: dict,
+        body: Body,
         epoch: float,
-        body: Body,
-    ) -> np.ndarray:
+        dt: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Computes the deterministic drift of the Gauss-Markov acceleration state.
+        Transition of the Gauss-Markov acceleration over the last ``dt``
+        seconds before ``epoch``.
 
-        The first-order exponentially correlated model is
+        Without process noise the acceleration decays exponentially, each
+        component at its own rate:
 
         .. math::
 
-            \\dot{\\mathbf a}_{gm} = -\\mathbf B \\, \\mathbf a_{gm}
+            \\mathbf a_{gm}(t) = e^{-\\mathbf B \\Delta t}\\,
+            \\mathbf a_{gm}(t - \\Delta t),
+            \\qquad
+            \\frac{\\partial e^{-\\beta_i \\Delta t}}{\\partial \\beta_i}
+            = -\\Delta t\\, e^{-\\beta_i \\Delta t}
+
+        :class:`~scarabaeus.Propagator` applies it to the state and to its
+        rows of the STM instead of integrating them.
+
+        Parameters
+        ----------
+        current_state : dict
+            Propagated state, read for ``beta_fogm``.
+        body : Body
+            Body the acceleration acts on.
+        epoch : float
+            Epoch the transition ends at, in ephemeris seconds (TDB); the
+            rates do not depend on it.
+        dt : float
+            :math:`\\Delta t` in seconds, negative backward in time.
 
         Returns
         -------
-        np.ndarray
-            Time derivative of the GM acceleration state.
-        """
-        a_fogm = self._get_a_fogm(current_state, body)
-        beta = self._get_beta_fogm(current_state, body)
-        return -beta * a_fogm
+        decay : np.ndarray
+            Diagonal of :math:`e^{-\\mathbf B \\Delta t}`, shape (3,).
+        ddecay_dbeta : np.ndarray
+            Partial of each element of ``decay`` by its own rate, shape (3,).
 
-    def _compute_partial_of_acceleration_state_by_acceleration_state(
+        Raises
+        ------
+        MissingBetaError
+            If neither the state nor the model gives the decay rates.
+        """
+        beta = self._get_beta_fogm(current_state, body) * np.ones(3)
+        decay = np.exp(-beta * dt)
+        return decay, -dt * decay
+
+    def _decay_rates(
         self,
-        position: np.ndarray,
         current_state: dict,
-        epoch: EpochArray,
         body: Body,
+        epoch: float,
     ) -> np.ndarray:
         """
-        Jacobian of the GM-state drift with respect to the GM acceleration state.
+        Instantaneous decay rate of each component of the acceleration.
 
-        For
+        The Gauss-Markov rows of the dynamics matrix are
+        :math:`\\partial \\dot{\\mathbf a}_{gm} / \\partial \\mathbf a_{gm}
+        = -\\mathbf B` and
+        :math:`\\partial \\dot{\\mathbf a}_{gm} / \\partial \\boldsymbol\\beta
+        = -\\mathrm{diag}(\\mathbf a_{gm})`.
 
-        .. math::
-
-            \\dot{\\mathbf a}_{gm} = -\\mathbf B \\, \\mathbf a_{gm}
-
-        we have
-
-        .. math::
-
-            \\frac{\\partial \\dot{\\mathbf a}_{gm}}{\\partial \\mathbf a_{gm}}
-            = -\\mathbf B
+        Parameters
+        ----------
+        current_state : dict
+            Propagated state, read for ``beta_fogm``.
+        body : Body
+            Body the acceleration acts on.
+        epoch : float
+            Epoch in ephemeris seconds (TDB); the rates do not depend on it.
 
         Returns
         -------
         np.ndarray
-            3x3 diagonal matrix ``diag(-beta_x, -beta_y, -beta_z)``.
+            :math:`[\\beta_x, \\beta_y, \\beta_z]` in inverse seconds.
         """
-        beta = self._get_beta_fogm(current_state, body)
-        return -np.diag(beta)
-
-    def _compute_partial_of_acceleration_state_by_beta(
-        self,
-        position: np.ndarray,
-        current_state: dict,
-        epoch: EpochArray,
-        body: Body,
-    ) -> np.ndarray:
-        """
-        Jacobian of the GM-state drift with respect to the inverse correlation coefficients.
-
-        For component-wise dynamics
-
-        .. math::
-
-            \\dot a_x = -\\beta_x a_x, \\,\\,
-            \\dot a_y = -\\beta_y a_y, \\,\\,
-            \\dot a_z = -\\beta_z a_z
-
-        the Jacobian with respect to
-        :math:`\\boldsymbol\\beta = [\\beta_x, \\beta_y, \\beta_z]^T` is
-
-        .. math::
-
-            \\frac{\\partial \\dot{\\mathbf a}_{gm}}{\\partial \\boldsymbol\\beta}
-            =
-            \\begin{bmatrix}
-            -a_x & 0 & 0 \\\\
-            0 & -a_y & 0 \\\\
-            0 & 0 & -a_z
-            \\end{bmatrix}
-
-        Returns
-        -------
-        np.ndarray
-            3x3 diagonal matrix with entries ``-a_fogm``.
-        """
-        a_fogm = self._get_a_fogm(current_state, body)
-        return -np.diag(a_fogm)
+        return self._get_beta_fogm(current_state, body) * np.ones(3)

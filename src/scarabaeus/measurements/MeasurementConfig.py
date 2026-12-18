@@ -39,7 +39,11 @@ class MeasurementConfig:
         :meth:`~scarabaeus.MeasurementSpec.build` passes it to every stream's read.
     sigma : dict, optional
         Default measurement sigma per type name or per dataset name, used for
-        any stream that does not carry its own.
+        any stream that does not carry its own. A type name is the model class
+        name (``"SequentialRangingReal"``, ``"DopplerReal"``), the names
+        :class:`~scarabaeus.MeasurementRegistry` holds; a dataset name wins
+        over it. :meth:`~scarabaeus.MeasurementSpec.build` warns about a key
+        that is neither.
 
         A value is needed for every stream, including real data. The sigma
         refit during outlier rejection runs on the residuals, which come from
@@ -75,13 +79,39 @@ class MeasurementConfig:
     extra: dict = field(default_factory=dict)
 
     # region Methods
+    @staticmethod
+    def _lookup(table: dict, type_name: str, dataset_name, default):
+        """Return the entry of ``table`` that applies to a stream.
+
+        Parameters
+        ----------
+        table : dict
+            :attr:`sigma` or :attr:`bias`.
+        type_name : str
+            Measurement type of the stream, its model class name.
+        dataset_name : str or None
+            Dataset name of the stream.
+        default : object
+            Returned when nothing applies.
+
+        Returns
+        -------
+        object
+            The value keyed by ``dataset_name``; else by ``type_name``; else
+            ``default``.
+        """
+        if dataset_name is not None and dataset_name in table:
+            return table[dataset_name]
+        return table.get(type_name, default)
+
     def get_sigma(self, type_name: str, dataset_name: str = None):
         """Return the sigma of a stream.
 
         Parameters
         ----------
         type_name : str
-            Measurement type of the stream, a key of the registry.
+            Measurement type of the stream, its model class name
+            (``"DopplerReal"``).
         dataset_name : str, optional
             Dataset name of the stream, looked up before ``type_name``. Defaults
             to ``None``.
@@ -89,32 +119,34 @@ class MeasurementConfig:
         Returns
         -------
         object or None
-            The sigma given for ``dataset_name``, else the one given for
-            ``type_name``, else ``None``.
+            The sigma given for ``dataset_name``, else the one given for the
+            type, else ``None``.
         """
-        if dataset_name is not None and dataset_name in self.sigma:
-            return self.sigma[dataset_name]
-        return self.sigma.get(type_name)
+        return self._lookup(self.sigma, type_name, dataset_name, None)
 
-    def get_bias(self, type_name: str, dataset_name: str = None):
+    def get_bias(self, type_name: str, dataset_name: str = None, default=0.0):
         """Return the bias of a stream.
 
         Parameters
         ----------
         type_name : str
-            Measurement type of the stream, a key of the registry.
+            Measurement type of the stream, its model class name
+            (``"SequentialRangingReal"``).
         dataset_name : str, optional
             Dataset name of the stream, looked up before ``type_name``. Defaults
             to ``None``.
+        default : object, optional
+            Returned when no bias was given. Defaults to ``0.0``;
+            :meth:`~scarabaeus.MeasurementSpec.build` asks for ``None`` so it
+            can tell "no bias" from a bias of zero and leave the model on its
+            own default.
 
         Returns
         -------
         object
-            The bias given for ``dataset_name``, else the one given for
-            ``type_name``, else ``0.0``.
+            The bias given for ``dataset_name``, else the one given for the
+            type, else ``default``.
         """
-        if dataset_name is not None and dataset_name in self.bias:
-            return self.bias[dataset_name]
-        return self.bias.get(type_name, 0.0)
+        return self._lookup(self.bias, type_name, dataset_name, default)
 
     # endregion Methods

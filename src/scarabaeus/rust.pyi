@@ -490,8 +490,7 @@ class SphericalHarmonicsCore:
         m_j2rf: np.ndarray,
         ra: float,
         dec: float,
-        w0: float,
-        pm_rate: float,
+        w_deg: float,
         d_days: float,
         mu: float,
         cnm: np.ndarray,
@@ -499,8 +498,9 @@ class SphericalHarmonicsCore:
     ) -> tuple[List[float], List[List[float]]]:
         """Pole partials in the reference frame via forward-mode automatic
         differentiation (dual numbers) of the rotated acceleration, the IAU pole
-        rotation ``m_j2rf @ Rz(-(90+RA)) @ Rx(-(90-DEC)) @ Rz(-W)`` included,
-        with ``W = w0 + pm_rate * d_days`` [deg].
+        rotation ``m_j2rf @ Rz(-(90+RA)) @ Rx(-(90-DEC)) @ Rz(-W)`` included.
+        ``w_deg`` is the model's prime-meridian angle ``W`` [deg]; the
+        prime-meridian rate is seeded through ``dW/dPM = d_days``.
 
         Returns
         -------

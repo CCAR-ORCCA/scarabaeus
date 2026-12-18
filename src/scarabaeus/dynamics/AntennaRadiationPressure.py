@@ -53,8 +53,9 @@ class AntennaRadiationPressure(DynamicModel):
             \\mathbf{a}_\\text{ant} = \\eta_\\text{ant}
                 \\sum_{k\\,\\text{on}} \\mathbf{a}_k
 
-        with :math:`\\eta_\\text{ant}` an estimable scale factor (default 1),
-        read from the state under ``("eta_antenna", spice_id)``.
+        with :math:`\\eta_\\text{ant}` a scale factor, read from the state
+        under ``("eta_antenna", spice_id)`` when it is estimated or considered and
+        otherwise equal to the model's own ``eta_antenna`` (default 1).
 
         **Emitters.** ``emitters`` is a list of dicts, each holding
 
@@ -102,6 +103,11 @@ class AntennaRadiationPressure(DynamicModel):
             Propagation span in TDB seconds past J2000. When both are given and
             the frame is J2000, the Sun position is read from a Chebyshev
             ephemeris cache instead of SPICE.
+
+        eta_antenna : float, optional
+            Scale factor applied when the state holds no ``eta_antenna`` entry
+            for the spacecraft, i.e. when it is neither estimated nor
+            considered. A state entry takes precedence. Default ``1.0``.
 
         Notes
         -----
@@ -169,7 +175,12 @@ class AntennaRadiationPressure(DynamicModel):
         emitters: list,
         t0: float = None,
         tf: float = None,
+        eta_antenna: float = 1.0,
     ):
+        # Scale factor applied when the state holds no eta_antenna entry, i.e.
+        # when it is neither estimated nor considered.
+        self._eta_antenna = eta_antenna
+
         # Origin and reference frame
         self._origin = origin
         self._origin_name = self._origin.name
@@ -225,6 +236,15 @@ class AntennaRadiationPressure(DynamicModel):
     def spacecraft(self) -> Spacecraft:
         """ The emitting spacecraft. """
         return self._spacecraft
+
+    @property
+    def eta_antenna(self) -> float:
+        """
+        The scale factor used when the state holds no ``eta_antenna`` entry.
+
+        :type: float
+        """
+        return self._eta_antenna
 
     @property
     def origin(self) -> CelestialBody:
@@ -486,7 +506,8 @@ class AntennaRadiationPressure(DynamicModel):
 
     def _get_scale(self, current_state: dict, body: Spacecraft):
         """
-        Scale factor ``eta_antenna`` for ``body``, 1 when not in the state.
+        Scale factor ``eta_antenna`` for ``body``: the state entry when there is
+        one, the model's own :attr:`eta_antenna` otherwise.
 
         Parameters
         ----------
@@ -503,11 +524,15 @@ class AntennaRadiationPressure(DynamicModel):
         key = (self.PARAMETER_NAME, getattr(body, "spice_id", None))
         if key in current_state:
             return self._scalar_from_state(current_state[key])
-        return 1.0
+        return self._eta_antenna
 
     def _mass_value(self, epoch: float) -> float:
         """
-        Spacecraft mass at ``epoch`` in kg, memoized per epoch.
+        Spacecraft mass at ``epoch`` in kg.
+
+        :meth:`~scarabaeus.Body.mass` remembers the value at the last epoch
+        for the current mass profile, so the acceleration and its partials ask
+        for it at no extra cost within one step of the integrator.
 
         Parameters
         ----------
@@ -519,10 +544,7 @@ class AntennaRadiationPressure(DynamicModel):
         float
             Spacecraft mass in kg.
         """
-        if self.__dict__.get("_mass_epoch") != epoch:
-            self._mass_cache = self._spacecraft.mass(epoch).values
-            self._mass_epoch = epoch
-        return self._mass_cache
+        return self._spacecraft.mass(epoch).values
 
     def _sun_to_origin(self, epoch: float) -> np.ndarray:
         """

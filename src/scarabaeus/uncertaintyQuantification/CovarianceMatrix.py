@@ -7,8 +7,15 @@ if sys.version_info >= (3, 11):
     from typing import Self
 else:
     from typing_extensions import Self
+import copy
 import numpy as np
-from scarabaeus import ArrayWUnits, UncertaintyQuantification
+from scarabaeus import (
+    ArrayWUnits,
+    DynamicalUtils,
+    SpiceManager,
+    UncertaintyQuantification,
+    Units,
+)
 
 
 # --------------------#
@@ -96,7 +103,10 @@ class CovarianceMatrix(UncertaintyQuantification):
         J2000 ephemeris time (ET seconds) tagging this covariance.
     frame : str, optional
         Reference frame in which the position/velocity components of :math:`P`
-        are expressed.  Defaults to ``'J2000'``.
+        are expressed: a SPICE frame, or ``'RTN'`` for the radial, transverse
+        and normal axes of the orbit. The filters rotate an initial covariance
+        from it to the base frame (see :meth:`in_frame_of`). Defaults to
+        ``'J2000'``.
     from_list : bool, optional
         If ``True``, build a diagonal (or correlated) covariance from
         ``row_list`` treated as a sigma list.  Defaults to ``False``.
@@ -112,7 +122,9 @@ class CovarianceMatrix(UncertaintyQuantification):
         Each value's units are honoured: the filter converts it to the units
         the corresponding state element is declared with before squaring it
         onto the covariance diagonal, so a pointing sigma may be supplied in
-        degrees for a state declared in radians.
+        degrees for a state declared in radians. A position or velocity sigma
+        is in ``frame``, and is rotated to the base frame at the node where
+        the state enters, so the axes of such a state start correlated.
     definition : optional
         State or sequence definition object.  Defaults to ``None``.
 
@@ -121,6 +133,24 @@ class CovarianceMatrix(UncertaintyQuantification):
     ValueError
         If any value in ``extra_apriori_sigmas`` is not an ``ArrayWUnits``.
     """
+
+    # ------------------#
+    # region Exceptions #
+    # ------------------#
+    class CovarianceUnitsError(ValueError):
+        """Raised when a variance is in units that cannot be converted to the
+        square of the units its state element is in, or the units given do
+        not match the matrix's size."""
+
+    class CovarianceFrameError(ValueError):
+        """Raised when the covariance's position and velocity cannot be put in
+        the frame of the state: its frame is neither ``'RTN'`` nor a SPICE
+        frame, or it is ``'RTN'`` and a body's position or velocity, which
+        the axes are built from, is missing from the state or has no
+        values."""
+
+    # endregion Exceptions #
+    # ------------------#
 
     # --------------------#
     # region Constructor #
@@ -150,7 +180,8 @@ class CovarianceMatrix(UncertaintyQuantification):
         epoch : int
             J2000 ephemeris time (ET seconds).
         frame : str, optional
-            Reference frame name.  Defaults to ``'J2000'``.
+            Reference frame name, a SPICE frame or ``'RTN'``. Defaults to
+            ``'J2000'``.
         from_list : bool, optional
             If ``True``, treat *row_list* as a flat list of standard
             deviations and build a diagonal covariance.  Defaults to
@@ -161,7 +192,8 @@ class CovarianceMatrix(UncertaintyQuantification):
         extra_apriori_sigmas : dict[str, ArrayWUnits], optional
             Additional standard deviations for sequence-estimation scenarios;
             keys are parameter names. Converted to the units of the matching
-            state element when the filter augments the covariance.
+            state element when the filter augments the covariance; a position
+            or velocity sigma is in ``frame``.
         definition : optional
             State or sequence definition object.
 
@@ -290,6 +322,189 @@ class CovarianceMatrix(UncertaintyQuantification):
         """
         cov_array = self.to_array()
         return np.sqrt(np.diag(cov_array))
+
+    def in_units(self, units: list) -> Self:
+        """
+        The covariance with each element in the units of its state elements.
+
+        Element :math:`(i, j)` is put in :math:`u_i u_j`. A variance
+        :math:`P_{ii}` in other units of the dimension of :math:`u_i^2` is
+        converted, and row and column :math:`i` are scaled alike, so the
+        correlations are kept. A dimensionless variance is taken as already in
+        :math:`u_i^2`, which is how a bare number is read.
+
+        Parameters
+        ----------
+        units : list of Units
+            Units of each state element, one per row.
+
+        Returns
+        -------
+        CovarianceMatrix
+            ``self`` when no variance needs converting, otherwise a new matrix
+            with the same epoch, frame, extra a priori sigmas and definition.
+
+        Raises
+        ------
+        CovarianceUnitsError
+            If ``units`` does not have one entry per row, or a variance cannot
+            be converted to the square of its units.
+        """
+        n = len(self._matrix)
+        if len(units) != n:
+            raise self.CovarianceUnitsError(
+                f"{len(units)} units were given for a {n}x{n} covariance."
+            )
+
+        # Square root of each variance's conversion factor
+        scale = np.ones(n)
+        for i, target in enumerate(units):
+            given = getattr(self._matrix[i][i], "units", None)
+            # A bare number is in the units of the state
+            if target is None or given is None or given.dimensions.name == "Dimensionless":
+                continue
+            if given == target**2:
+                continue
+            try:
+                factor = ArrayWUnits(1.0, given).convert_to(target**2).values
+            except (ValueError, TypeError) as exc:
+                raise self.CovarianceUnitsError(
+                    f"Variance {i} is in {given}, which cannot be converted to "
+                    f"{target**2}, the square of the units its state element "
+                    f"is in ({target})."
+                ) from exc
+            scale[i] = np.sqrt(float(np.ravel(factor)[0]))
+
+        if np.all(scale == 1.0):
+            return self
+
+        values = self.to_array() * np.outer(scale, scale)
+        labels = {}
+
+        def label(i, j):
+            key = (id(units[i]), id(units[j]))
+            if key not in labels:
+                try:
+                    labels[key] = units[i] * units[j]
+                except Units.UnitlessFactorError:
+                    # A pure number other than one has no Units
+                    labels[key] = None
+            return labels[key]
+
+        converted = copy.copy(self)
+        converted._matrix = [
+            [ArrayWUnits(values[i, j], label(i, j)) for j in range(n)]
+            for i in range(n)
+        ]
+        return converted
+
+    def in_frame_of(self, state) -> Self:
+        """
+        The covariance with each body's position and velocity in the frame of
+        ``state``.
+
+        :attr:`frame` names the frame the position and velocity elements of
+        :math:`P` are in: a SPICE frame, or ``'RTN'``, the radial, transverse
+        and normal axes of each body's orbit about the origin of ``state``.
+        With :math:`J` the matrix taking a deviation from that frame to the
+        frame of ``state``, the covariance becomes :math:`J P J^T`. For a
+        SPICE frame, :math:`J` holds the 6x6 transformation of each body's
+        position and velocity at the epoch of ``state``, whose rate block
+        carries the rotation of a rotating frame (e.g. ``'IAU_EARTH'``) into
+        the velocity. For ``'RTN'``, it holds the rotation from those axes,
+        built from the body's position and velocity in ``state`` and held
+        fixed, on both. The other elements are kept.
+
+        The elements are read in the units of ``state`` (see
+        :meth:`in_units`); the rate block takes a velocity in a length per
+        second for a position in that length.
+
+        Parameters
+        ----------
+        state : StateArray
+            The state the covariance describes, in the frame to put it in.
+
+        Returns
+        -------
+        CovarianceMatrix
+            ``self`` when it is already in that frame, or the state has no
+            position or velocity; otherwise a new matrix in the frame of
+            ``state``, with the same epoch, extra a priori sigmas and
+            definition.
+
+        Raises
+        ------
+        CovarianceFrameError
+            If :attr:`frame` is neither ``'RTN'`` nor a SPICE frame, or is
+            ``'RTN'`` for a body without both position and velocity, or
+            their values, in ``state``.
+        """
+        source = DynamicalUtils.frame_name(self.frame)
+
+        # Each body's position and velocity: name -> (start, size, value)
+        bodies = {}
+        owners = {}
+        start = 0
+        for name, size, _, _, owner, value in state.state:
+            if name in ("position", "velocity"):
+                key = getattr(owner, "spice_id", None) or id(owner)
+                bodies.setdefault(key, {})[name] = (start, int(size), value)
+                owners[key] = getattr(owner, "name", key)
+            start += int(size)
+        targets = {
+            DynamicalUtils.frame_name(value.frame)
+            for entry in bodies.values()
+            for _, _, value in entry.values()
+        }
+        if source is None or targets <= {source}:
+            return self
+        if source != "RTN" and SpiceManager.frame_name_to_frame_id(source) == 0:
+            raise self.CovarianceFrameError(
+                f"The covariance is in '{source}', which is neither 'RTN' nor "
+                "a SPICE frame."
+            )
+
+        n = len(self._matrix)
+        J = np.eye(n)
+        et = float(np.ravel(getattr(state.epoch, "et", state.epoch))[0])
+        for key, entry in bodies.items():
+            # Position first, as the transformation orders them
+            parts = [entry[name] for name in ("position", "velocity") if name in entry]
+            rows = np.concatenate([np.arange(s, s + k) for s, k, _ in parts])
+            if source == "RTN":
+                if len(parts) != 2:
+                    raise self.CovarianceFrameError(
+                        f"The covariance is in RTN, but {owners[key]} has no "
+                        f"{({'position', 'velocity'} - set(entry)).pop()} in "
+                        "the state to build the axes from."
+                    )
+                r, v = (np.ravel(value.quantity.values).astype(float) for _, _, value in parts)
+                if not (np.all(np.isfinite(r)) and np.all(np.isfinite(v))):
+                    raise self.CovarianceFrameError(
+                        f"The covariance is in RTN, but the state holds no "
+                        f"values for the position and velocity of {owners[key]} "
+                        "to build the axes from."
+                    )
+                C = DynamicalUtils.rtn(r, v)[0]
+                block = np.kron(np.eye(2), C)
+            else:
+                # Linear in the state for one origin: the matrix is the image
+                # of the identity, one state per row
+                block = np.asarray(SpiceManager.transform_states(
+                    np.full(rows.size, et), np.eye(rows.size),
+                    state.origin, source, state.origin, parts[0][2].frame,
+                ), dtype=float).T
+            J[np.ix_(rows, rows)] = block
+
+        values = J @ self.to_array() @ J.T
+        converted = copy.copy(self)
+        converted._matrix = [
+            [ArrayWUnits(values[i, j], getattr(self._matrix[i][j], "units", None))
+             for j in range(n)]
+            for i in range(n)
+        ]
+        converted._frame = targets.pop() if len(targets) == 1 else self._frame
+        return converted
 
     def _build_from_diagonal(
         self, sigmas: list[ArrayWUnits], corr_matrix: np.ndarray

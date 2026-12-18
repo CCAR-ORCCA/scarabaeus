@@ -6,6 +6,7 @@ from scarabaeus import (
     Units,
     EpochArray,
     StateArray,
+    StateDefinition,
     Frame,
 )
 
@@ -132,6 +133,26 @@ class ForceModel(ABC):
                 "ForceModel is not initialized. Call "
                 "initialize_force_models(state_vector, base_frame, t0) first."
             )
+
+    def _parameter_units(self, name: str) -> Units | None:
+        """
+        Units the sub-models read a state component in.
+
+        The :class:`~scarabaeus.Propagator` converts the component to them
+        before the sub-models see it.
+
+        Parameters
+        ----------
+        name : str
+            Component name, e.g. ``"gm"``.
+
+        Returns
+        -------
+        Units or None
+            :meth:`~scarabaeus.StateDefinition.model_units` of the component,
+            or ``None`` when it is read as given.
+        """
+        return StateDefinition.model_units(name)
 
     @property
     def state_vector(self) -> StateArray:

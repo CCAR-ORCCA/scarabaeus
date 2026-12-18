@@ -220,11 +220,11 @@ class PointMassGravity(DynamicModel):
 
     def _compute_partial_by_gm(
         self,
-        position: ArrayWUnits,
+        position: np.ndarray,
         current_state: dict,
         epoch: float,
         body: CelestialBody,
-    ) -> ArrayWUnits:
+    ) -> np.ndarray:
         """
         Computes the Jacobian matrix of the Keplerian acceleration with respect to GM.
 
@@ -233,9 +233,9 @@ class PointMassGravity(DynamicModel):
 
         Parameters
         ----------
-        position : ArrayWUnits
+        position : np.ndarray
             3x1 vector describing the spacecraft's position relative to the central body.
-            Expressed in units of kilometers.
+            Assumed in units of kilometers.
 
         current_state : dict
             Dictionary containing the current state parameters.
@@ -248,13 +248,8 @@ class PointMassGravity(DynamicModel):
 
         Returns
         -------
-        partial_a_by_pos : np.ndarray
-            The 3x1 partial derivative (Jacobian) of acceleration with respect to
-            GM. Expressed in units of :math:`\\frac{km^3}{s^2}`.
+        partial_a_by_gm : np.ndarray
+            The 3-vector partial derivative of acceleration with respect to
+            GM. Assumed in units of :math:`\\frac{1}{km^2}`.
         """
-
-        # Compute the partial derivative
-        position_norm = position.norm()
-        partial_a_by_gm = -position * position_norm**-3
-
-        return partial_a_by_gm.transpose()
+        return -position / np.linalg.norm(position) ** 3

@@ -453,27 +453,39 @@ def load_data() -> type[Data]:
                     for folder in missing_folders:
                         (file_gen.DATA_PATH / folder).mkdir(parents=True, exist_ok=True)
 
-                    # then files
+                    # then files, noting every one that could not be had
+                    failed = []
                     for entry in missing_files:
+                        target = file_gen.DATA_PATH / entry.value.path
                         match entry.value.comes_from:
                             case "gen":
                                 entry.value.generator()
                                 print(f"  | Generated:  {entry.value.path}")
                             case "download":
                                 try:
-                                    urllib.request.urlretrieve(
-                                        entry.value.link,
-                                        file_gen.DATA_PATH / entry.value.path,
-                                    )
-                                except Exception:
-                                    print(f"  | FAILED download: {entry.value.path}")
+                                    urllib.request.urlretrieve(entry.value.link, target)
+                                except Exception as error:
+                                    # A partial file would pass for a complete
+                                    # one on the next run
+                                    target.unlink(missing_ok=True)
+                                    print(f"  | FAILED download: {entry.value.path} ({error})")
+                                    failed.append(f"{entry.value.path} (download from {entry.value.link} failed: {error})")
                                 else:
                                     print(f"  | Downloaded: {entry.value.path}")
                             case "existing":
                                 print(
                                     f"  | Missing provided file: {entry.value.path}. Pull from repository."
                                 )
+                                failed.append(f"{entry.value.path} (provided by the repository: pull it, e.g. `git lfs pull`)")
                     waiting = False
+
+                    if failed:
+                        raise RuntimeError(
+                            f"SCB supplementary data incomplete: {len(failed)} file(s) "
+                            "missing, which the tutorials need:\n  - "
+                            + "\n  - ".join(failed)
+                            + "\nRun load_data() again to retry the downloads."
+                        )
 
                     print("SCB supplementary data up to date.")
                     return data

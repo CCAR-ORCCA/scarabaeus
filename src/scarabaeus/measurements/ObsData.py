@@ -9,6 +9,8 @@ import numpy as np
 
 from typing import NamedTuple
 
+from scarabaeus.measurements.TrackingAux import TrackingAux
+
 class ObsData(NamedTuple):
     """One tracking-data file's observations, as read from disk.
 
@@ -54,14 +56,18 @@ class ObsData(NamedTuple):
         sentinel. This is the authoritative flag array downstream: editing or
         filtering writes here, not onto a derived dataset, which is what lets a
         rejection survive the dataset being regenerated on the next filter
-        iteration.
-    aux_dict : dict, optional
+        iteration. For the DSN radiometric models it is the flag array of
+        ``aux_dict`` itself (:attr:`TrackingAux.outlier_flag`), so the flags a
+        tracking file is written with are the edited ones.
+    aux_dict : TrackingAux, optional
         Ancillary per-observation data that the model needs to reproduce the
         observable but that is not itself an observation -- for the DSN
-        radiometric models, the uplink ramp tables, transponder ratios and
-        electronic delays. Produced by the model's ``_read_aux`` and installed
-        on the model by the same read, so the two cannot disagree. ``None`` for
-        models that need none, which is every optical model.
+        radiometric models a :class:`~scarabaeus.DopplerAux` or
+        :class:`~scarabaeus.SequentialRangingAux`, holding the uplink ramp
+        table, transponder ratios and electronic delays. Produced by the
+        model's ``_read_aux`` and installed on the model as its ``aux`` by the
+        same read, so the two are one object. Also available as :attr:`aux`.
+        ``None`` for models that need none, which is every optical model.
 
     Notes
     -----
@@ -74,7 +80,7 @@ class ObsData(NamedTuple):
     This applies to ``meas_sec`` in particular, which no computation reads and
     which therefore looks removable. Dropping it would renumber the two fields
     that positional code uses most, turning every ``[2]`` into the flags and
-    every ``[3]`` into the auxiliary dict. Those reads would not raise; they
+    every ``[3]`` into the auxiliary data. Those reads would not raise; they
     would silently return the wrong field, so residuals would be formed against
     outlier flags. Removing it means converting every positional access in the
     same change.
@@ -107,4 +113,14 @@ class ObsData(NamedTuple):
     meas_sec: np.ndarray
     meas_obs : ArrayWFrame
     meas_outliers : np.ndarray
-    aux_dict : dict | None = None
+    aux_dict : TrackingAux | None = None
+
+    @property
+    def aux(self):
+        """The auxiliary data, :attr:`aux_dict` under the name the models use.
+
+        Returns
+        -------
+        TrackingAux or None
+        """
+        return self.aux_dict

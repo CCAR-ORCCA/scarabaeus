@@ -16,8 +16,8 @@ dependencies = [
     "spiceypy",
     "pyerfa>=2.0",
     "matplotlib",
+    "plotly",
     "scipy",
-    "pymongo", "ssh_pymongo", "paramiko==3.5.1",
     "pandas",
     "trimesh",
     "mpld3",
@@ -29,13 +29,18 @@ dependencies = [
     "ipykernel", "pyproject-local-kernel", "ipympl",
 ]
 
+[project.optional-dependencies]
+# cyipopt builds against the IPOPT C library, which must be installed first
+# (e.g. `brew install ipopt` or `conda install -c conda-forge ipopt`).
+ipopt = ["cyipopt"]
+
 [dependency-groups]
 dev = [
     "pre-commit", "nbstripout",
     "numpydoc", "sphinx-design", "sphinx-copybutton", "pydata_sphinx_theme",
     "sphinxext-opengraph", "nbsphinx", "sphinx-collections", "sphinx-gallery",
     "sphinx-tabs", "myst-parser", "sphinx-autobuild",
-    "pytest", "pytest-mock", "pytest-dependency", "pytest-order",
+    "pytest", "hypothesis", "pytest-mock", "pytest-dependency", "pytest-order",
     "pytest-cov", "pytest-profiling", "snakeviz", "pytest-timeout",
     "maturin",
 ]
@@ -45,16 +50,15 @@ Homepage = "https://ccar-orcca.github.io/scarabaeus-docs/index.html"
 
 [tool.maturin]
 python-source = "src"
-manifest-path = "src/scarabaeus_rust/Cargo.toml"
+manifest-path = "crates/scarabaeus-ext/Cargo.toml"
 module-name = "scarabaeus.rust"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["-s", "-ra", "-v", "--cov", "--cov-report=term-missing", "--cov-report=xml:tests/python_tests/reports/coverage.xml", "--cov-report=html:tests/python_tests/reports/coverage", "--junit-xml=tests/python_tests/reports/junit.xml"]
+addopts = ["-ra", "-v"]
 timeout = 30
 
 [tool.coverage.run]
-source_pkgs = ["scarabaeus"]
 omit = [
     "src/scarabaeus_rust/*",
     "tests/*",
@@ -65,6 +69,3 @@ omit = [
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
-
-[tool.coverage.html]
-directory = "tests/reports/coverage"

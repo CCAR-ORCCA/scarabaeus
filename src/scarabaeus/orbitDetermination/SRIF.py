@@ -9,10 +9,12 @@ from scarabaeus import (
     MeasurementSpec,
     ProcessNoise,
 )
+from scarabaeus.utils.Verbosity import Verbosity
 from typing import List, Dict, Optional, Tuple
 import scarabaeus.utils.NumpyWrapper as np
 from scipy import linalg as spln
 from scipy.linalg import solve_triangular
+from scarabaeus.orbitDetermination.UtilsOD import UtilsOD
 
 
 #######################################################################
@@ -109,47 +111,46 @@ class SRIF(FilterOD):
     covariance :math:`P_{cc}` is fixed throughout and only inflates the
     posterior covariance of the estimated state.
 
-    **Backward smoother (Bierman–Thornton)**
+    **Backward smoother (Bierman)**
 
-    The forward pass stores at every epoch :math:`k` the posterior information
-    pair :math:`(\\hat{R}_{xx,k},\\, \\hat{z}_{x,k})` and the process-noise
-    sub-blocks needed to account for SNC/DMC.  The backward smoother then
-    processes from epoch :math:`K` down to :math:`1`.
-
-    At each backward step, the smoothed information square root
-    :math:`\\tilde{R}_{xx,k+1}` from epoch :math:`k+1` is first
-    back-propagated through the one-step STM:
-
-    .. math::
-
-        \\tilde{R}_{xx,k+1}^- = \\tilde{R}_{xx,k+1}\\,\\Phi_{k+1,k}^{-1}
-
-    and then combined with the forward-filter information via an orthogonal
-    transformation:
+    The forward pass leaves at every epoch :math:`k` the posterior array
+    :math:`[\\hat{R}_{xx,k}\\ \\hat{R}_{xc,k}\\ |\\ \\hat{z}_{x,k}]`, the
+    transition :math:`\\Phi_{k,k-1}`, :math:`\\Psi_{k,k-1}`,
+    :math:`\\Phi_{c,k,k-1}` and, with SNC/DMC, the process-noise rows
+    :math:`[\\bar{R}_{u}\\ \\bar{R}_{ux}\\ \\bar{R}_{uc}\\ |\\ \\tilde{b}_u]` of
+    the time update. The smoother starts from the filter's array at the last
+    epoch and, at each backward step, substitutes the dynamics
+    :math:`x_{k+1} = \\Phi x_k + \\Psi c_k + \\Gamma u_k` into the smoothed
+    array at :math:`k+1` and into the noise rows:
 
     .. math::
 
         \\begin{bmatrix}
-            \\hat{R}_{xx,k} & \\hat{z}_{x,k} \\\\
-            \\tilde{R}_{xx,k+1}^- & \\tilde{z}_{x,k+1}
+            \\bar{R}_u + \\bar{R}_{ux}\\Gamma & \\bar{R}_{ux}\\Phi
+                & \\bar{R}_{ux}\\Psi + \\bar{R}_{uc}\\Phi_c & \\tilde{b}_u \\\\
+            \\tilde{R}_{k+1}\\Gamma & \\tilde{R}_{k+1}\\Phi
+                & \\tilde{R}_{k+1}\\Psi + \\tilde{R}_{c,k+1}\\Phi_c & \\tilde{z}_{k+1}
         \\end{bmatrix}
         \\xrightarrow{\\text{QR}}
         \\begin{bmatrix}
-            \\tilde{R}_{xx,k} & \\tilde{z}_{x,k} \\\\
-            0 & e_k^s
+            * & * & * & * \\\\
+            0 & \\tilde{R}_k & \\tilde{R}_{c,k} & \\tilde{z}_k
         \\end{bmatrix}
 
-    The smoothed estimate and covariance are recovered as:
+    Without process noise the first block row and column drop out. The
+    smoothed estimate, covariance and consider sensitivity are
 
     .. math::
 
-        \\hat{x}_k^s = \\tilde{R}_{xx,k}^{-1}\\,\\tilde{z}_{x,k}, \\qquad
-        \\hat{P}_k^s = \\tilde{R}_{xx,k}^{-1}\\,\\tilde{R}_{xx,k}^{-T}
+        \\tilde{x}_k = \\tilde{R}_k^{-1}\\,\\tilde{z}_k, \\qquad
+        \\tilde{P}_k = \\tilde{R}_k^{-1}\\,\\tilde{R}_k^{-T}, \\qquad
+        \\tilde{S}_k = -\\tilde{R}_k^{-1}\\,\\tilde{R}_{c,k},
 
-    When SNC or DMC process noise is active, the stored Thornton–Bierman
-    sub-blocks :math:`(\\bar{R}_{uu},\\, \\bar{R}_{ux},\\, \\tilde{b}_u)` enter
-    the backward QR step to account for the noise contribution in the
-    inter-epoch transition.
+    and the consider covariance is
+    :math:`\\tilde{P}_k + \\tilde{S}_k P_{cc,k} \\tilde{S}_k^T`. On a
+    :class:`~scarabaeus.MissionSequence` the smoothed array is taken back
+    across each event, burn and node, into the previous leg's state
+    definition (see :meth:`_smoother`).
 
     Parameters
     ----------
@@ -167,9 +168,11 @@ class SRIF(FilterOD):
         Directory for the trajectory BSP file.
     overwrite_traj : bool, optional
         If ``True``, overwrite any existing trajectory file.
-    verbose : bool, optional
-        If ``False``, silence the printout of the propagation run at
-        construction. Defaults to ``True``.
+    verbose : int, bool or None, optional
+        Verbosity of the construction, as in :class:`~scarabaeus.Verbosity`:
+        0 prints nothing, 1 one line, 2 the banners and progress bars of the
+        propagation and of every dataset. Defaults to ``None``, the library
+        default.
 
     See Also
     --------
@@ -262,6 +265,17 @@ class SRIF(FilterOD):
     def rbar_ux_sub_k(self, value):
         self._rbar_ux_sub_k = value
 
+    @property
+    def rbar_uc_sub_k(self) -> list:
+        """Cross sub-block :math:`\\bar{R}_{uc}` of the noise rows on the
+        considered states, from the augmented QR factorisation (SNC/DMC
+        smoother with consider parameters)."""
+        return self._rbar_uc_sub_k
+
+    @rbar_uc_sub_k.setter
+    def rbar_uc_sub_k(self, value):
+        self._rbar_uc_sub_k = value
+
     # The history/residual properties (covariance_history,
     # covariance_consider_history, state_deviation_history, prefit_residuals,
     # postfit_residuals) are inherited from FilterOD. SRIF-specific ones below.
@@ -286,6 +300,17 @@ class SRIF(FilterOD):
     def smoothed_covariance(self, value):
         self._smoothed_covariance = value
 
+    @property
+    def smoothed_covariance_consider(self) -> list:
+        """Smoothed consider covariance at each epoch (``None`` on legs
+        without considered states).
+        Populated when smoothing is enabled in :class:`~scarabaeus.OutputSettings`."""
+        return self._smoothed_covariance_consider
+
+    @smoothed_covariance_consider.setter
+    def smoothed_covariance_consider(self, value):
+        self._smoothed_covariance_consider = value
+
     def __init__(
         self,
         propagator: Propagator | MissionSequence,
@@ -294,7 +319,7 @@ class SRIF(FilterOD):
         traj_name: Optional[str] = None,
         traj_dir: Optional[str] = None,
         overwrite_traj: bool = True,
-        verbose: bool = True,
+        verbose: int | bool | None = None,
     ):
         # parent class initialization
         super().__init__(
@@ -321,19 +346,16 @@ class SRIF(FilterOD):
         self.btilde_u_sub_k = []
         self.rbar_u_sub_k = []
         self.rbar_ux_sub_k = []
+        self.rbar_uc_sub_k = []
 
         # SRIF-specific output containers (shared ones live on FilterOD).
         self._smoothed_state_deviation = []
         self._smoothed_covariance = []
+        self._smoothed_covariance_consider = []
 
         ## Print
-        print("")
-        print("=" * 80)
-        print("Initializing Sequence Square Root Information Filter (SRIF)")
-        print("=" * 80)
-        if self.process_noise is not None:
-            print(f"Process Noise Model: {self._process_noise_description()}")
-        print("=" * 80)
+        if Verbosity.resolve(verbose) >= Verbosity.SUMMARY:
+            print(self._setup_summary())
 
     def _compute(
         self,
@@ -414,10 +436,19 @@ class SRIF(FilterOD):
 
             \\hat{x}_k = R_{xx,k}^{-1} z_{x,k}, \\quad
             \\hat{P}_k = R_{xx,k}^{-1} R_{xx,k}^{-T}
+
+        With stochastic batches (:attr:`FilterSettings.stochastic_batches`)
+        the array holds only the batches of a batched acceleration active
+        over each step (Bierman 1977, ch. VII): a batch enters with its a
+        priori rows :math:`1/\\sigma` before the step reaching into its
+        window, and leaves after the time update of the step reaching its
+        end, through a QR with its columns first whose leading rows are kept
+        for the smoother (eq. VII.3.6). The per-epoch histories hold the
+        states carried (``covariance_states``).
         """
 
         ## Utils
-        def _propagate_information_deviation(Rxx_k1, Rxc_k1, dx_k1, STM_k, STM_k1):
+        def _propagate_information_deviation(Rxx_k1, Rxc_k1, dx_k1, STM_kk1, union=None):
             """
             SRIF time update: propagate square-root information matrix and information vector.
 
@@ -431,23 +462,18 @@ class SRIF(FilterOD):
             Rxx_k1: (nx, nx) upper-tri  -- square-root information matrix at k-1
             Rxc_k1: (nx, nc) or None    -- consider cross-term at k-1
             dx_k1 : (nx, 1)             -- state deviation at k-1 (used to form z_x)
-            STM_k : (n, n)              -- cumulative STM at k
-            STM_k1: (n, n)              -- cumulative STM at k-1
+            STM_kk1: (n, n)             -- STM step from k-1 to k (FilterOD._time_step)
+            union : states carried over the step (stochastic batches), or None
             Returns:
             Rxx_k : (nx, nx) upper-tri  -- predicted square-root information matrix
             Rxc_bar: (nx, nc) or None
             dx_k  : (nx, 1)             -- predicted dx (used only to form z_x_bar)
             """
-            # Get STM from k1 to k
-            if self.flag_node:
-                prev_n = self.legs_n[counter_events - 1]
-                curr_STM_prev_leg = self.trajectory._STMs[counter_events - 1][
-                    -1
-                ].reshape(prev_n, prev_n)
-                STM_kk1 = curr_STM_prev_leg @ self._safe_inv(STM_k1)
-            else:
-                STM_kk1 = STM_k @ self._safe_inv(STM_k1)
             Phi_k, Psi_k, Phi_c_k = self._split_stm_phi_psi(STM_kk1)
+            if union is not None:
+                # Stochastic batches: on the states carried over the step
+                Phi_k = self._transition_on(Phi_k, union)
+                Psi_k = Psi_k[union]
 
             # Propagate square-root information matrix: R_xx_bar = R_xx_hat @ Phi^{-1}
             # Carry dx forward to form z_x_bar = R_xx_bar @ dx_bar (not stored directly)
@@ -464,7 +490,7 @@ class SRIF(FilterOD):
             self.STM_k_from_k_minus_1.append(Phi_k)
             return Rxx_k, Rxc_bar, dx_k, Phi_k, Psi_k, Phi_c_k
 
-        def _apply_process_noise_correction(Rxx_k, zx_k, Rxc_k, k):
+        def _apply_process_noise_correction(Rxx_k, zx_k, Rxc_k, k, rows=None):
             """
             SRIF time update with additive process noise on x only.
             If consider is enabled, also propagates Rxc consistently through the same QR.
@@ -484,18 +510,23 @@ class SRIF(FilterOD):
                     lower=True,
                 )
             )
-            nx = self.n_est if self.has_consider else self.n
-            # One noise component per row of the input covariance (three per
-            # noised body)
+            # At an event epoch the noise is added before the node mapping,
+            # so it is sized for the estimated states of the leg the filter is
+            # leaving, which self.n no longer is
+            nx = Rxx_k.shape[0]
+            # One noise component per column of the gamma matrices (one per
+            # noised state)
             q = self.q = Ru.shape[0]
-            # Sized for the estimated states of the current leg (after any node
-            # mapping)
-            gamma_k = ProcessNoise.combined_gamma_at(
-                noise_models, k, Rxx_k.shape[0]
-            )  # (nx, q)
+            if rows is None:
+                gamma_k = ProcessNoise.combined_gamma_at(noise_models, k, nx)  # (nx, q)
+            else:
+                # Stochastic batches: the rows of the states carried
+                gamma_k = ProcessNoise.combined_gamma_at(
+                    noise_models, k, self.idx_est.size
+                )[rows]
 
             if self.has_consider:
-                nc = self.n_con
+                nc = Rxc_k.shape[1]
                 # Build augmented QR system:
                 J = np.vstack(
                     (
@@ -525,12 +556,10 @@ class SRIF(FilterOD):
                 Rxc_k = Jhat[q : q + nx, q + nx : q + nx + nc]
                 zx_k = Jhat[q : q + nx, q + nx + nc : q + nx + nc + 1].reshape(nx, 1)
 
-                # Store smoothing blocks (keep your existing ones; add the new one if you want)
+                # Noise rows [Ru Rux Ruc | bu] for the smoother
                 self.rbar_u_sub_k.append(Jhat[0:q, 0:q])
                 self.rbar_ux_sub_k.append(Jhat[0:q, q : q + nx])
-                # optional (often useful for consider smoothing / debugging)
-                if hasattr(self, "rbar_uc_sub_k"):
-                    self.rbar_uc_sub_k.append(Jhat[0:q, q + nx : q + nx + nc])
+                self.rbar_uc_sub_k.append(Jhat[0:q, q + nx : q + nx + nc])
                 self.btilde_u_sub_k.append(Jhat[0:q, q + nx + nc : q + nx + nc + 1])
             else:
                 J = np.vstack(
@@ -560,7 +589,7 @@ class SRIF(FilterOD):
                 self.rbar_ux_sub_k.append(Jhat[0:q, q : q + nx])
                 self.btilde_u_sub_k.append(Jhat[0:q, q + nx : q + nx + 1])
 
-            return Rxx_k, Rxc_k, zx_k
+            return Rxx_k, Rxc_k, zx_k, gamma_k
 
         ## Initialize state length if sequence
         if self.flag_sequence is True:
@@ -570,9 +599,7 @@ class SRIF(FilterOD):
         P0 = self.initial_covariance.matrix_without_units()
         dx_bar_0 = self._apriori_deviation(0)
         if self.flag_MTM:
-            MTM = self.trajectory._STMs[0].reshape(
-                int(np.sqrt(len(self.trajectory._STMs[0]))), -1
-            )
+            MTM = self.trajectory.get_stored_STM(0)
             P0 = MTM @ P0 @ MTM.T
             dx_bar_0 = MTM @ dx_bar_0
             self.flag_MTM = False
@@ -581,9 +608,9 @@ class SRIF(FilterOD):
             Pxx_hat_0 = P0[np.ix_(self.idx_est, self.idx_est)]
             Pcc_hat_0 = P0[np.ix_(self.idx_con, self.idx_con)]
             Pxc_hat_0 = P0[np.ix_(self.idx_est, self.idx_con)]
-            R0 = self._sqrt_info_matrix((P0))
-            Rxx_hat_k1 = R0[np.ix_(self.idx_est, self.idx_est)]
-            Rxc_hat_k1 = R0[np.ix_(self.idx_est, self.idx_con)]
+            Rxx_hat_k1, Rxc_hat_k1 = self._sqrt_info_partition(
+                P0, self.idx_est, self.idx_con
+            )
         else:
             Pxx_hat_0 = P0
             Rxx_hat_k1 = self._sqrt_info_matrix((Pxx_hat_0))
@@ -594,8 +621,32 @@ class SRIF(FilterOD):
 
         # Initialize storage as instance attributes
         STM_k1 = np.eye(self.n)
+        t_k1 = None
         dx_hat_k1 = dx_bar_0[self.idx_est] if self.has_consider else dx_bar_0
         Pcc_hat_k1 = Pcc_hat_0 if self.has_consider else None
+
+        # Stochastic batches (FilterSettings.stochastic_batches): the filter
+        # state holds only the batches active at the current epoch, and none
+        # yet before the first step
+        self._stochastic_init(P0, dx_hat_k1)
+        stoch = self._stochastic is not None
+        if stoch:
+            # Marginalise the a priori array to the states carried at start
+            live = self._stochastic_live()
+            Rxx_hat_k1, Rxc_hat_k1, _ = self._information_marginal(
+                Rxx_hat_k1, Rxc_hat_k1, Rxx_hat_k1 @ dx_hat_k1, live
+            )
+            dx_hat_k1 = dx_hat_k1[live]
+            # The a priori record the smoother's last step goes back into
+            self._smoother_initial = dict(
+                leg=0,
+                live=live,
+                Rxx_hat=Rxx_hat_k1,
+                Rxc_hat=Rxc_hat_k1,
+                zx_hat=Rxx_hat_k1 @ dx_hat_k1,
+                Pcc=Pcc_hat_k1,
+                dx_hat=dx_hat_k1,
+            )
         self.covariance_history = []
         self.covariance_consider_history = []
         self.state_deviation_history = []
@@ -604,6 +655,7 @@ class SRIF(FilterOD):
         # Forward solution at each sequence node, in the previous leg's definition
         self._node_deviations = []
         self._node_covariances = []
+        self._node_informations = []
         # Reset smoother-related arrays each call so multiple compute() calls do not
         # accumulate stale entries that corrupt the backward smoother indexing.
         self.num_processed_steps = 0
@@ -614,6 +666,11 @@ class SRIF(FilterOD):
         self.btilde_u_sub_k = []
         self.rbar_u_sub_k = []
         self.rbar_ux_sub_k = []
+        self.rbar_uc_sub_k = []
+        self._smoother_steps = []
+        self.smoothed_state_deviation = []
+        self.smoothed_covariance = []
+        self.smoothed_covariance_consider = []
         counter_events = 0
         n_use = self.n_est if self.has_consider else self.n
         self.update_flag = True
@@ -632,9 +689,8 @@ class SRIF(FilterOD):
                 if current_time == self.events_epochs[counter_events]:
                     counter_events += 1
                     self.flag_node = True
-                    print(
-                        f"Event detected at the epoch {current_time} [TDB]: re-initializing the filter at this epoch."
-                    )
+                    if printOutput:
+                        self._print_event(current_time)
                     self.n = self.legs_n[counter_events]
                     n_use = self.n_est if self.has_consider else self.n
 
@@ -651,31 +707,117 @@ class SRIF(FilterOD):
                 t2_all = block["t2"]
 
             #### Information Propagation ####
-            # Extract STM
-            if self.flag_sequence is True:
-                k_offset = (
-                    sum(len(stm) for stm in self.trajectory._STMs[:counter_events])
-                    - counter_events
-                )
-                idx_leg = counter_events
-                idx_in_leg = k - k_offset  # within-leg sample index
+            # STM step from the previous timeline epoch (at an event epoch, to
+            # the end of the previous leg); STM_k is the new leg's burn there
+            STM_kk1, STM_k = self._time_step(k, current_time, t_k1, counter_events, STM_k1)
 
-                STM_k = self.trajectory.get_STM_sequence(
-                    epoch=float(current_time),
-                    idx_leg=idx_leg,  # crucial for sequence
+            union = None
+            if stoch:
+                # The batches reaching into the step enter at their a priori
+                # (the shadow), uncorrelated with the filter state: rows
+                # 1/sigma, triangular in the union's order
+                st = self._stochastic
+                enter, drop = self._stochastic_step(current_time)
+                live = self._stochastic_live()
+                # Union = carried + entering; p_* their positions in it
+                union = np.union1d(live, enter)
+                p_live = np.searchsorted(union, live)
+                p_enter = np.searchsorted(union, enter)
+                # Entering states: diagonal rows, no cross terms
+                R_u = np.zeros((union.size, union.size))
+                R_u[np.ix_(p_live, p_live)] = Rxx_hat_k1
+                R_u[p_enter, p_enter] = 1.0 / np.sqrt(st["shadow_var"][enter])
+                Rxx_hat_k1 = R_u
+                dx_hat_k1 = self._stochastic_expand(
+                    dx_hat_k1, p_live, union.size, "vec", st["shadow_dx"][union]
                 )
-            else:
-                STM_k = self.trajectory.get_STM(epoch=current_time, idx=k)
+                if self.has_consider:
+                    Rxc_hat_k1 = self._stochastic_expand(Rxc_hat_k1, p_live, union.size, "sens")
 
             ## DEVIATION AND INFORMATION PREDICTION
             Rxx_bar_k, Rxc_bar_k, dx_bar_k, Phi_k, Psi_k, Phi_c_k = (
                 _propagate_information_deviation(
-                    Rxx_hat_k1, Rxc_hat_k1, dx_hat_k1, STM_k, STM_k1
+                    Rxx_hat_k1, Rxc_hat_k1, dx_hat_k1, STM_kk1, union
                 )
             )
             zx_bar_k = Rxx_bar_k @ dx_bar_k
             if self.has_consider:
                 Pcc_bar_k = Phi_c_k @ Pcc_hat_k1 @ Phi_c_k.T
+
+            # Add the process noise of the interval ending at t_k, which lies on
+            # the leg the filter is leaving at an event epoch: before the node
+            # mapping below. The noise has zero mean, so dx_bar_k is unchanged.
+            noise_applied = self.SNC_flag or self.DMC_flag
+            noise = None
+            if noise_applied:
+                Rxx_bar_k, Rxc_bar_k, zx_bar_k, gamma_k = (
+                    _apply_process_noise_correction(
+                        Rxx_bar_k, zx_bar_k, Rxc_bar_k, k, rows=union
+                    )
+                )
+                # Noise rows of this interval for the smoother, in the
+                # partition of the leg the noise lies on
+                noise = (
+                    self.rbar_u_sub_k[-1],
+                    self.rbar_ux_sub_k[-1],
+                    self.rbar_uc_sub_k[-1] if self.has_consider else None,
+                    self.btilde_u_sub_k[-1],
+                    gamma_k,
+                )
+
+            if stoch:
+                # The batches whose window the step reached the end of leave
+                # the filter state: a QR with their columns first (Bierman
+                # 1977, eq. VII.3.6) splits the predicted array into their
+                # rows, kept for the smoother, and the triangular array of the
+                # states kept. Their forward deviation and variance there
+                # become their shadow.
+                p_drop = np.searchsorted(union, drop)
+                keep = np.setdiff1d(np.arange(union.size), p_drop)
+                # Predicted variances of the leaving: row norms of R^-1
+                Rinv = np.linalg.inv(Rxx_bar_k)
+                drop_var = np.sum(Rinv[p_drop] ** 2, axis=1)
+                self._stochastic_commit(
+                    k, enter, drop, dx_bar_k[p_drop], drop_var
+                )
+                # QR on [R | Rc z]: starred rows of the leaving, array of the kept
+                columns = [Rxc_bar_k] if self.has_consider else []
+                star, star_columns, Rxx_bar_k, columns = UtilsOD.sqrt_information_eliminate(
+                    Rxx_bar_k, np.hstack(columns + [zx_bar_k]), p_drop
+                )
+                if self.has_consider:
+                    Rxc_bar_k = columns[:, :-1]
+                zx_bar_k = columns[:, -1:]
+                dx_bar_k = dx_bar_k[keep]
+                # What the smoother needs to undo this step
+                stoch_record = dict(
+                    union=union,
+                    p_enter=p_enter,
+                    p_drop=p_drop,
+                    enter_keys=[st["ident_est"][i] for i in enter],
+                    drop_keys=[st["ident_est"][i] for i in drop],
+                    star=star,
+                    star_columns=star_columns,
+                )
+                if self.flag_node:
+                    # Across the node in the previous leg's full estimated
+                    # state: the states the filter does not carry at their
+                    # shadow, uncorrelated (rows 1/sigma, triangular), which
+                    # the node mapping keeps apart
+                    live = self._stochastic_live()
+                    n_prev = self.idx_est.size
+                    excluded = np.setdiff1d(np.arange(n_prev), live)
+                    # Carried block + diagonal 1/sigma rows of the others
+                    R_full = np.zeros((n_prev, n_prev))
+                    R_full[np.ix_(live, live)] = Rxx_bar_k
+                    R_full[excluded, excluded] = 1.0 / np.sqrt(st["shadow_var"][excluded])
+                    Rxx_bar_k = R_full
+                    if self.has_consider:
+                        Rxc_bar_k = self._stochastic_expand(Rxc_bar_k, live, n_prev, "sens")
+                    dx_bar_k = self._stochastic_expand(
+                        dx_bar_k, live, n_prev, "vec", st["shadow_dx"]
+                    )
+                    zx_bar_k = Rxx_bar_k @ dx_bar_k
 
             # node handling applies AFTER time update, on BAR quantities
             if self.flag_node:
@@ -686,57 +828,97 @@ class SRIF(FilterOD):
                     self._full_leg_deviation(counter_events - 1, dx_bar_k)
                 )
                 # Covariance of the errors at the node in the previous leg's
-                # definition (considered states always last). With consider
+                # definition (blocks placed by index). With consider
                 # states it is the joint one, whose estimated block is the
                 # consider-inflated Pc: Rxx^-1 Rxx^-T is the covariance
                 # conditional on the considered states, and the matrix it forms
                 # with Pxc and Pcc need not be positive definite.
-                Rxx_bar_k_inv = solve_triangular(
-                    Rxx_bar_k, np.eye(Rxx_bar_k.shape[0]), lower=False
-                )
+                if noise_applied or stoch:
+                    # Triangular after the process noise QR (or the QR that
+                    # took the leaving batches out)
+                    Rxx_bar_k_inv = solve_triangular(
+                        Rxx_bar_k, np.eye(Rxx_bar_k.shape[0]), lower=False
+                    )
+                else:
+                    # Rxx_bar_k = Rxx_hat_k1 Phi^-1 is not triangular yet (the
+                    # QR comes after), so invert through the triangular
+                    # Rxx_hat_k1.
+                    Rxx_bar_k_inv = Phi_k @ solve_triangular(
+                        Rxx_hat_k1, np.eye(Rxx_hat_k1.shape[0]), lower=False
+                    )
                 Pxx_bar_k = Rxx_bar_k_inv @ Rxx_bar_k_inv.T
                 if self.has_consider:
                     Sxc_bar_k = -Rxx_bar_k_inv @ Rxc_bar_k
                     Pxc_bar_k = Sxc_bar_k @ Pcc_bar_k
                     Pc_bar_k = Pxx_bar_k + Sxc_bar_k @ Pxc_bar_k.T
-                    P_node = np.block(
-                        [[Pc_bar_k, Pxc_bar_k], [Pxc_bar_k.T, Pcc_bar_k]]
+                    P_node = self._joint_covariance(
+                        self.idx_est, self.idx_con, Pc_bar_k, Pxc_bar_k, Pcc_bar_k
                     )
                 else:
                     P_node = Pxx_bar_k
                 self._node_covariances.append(P_node)
+                # Its square-root information, so that crossing the node either
+                # way does not re-factor P_node. With consider states Rxx alone
+                # factors the conditional covariance: the joint array
+                # [[Rxx, Rxc], [0, Rcc]] of the estimated and considered states
+                # factors P_node.
+                R_node = (
+                    self._joint_information(
+                        self.idx_est, self.idx_con, Rxx_bar_k, Rxc_bar_k, Pcc_bar_k
+                    )
+                    if self.has_consider
+                    else Rxx_bar_k
+                )
+                self._node_informations.append(R_node.copy())
 
-                # Apply node mapping (definition change)
+                # Apply node mapping (definition change). Carry the information
+                # itself across the node and the impulsive burn,
+                # R = R_full Phi^-1, as SRIFB does: re-factoring P_node would
+                # invert a covariance too ill-conditioned after a dense arc.
+                # The considered states carry no deviation, so their rows of
+                # the information vector are zero.
                 dx_bar_k = self._map_deviation_at_node(counter_events, dx_bar_k)
-                P_full = self._map_covariance_definition_node(counter_events, P_node)
+                z_node = np.zeros((R_node.shape[0], 1))
+                z_node[: zx_bar_k.shape[0]] = zx_bar_k
+                R_full, _ = self._map_information_definition_node(
+                    counter_events, R_node, z_node
+                )
+                R_full = np.linalg.solve(STM_k.T, R_full.T).T
 
                 # After mapping you can re-init consider partition safely
                 self._init_consider_partition(idx_leg=counter_events)
                 n_use = self.n_est if self.has_consider else self.n
 
-                # Apply impulsive burn at node on the covariance
-                P_full = STM_k @ P_full @ STM_k.T
-
-                # Refactor back to SRIF-Schmidt BAR objects: with the estimated
-                # states first, the leading rows of the joint square-root
-                # information are [Rxx Rxc]
-                R_node = self._sqrt_info_matrix(P_full)
-                Rxx_bar_k = R_node[:n_use, :n_use]
                 if self.has_consider:
-                    Rxc_bar_k = R_node[:n_use, n_use:]
-                    Pcc_bar_k = P_full[np.ix_(self.idx_con, self.idx_con)]
+                    # Back to SRIF-Schmidt BAR objects in the new leg's
+                    # partition: with its estimated states first, a QR of the
+                    # joint information gives [[Rxx, Rxc], [0, Rcc]], and
+                    # Pcc = Rcc^-1 Rcc^-T
+                    _, T = np.linalg.qr(
+                        np.hstack((R_full[:, self.idx_est], R_full[:, self.idx_con]))
+                    )
+                    Rxx_bar_k = T[:n_use, :n_use]
+                    Rxc_bar_k = T[:n_use, n_use:]
+                    Rcc_inv = solve_triangular(
+                        T[n_use:, n_use:], np.eye(self.n_con), lower=False
+                    )
+                    Pcc_bar_k = Rcc_inv @ Rcc_inv.T
                 else:
+                    Rxx_bar_k = R_full
                     Rxc_bar_k = None
+                # The new leg starts before its impulsive burn: carry the
+                # deviation across the burn too, as the information is.
+                # Considered states carry no deviation.
+                Phi_node, _, _ = self._split_stm_phi_psi(STM_k)
+                dx_bar_k = Phi_node @ dx_bar_k
                 zx_bar_k = Rxx_bar_k @ dx_bar_k
 
-            # Add SNC if needed, else re-triangularize the predicted information terms via QR
-            if self.SNC_flag or self.DMC_flag:
-                Rxx_bar_k, Rxc_bar_k, zx_bar_k = _apply_process_noise_correction(
-                    Rxx_bar_k, zx_bar_k, Rxc_bar_k, k
-                )
-            else:
+            # Re-triangularize the predicted information terms via QR, unless
+            # the process noise QR already has and no node mapping followed
+            if not noise_applied or self.flag_node:
+                nx = Rxx_bar_k.shape[0]
                 if self.has_consider:
-                    nx, nc = self.n_est, self.n_con
+                    nc = self.n_con
                     _, J_num_k = np.linalg.qr(
                         np.hstack((Rxx_bar_k, Rxc_bar_k, zx_bar_k))
                     )
@@ -745,14 +927,36 @@ class SRIF(FilterOD):
                     zx_bar_k = J_num_k[:nx, nx + nc : nx + nc + 1]
                 else:
                     _, J_num_k = np.linalg.qr(np.hstack((Rxx_bar_k, zx_bar_k)))
-                    Rxx_bar_k = J_num_k[:n_use, :n_use]
-                    zx_bar_k = J_num_k[:n_use, n_use : n_use + 1]
+                    Rxx_bar_k = J_num_k[:nx, :nx]
+                    zx_bar_k = J_num_k[:nx, nx : nx + 1]
+
+            if stoch and self.flag_node:
+                # Back to the states the filter carries on the new leg: the
+                # others are marginalised out, their solution their shadow
+                Rinv = solve_triangular(Rxx_bar_k, np.eye(Rxx_bar_k.shape[0]), lower=False)
+                # New leg's layout; the mapped solution is its shadow
+                self._stochastic_leg(
+                    counter_events, dx_bar_k, np.sum(Rinv**2, axis=1)
+                )
+                live = self._stochastic_live()
+                Rxx_bar_k, Rxc_bar_k, zx_bar_k = self._information_marginal(
+                    Rxx_bar_k, Rxc_bar_k, zx_bar_k, live
+                )
+                dx_bar_k = dx_bar_k[live]
+                # The new leg's shadow, for the smoother's node step
+                stoch_record.update(
+                    shadow_dx=self._stochastic["shadow_dx"].copy(),
+                    shadow_var=self._stochastic["shadow_var"].copy(),
+                )
 
             #### Measurement information computations ####
 
             # Measurement information whitening and split H in estimated and considered
             if self.update_flag:
                 Hx, Hc = self._split_partials_hx_hc(partials)
+                if stoch:
+                    # Partials on the carried states only
+                    Hx = self._stochastic_partials(Hx)
                 measurement_covariance = self._measurement_covariance(
                     sigmas, current_time, meas_corr, underweighting_factor
                 )
@@ -784,24 +988,25 @@ class SRIF(FilterOD):
                         )
                     _, J_hat_k = np.linalg.qr(J_bar_k)
 
-                    # Recover information terms
+                    # Recover information terms (the states carried, with
+                    # stochastic batches)
+                    nx = Rxx_bar_k.shape[0]
+                    Rxx_hat_k = J_hat_k[:nx, :nx]
                     if self.has_consider:
-                        nx = self.n_est
                         nc = self.n_con
-                        Rxx_hat_k = J_hat_k[:nx, :nx]
                         Rxc_hat_k = J_hat_k[:nx, nx : nx + nc]
                         zx_hat_k = J_hat_k[:nx, nx + nc : nx + nc + 1].reshape(nx, 1)
                     else:
-                        n = self.n
-                        Rxx_hat_k = J_hat_k[:n, :n]
-                        zx_hat_k = J_hat_k[:n, n : n + 1].reshape(n, 1)
+                        zx_hat_k = J_hat_k[:nx, nx : nx + 1].reshape(nx, 1)
                 else:
                     Rxx_hat_k = Rxx_bar_k
                     Rxc_hat_k = Rxc_bar_k
                     zx_hat_k = zx_bar_k
 
                 #### Save deviation, covariance ####
-                Rxx_hat_k_inv = solve_triangular(Rxx_hat_k, np.eye(n_use), lower=False)
+                Rxx_hat_k_inv = solve_triangular(
+                    Rxx_hat_k, np.eye(Rxx_hat_k.shape[0]), lower=False
+                )
                 Pxx_hat_k = Rxx_hat_k_inv @ Rxx_hat_k_inv.T
                 dx_hat_k = Rxx_hat_k_inv @ zx_hat_k
 
@@ -809,7 +1014,9 @@ class SRIF(FilterOD):
                 if self.update_flag:
                     postfit = residuals - Hx @ dx_hat_k
 
-                if self.has_consider:
+                if stoch:
+                    pass  # stored below, with the states not carried
+                elif self.has_consider:
                     full_dev = np.zeros((self.n, 1))
                     full_dev[self.idx_est, :] = dx_hat_k
                     self.state_deviation_history.append(full_dev)
@@ -854,20 +1061,18 @@ class SRIF(FilterOD):
                     _, J_hat_k = np.linalg.qr(J_bar_k)
 
                     # Recover information terms
+                    nx = Rxx_bar_k.shape[0]
+                    Rxx_hat_k = J_hat_k[:nx, :nx]
                     if self.has_consider:
-                        nx = self.n_est
-                        nc = self.n_con
-                        Rxx_hat_k = J_hat_k[:nx, :nx]
-                        Rxc_hat_k = J_hat_k[:nx, nx : nx + nc]
-                    else:
-                        n = self.n
-                        Rxx_hat_k = J_hat_k[:n, :n]
+                        Rxc_hat_k = J_hat_k[:nx, nx : nx + self.n_con]
                 else:
                     Rxx_hat_k = Rxx_bar_k
                     Rxc_hat_k = Rxc_bar_k
 
                 #### Save covariance ####
-                Rxx_hat_k_inv = solve_triangular(Rxx_hat_k, np.eye(n_use), lower=False)
+                Rxx_hat_k_inv = solve_triangular(
+                    Rxx_hat_k, np.eye(Rxx_hat_k.shape[0]), lower=False
+                )
                 Pxx_hat_k = Rxx_hat_k_inv @ Rxx_hat_k_inv.T
 
                 # Bookkeeping only: no estimated correction in covariance analysis
@@ -875,14 +1080,35 @@ class SRIF(FilterOD):
                 dx_hat_k = dx_bar_k
 
             # Make full posterior covariance in case of consider parameters
-            if self.has_consider:
+            if stoch:
+                # The states the filter carries, the others at their shadow
+                st = self._stochastic
+                dev, P_full, P_full_cons, states, fill = self._history_entry(
+                    counter_events,
+                    dx_hat_k if self.covariance_analysis is False else None,
+                    Pxx_hat_k,
+                    # Sensitivity S = -Rxx^-1 Rxc
+                    -Rxx_hat_k_inv @ Rxc_hat_k if self.has_consider else None,
+                    Pcc_bar_k if self.has_consider else None,
+                    live=self._stochastic_live(),
+                    shadow_dx=st["shadow_dx"],
+                    shadow_var=st["shadow_var"],
+                )
+                if dev is not None:
+                    self.state_deviation_history.append(dev)
+                self.covariance_states.append(states)
+                self.covariance_fill.append(fill)
+            elif self.has_consider:
                 Sxc_hat_k = -self._safe_inv(Rxx_hat_k) @ Rxc_hat_k
                 Pc_hat_k = Pxx_hat_k + Sxc_hat_k @ Pcc_bar_k @ Sxc_hat_k.T
                 Pxc_hat_k = Sxc_hat_k @ Pcc_bar_k
-                P_full_cons = np.block(
-                    [[Pc_hat_k, Pxc_hat_k], [Pxc_hat_k.T, Pcc_bar_k]]
+                P_full_cons = self._joint_covariance(
+                    self.idx_est, self.idx_con, Pc_hat_k, Pxc_hat_k, Pcc_bar_k
                 )
-                P_full = np.block([[Pxx_hat_k, Pxc_hat_k], [Pxc_hat_k.T, Pcc_bar_k]])
+                # no-consider: Pxx and Pcc, uncorrelated
+                P_full = self._no_consider_covariance(
+                    self.idx_est, self.idx_con, Pxx_hat_k, Pcc_bar_k
+                )
             else:
                 P_full = Pxx_hat_k
 
@@ -897,8 +1123,9 @@ class SRIF(FilterOD):
                 P_full_cons if self.has_consider else None
             )
 
-            # Iterate
+            # Iterate (STM_k is None on a structured history: t_k1 is used)
             STM_k1 = STM_k
+            t_k1 = current_time
             Rxx_hat_k1 = Rxx_hat_k
             dx_hat_k1 = dx_hat_k
             if self.has_consider:
@@ -920,22 +1147,43 @@ class SRIF(FilterOD):
                 mean_sigma = float(np.mean(sigmas)) if self.update_flag else np.nan
 
                 if self.covariance_analysis is True:
-                    print(
-                        f"[{epoch:.2f} TDB | {progress:5.1f}%] "
-                        f"tr(P)={trace_P:.4e}   "
-                        f"⟨σ⟩={mean_sigma:.2e}"
-                    )
+                    self._print_epoch(epoch, progress, {"tr(P)": trace_P, "⟨σ⟩": mean_sigma})
                 else:
                     norm_prefit = np.linalg.norm(residuals)
                     norm_postfit = np.linalg.norm(postfit)
 
-                    print(
-                        f"[{epoch:.2f} TDB | {progress:5.1f}%] "
-                        f"‖prefit‖={norm_prefit:.4e}   "
-                        f"‖postfit‖={norm_postfit:.4e}   "
-                        f"tr(P)={trace_P:.4e}   "
-                        f"⟨σ⟩={mean_sigma:.2e}"
-                    )
+                    self._print_epoch(epoch, progress, {
+                        "‖prefit‖": norm_prefit,
+                        "‖postfit‖": norm_postfit,
+                        "tr(P)": trace_P,
+                        "⟨σ⟩": mean_sigma,
+                    })
+
+            # Step record for the backward smoother. Phi, Psi, Phi_c and the
+            # noise rows map from the previous step in its leg's partition; at
+            # an event epoch STM_k is the new leg's first STM (its burn), the
+            # only one the smoother reads.
+            self._smoother_steps.append(
+                dict(
+                    time=current_time,
+                    leg=counter_events,
+                    node=self.flag_node,
+                    update=self.update_flag,
+                    STM=STM_k if self.flag_node else None,
+                    Phi=Phi_k,
+                    Psi=Psi_k,
+                    Phi_c=Phi_c_k,
+                    noise=noise,
+                    Rxx_hat=Rxx_hat_k,
+                    Rxc_hat=Rxc_hat_k if self.has_consider else None,
+                    zx_hat=zx_hat_k,
+                    Pcc=Pcc_bar_k if self.has_consider else None,
+                    dx_hat=dx_hat_k if self.covariance_analysis is False else None,
+                    # Stochastic batches: the states carried, the step's record
+                    live=self._stochastic_live() if stoch else None,
+                    stochastic=stoch_record if stoch else None,
+                )
+            )
 
             # Reset flags after node
             if self.flag_node:
@@ -960,187 +1208,464 @@ class SRIF(FilterOD):
 
     def _smoother(self, printOutput: bool = True) -> SolutionOD:
         """
-        SRIF backward smoother.
+        SRIF backward smoother (Bierman's square-root information smoother).
 
-        Must be called after :meth:`compute`.  Performs a backward pass using
-        the Thornton-Bierman square-root information smoother when process noise
-        is active, or a direct STM back-propagation otherwise.
+        Must be called after :meth:`compute`. Runs one backward pass over the
+        step records the forward pass leaves, carrying the smoothed
+        square-root information array :math:`[\\tilde{R}\\ \\tilde{R}_c\\ |\\ \\tilde{b}]`
+        from the last epoch, where it is the filter's, down to the first.
+        Considered states and sequence trajectories are supported.
 
-        **With process noise (SNC/DMC)** — square-root information backward pass:
-
-        At each step ``k`` (from ``N-1`` down to ``1``), the augmented matrix:
+        Each step substitutes the dynamics
+        :math:`x_{k+1} = \\Phi x_k + \\Psi c_k + \\Gamma u_k`,
+        :math:`c_{k+1} = \\Phi_c c_k` into the smoothed information at
+        :math:`k+1` and into the noise rows
+        :math:`[R_u\\ R_{ux}\\ R_{uc}\\ |\\ b_u]` the forward time update left,
 
         .. math::
 
-            m_k = \\begin{bmatrix}
-                R_{u,k} + R_{ux,k}\\Gamma_k & R_{ux,k}\\Phi_{k,k-1} & \\tilde{b}_{u,k} \\\\
-                \\tilde{R}_{xx,k}\\Gamma_k   & \\tilde{R}_{xx,k}\\Phi_{k,k-1} & \\tilde{b}_{x,k}
+            \\begin{bmatrix}
+                R_u + R_{ux}\\Gamma & R_{ux}\\Phi & R_{ux}\\Psi + R_{uc}\\Phi_c & b_u \\\\
+                \\tilde{R}\\Gamma & \\tilde{R}\\Phi & \\tilde{R}\\Psi + \\tilde{R}_c\\Phi_c & \\tilde{b}
             \\end{bmatrix}
+            \\xrightarrow{\\text{QR}}
+            \\begin{bmatrix}
+                * & * & * & * \\\\
+                0 & \\tilde{R}_k & \\tilde{R}_{c,k} & \\tilde{b}_k
+            \\end{bmatrix},
 
-        is reduced by QR factorisation to yield the smoothed information
-        matrix and vector at step ``k-1``.
-
-        **Without process noise** — direct back-propagation:
+        and keeps the rows that do not involve the noise. Without process
+        noise the first block row and column drop out. The smoothed solution
+        is
 
         .. math::
 
-            \\tilde{x}_0 = \\Phi_N^{-1} \\hat{x}_N, \\quad
-            \\tilde{P}_0 = \\Phi_N^{-1} \\hat{P}_N \\Phi_N^{-T}
+            \\tilde{x}_k = \\tilde{R}_k^{-1} \\tilde{b}_k, \\quad
+            \\tilde{P}_k = \\tilde{R}_k^{-1} \\tilde{R}_k^{-T}, \\quad
+            \\tilde{S}_k = -\\tilde{R}_k^{-1} \\tilde{R}_{c,k},
 
-        and forward-propagated to each interior epoch via
-        :math:`\\tilde{x}_k = \\Phi_k \\tilde{x}_0`.
+        with the consider covariance
+        :math:`\\tilde{P}_k + \\tilde{S}_k P_{cc,k} \\tilde{S}_k^T`.
+
+        At an event epoch of a sequence the smoothed information, after the
+        new leg's burn, is taken back across the burn and the node in
+        square-root information form (:meth:`_smoother_information_node_back`),
+        with the considered states, if any, as columns of the joint array. The
+        states the new leg dropped are recovered from the forward information
+        at the node.
+
+        The array is never turned into a covariance on the way:
+        :math:`\\tilde{R}_c` takes the same orthogonal transformations as
+        :math:`\\tilde{R}`, and the covariance and sensitivity are formed only
+        for the output, at each epoch.
+
+        A covariance analysis has no information vector: the array
+        :math:`[\\tilde{R}\\ \\tilde{R}_c]` alone is carried, since its
+        transformations do not depend on :math:`\\tilde{b}`, and only the
+        covariances and sensitivities are smoothed.
 
         Parameters
         ----------
         printOutput : bool, optional
-            Print per-epoch smoothed postfit residual norm and covariance trace.
+            Print per-epoch progress showing pre-fit, post-filter, and
+            post-smoother residual norms and covariance trace. Defaults to
+            ``True``.
 
         Returns
         -------
         SolutionOD
-            Solution object with ``deviation_smooth``, ``covariance_smooth``,
-            and ``postfits_smoother`` populated.
-
-        Raises
-        ------
-        ValueError
-            If consider parameters or sequence mode are active (not supported).
-
-        Notes
-        -----
-        Requires ``compute()`` to have been called first so that ``rhat_k``,
-        ``bhat_k``, and the smoother auxiliary arrays are populated.
+            Solution object with ``deviation_smooth``, ``covariance_smooth``
+            (and ``covariance_consider_smooth`` with considered states), and
+            ``postfits_smoother`` populated; after a covariance analysis
+            ``covariance_smooth`` (and ``covariance_consider_smooth``) alone.
         """
-        if self.has_consider:
-            raise ValueError(
-                "Smoother SRIF does not support consider parameters in the current implementation."
-            )
-        if self.flag_sequence:
-            raise ValueError(
-                "Smoother SRIF does not support sequence mode in the current implementation."
-            )
-
         if printOutput:
-            print("")
-            print("=" * 80)
-            print("Performing SRIF Backward Smoothing")
-            print("=" * 80)
+            Verbosity.heading("SRIF: backward smoothing")
 
-        # Initialize smoothed histories.
-        # self.rhat_k stores Rxx_hat_k_inv (= P^{1/2}); the SRIF backward QR needs
-        # Rxx_hat_k (the upper-triangular info matrix), so invert each entry.
-        # Build new lists so the backward pass does not mutate the stored filter data.
-        smoothed_rhat_k = [self._safe_inv(r) for r in self.rhat_k]
-        smoothed_bhat_k = list(self.bhat_k)
+        steps = self._smoother_steps
+        T = len(steps)
+        last = steps[-1]
+        R, Rc = last["Rxx_hat"], last["Rxc_hat"]
+        b = None if self.covariance_analysis else last["zx_hat"]
+        smoothed = [None] * T
+        smoothed[-1] = self._information_solution(R, Rc, b)
+        stoch = last.get("stochastic") is not None
 
-        smoothed_state_devs = self.state_deviation_history.copy()
-        smoothed_covars = self.posterior_covariance.copy()
+        # Backward pass
+        for k in range(T - 2, -1, -1):
+            nxt = steps[k + 1]
+            if stoch:
+                # Own step: starred rows, node, entering batches
+                R, Rc, b = self._stochastic_information_back(k, nxt, steps[k], R, Rc, b)
+                smoothed[k] = self._information_solution(R, Rc, b)
+                continue
+            if nxt["node"]:
+                R, Rc, b = self._smoother_information_node_back(nxt, R, Rc, b)
+            R, Rc, b = self._smoother_information_step(nxt, R, Rc, b)
+            smoothed[k] = self._information_solution(R, Rc, b)
 
-        # Spacecraft epochs
-        spacecraft_times = self.measurement_data.get_spacecraft_times()
-
-        # Backward recursion
-        if self.SNC_flag or self.DMC_flag:
-            noise_models = self._process_noise_models()
-            for k in range(self.num_processed_steps, 0, -1):
-                gamma_k = ProcessNoise.combined_gamma_at(noise_models, k, self.n)
-                m1 = np.vstack(
-                    (
-                        np.hstack(
-                            (
-                                self.rbar_u_sub_k[k] + self.rbar_ux_sub_k[k] @ gamma_k,
-                                self.rbar_ux_sub_k[k] @ self.STM_k_from_k_minus_1[k],
-                                self.btilde_u_sub_k[k],
-                            )
-                        ),
-                        np.hstack(
-                            (
-                                smoothed_rhat_k[k] @ gamma_k,
-                                smoothed_rhat_k[k] @ self.STM_k_from_k_minus_1[k],
-                                smoothed_bhat_k[k],
-                            )
-                        ),
-                    )
-                )
-                _, tstar_k_minus_1 = np.linalg.qr(m1)
-
-                q = self.rbar_u_sub_k[k].shape[0]
-                bstar = tstar_k_minus_1[q : q + self.n, q + self.n : q + self.n + 1]
-                rstar = tstar_k_minus_1[q : q + self.n, q : q + self.n]
-
-                smoothed_bhat_k[k - 1] = bstar
-                smoothed_rhat_k[k - 1] = rstar
-
-                smoothed_state_devs[k - 1] = self._safe_inv(rstar) @ bstar
-                smoothed_covars[k - 1] = self._safe_inv(rstar) @ self._safe_inv(rstar.T)
-        else:
-            # Retrieve the cumulative STM at the final measurement epoch by epoch
-            # (direct _STMs indexing would use the propagation-step counter, which does
-            # not align with the measurement counter when the propagation grid is finer).
-            Phi_N = self.trajectory.get_STM(
-                epoch=spacecraft_times[self.num_processed_steps],
-                idx=self.num_processed_steps,
-            )
-            Phi_N_inv = self._safe_inv(Phi_N)
-
-            # Smoothed state and covariance at t_0:
-            #   x_s(0) = Phi_N^{-1} @ x_hat(N)
-            #   P_s(0) = Phi_N^{-1} @ P_hat(N) @ Phi_N^{-T}
-            smoothed_state_devs[0] = (
-                Phi_N_inv @ smoothed_state_devs[self.num_processed_steps]
-            )
-            smoothed_covars[0] = (
-                Phi_N_inv @ smoothed_covars[self.num_processed_steps] @ Phi_N_inv.T
+        if stoch:
+            # The step into the first epoch, from the a priori: it recovers
+            # the batches that entered or left on it
+            self._stochastic_information_back(
+                -1, steps[0], self._smoother_initial, R, Rc, b
             )
 
-            # Propagate forward to each interior epoch:
-            #   x_s(k) = Phi(0→k) @ x_s(0)
-            #   P_s(k) = Phi(0→k) @ P_s(0) @ Phi(0→k)^T
-            for k in range(1, self.num_processed_steps):
-                STM = self.trajectory.get_STM(epoch=spacecraft_times[k], idx=k)
-                smoothed_state_devs[k] = STM @ smoothed_state_devs[0]
-                smoothed_covars[k] = STM @ smoothed_covars[0] @ STM.T
-
-        # Build postfit residuals
-        postfit_residuals_sm = []
-
-        spacecraft_times = self.measurement_data.get_spacecraft_times()
-        for k, epoch in enumerate(spacecraft_times):
-            block = self.measurement_data.get_combined_for_t2(epoch)[epoch]
-            residuals = block["residuals"]
-            sigmas = block["sigma"]
-            partials = block["partials"][:, : self.n]
-            instruments = block["instruments"]
-            measurement_types = block["measurement_types"]
-            dataset_names = block["dataset_names"]
-            t2_all = block["t2"]
-
-            postfit = residuals - partials @ smoothed_state_devs[k]
-
-            postfit_residuals_sm.append(
-                [postfit, sigmas, instruments, measurement_types, dataset_names, t2_all]
-            )
-
-            if printOutput:
-                prog = (
-                    (epoch - spacecraft_times[0])
-                    / (spacecraft_times[-1] - spacecraft_times[0])
-                    * 100
-                )
-                print(
-                    f"[{epoch:.2f} TDB | {prog:5.1f}%] "
-                    f"‖postfit_s‖={np.linalg.norm(postfit):.4e}   "
-                    f"tr(P_s)={np.trace(smoothed_covars[k]):.4e}"
-                )
-
-        # Store smoothed results in filter object for SolutionOD to extract
-        self.smoothed_state_deviation = smoothed_state_devs
-        self.smoothed_covariance = smoothed_covars  # Store as list of matrices
-        self.postfit_residuals_smooth = self._unwrap_residuals(
-            postfit_residuals_sm,
-            self.measurement_data.dataset_names,
-            epoch_attr="postfit_epochs_smooth",
-        )
+        self._store_smoothed_history(steps, smoothed, printOutput)
 
         # Return SolutionOD object (it will extract smoothed data)
         return SolutionOD(self)
+
+    @staticmethod
+    def _information_marginal(R: np.ndarray, Rc, z, keep):
+        """
+        The square-root information array ``[R Rc | z]`` of the states at
+        positions ``keep`` (ascending), the others marginalised out
+        (:meth:`UtilsOD.sqrt_information_eliminate`).
+
+        Returns
+        -------
+        tuple
+            ``(R, Rc, z)`` of the kept states, ``R`` upper triangular, ``Rc``
+            and ``z`` ``None`` when they were.
+        """
+        # Further columns [Rc z], whichever are present
+        columns = [c for c in (Rc, None if z is None else np.reshape(z, (-1, 1))) if c is not None]
+        # Eliminate the complement of keep; the starred rows are discarded
+        _, _, R_k, C_k = UtilsOD.sqrt_information_eliminate(
+            R,
+            np.hstack(columns) if columns else None,
+            np.setdiff1d(np.arange(R.shape[1]), keep),
+        )
+        nc = 0 if Rc is None else Rc.shape[1]
+        return (
+            R_k,
+            None if Rc is None else C_k[:, :nc],
+            None if z is None else C_k[:, nc : nc + 1],
+        )
+
+    def _stochastic_information_back(self, k: int, nxt: dict, rec: dict, R, Rc, b):
+        """
+        One step of the square-root information smoother from timeline
+        epoch ``k + 1`` back to ``k`` with stochastic batches (see
+        :attr:`FilterSettings.stochastic_batches`).
+
+        Forward, the step added the batches entering over it with their a
+        priori rows, mapped the union and took the batches whose window
+        ended out with a QR, keeping their rows (Bierman 1977, eq.
+        VII.3.6, the starred rows). Backward, those rows on top of the
+        smoothed array of the states kept are the smoothed array of the
+        union (Bierman, ch. X); it goes back through the step
+        (:meth:`_smoother_information_step`), and the batches that entered
+        over it, which the filter did not carry at :math:`t_k`, are
+        marginalised out. The smoothed values of the batches at their
+        window's start and end are kept for the histories. Across a node
+        the array of the new leg first goes back across the burn and the node
+        (:meth:`_smoother_information_node_back`), its other states at their
+        shadow.
+
+        Parameters
+        ----------
+        k : int
+            Timeline index of the earlier epoch; -1 for the a priori epoch
+            before the first one.
+        nxt, rec : dict
+            Smoother records of epochs ``k + 1`` and ``k`` (``rec`` the a
+            priori record for ``k = -1``).
+        R, Rc, b : numpy.ndarray or None
+            Smoothed array of the states the filter carried at ``k + 1``.
+
+        Returns
+        -------
+        tuple
+            ``(R, Rc, b)`` of the states it carried at ``k``.
+        """
+        st = self._stochastic
+        sr = nxt["stochastic"]
+        union, p_enter, p_drop = sr["union"], sr["p_enter"], sr["p_drop"]
+        keep = np.setdiff1d(np.arange(union.size), p_drop)
+        if nxt["node"]:
+            # New leg's full array (others at 1/sigma rows), back across the
+            # burn and node, then marginalised to the old leg's kept states
+            n_new = sr["shadow_var"].size
+            live_new = nxt["live"]
+            excluded = np.setdiff1d(np.arange(n_new), live_new)
+            R_full = np.zeros((n_new, n_new))
+            R_full[np.ix_(live_new, live_new)] = R
+            R_full[excluded, excluded] = 1.0 / np.sqrt(sr["shadow_var"][excluded])
+            if Rc is not None:
+                Rc = self._stochastic_expand(Rc, live_new, n_new, "sens")
+            if b is not None:
+                # Information vector from the deviation, shadow included
+                x_full = self._stochastic_expand(
+                    solve_triangular(R, b, lower=False), live_new, n_new, "vec", sr["shadow_dx"]
+                )
+                b = R_full @ x_full
+            R, Rc, b = self._smoother_information_node_back(nxt, R_full, Rc, b)
+            R, Rc, b = self._information_marginal(R, Rc, b, union[keep])
+
+        # The batches that left at k + 1: their rows of the forward QR on top
+        # of the smoothed array of the kept states, in the union's order
+        if p_drop.size:
+            nd, nk = p_drop.size, keep.size
+            nc = 0 if Rc is None else Rc.shape[1]
+            star, star_columns = sr["star"], sr["star_columns"]
+            # Stack [[R*_d R*_dk C*], [0 R_k C_k]], upper triangular in [d, k] order
+            top = [star[:, p_drop], star[:, keep]]
+            bottom = [np.zeros((nk, nd)), R]
+            if Rc is not None:
+                top.append(star_columns[:, :nc])
+                bottom.append(Rc)
+            if b is not None:
+                top.append(star_columns[:, -1:])
+                bottom.append(b)
+            A = np.vstack((np.hstack(top), np.hstack(bottom)))
+            # Values at the end of their window, from the array in [d, k]
+            # order (triangular there)
+            x_dk, P_dk, S_dk = self._information_solution(
+                A[:, : nd + nk],
+                None if Rc is None else A[:, nd + nk : nd + nk + nc],
+                None if b is None else A[:, -1:],
+            )
+            for j, key in enumerate(sr["drop_keys"]):
+                st["smooth_end"][key] = self._stochastic_smoothed_value(
+                    j, x_dk, P_dk, S_dk, rec["Pcc"], rec["leg"]
+                )
+            # Columns back to the union's order
+            R = np.zeros((nd + nk, union.size))
+            R[:, p_drop] = A[:, :nd]
+            R[:, keep] = A[:, nd : nd + nk]
+            Rc = None if Rc is None else A[:, nd + nk : nd + nk + nc]
+            b = None if b is None else A[:, -1:]
+
+        # Back through the step on the union
+        R, Rc, b = self._smoother_information_step(nxt, R, Rc, b)
+
+        # The batches that entered over the step: their smoothed value before
+        # their window, then out of the state
+        if p_enter.size:
+            x_u, P_u, S_u = self._information_solution(R, Rc, b)
+            for j, key in enumerate(sr["enter_keys"]):
+                st["smooth_start"][key] = self._stochastic_smoothed_value(
+                    p_enter[j], x_u, P_u, S_u, rec["Pcc"], rec["leg"]
+                )
+            # Marginalise to the states carried at k
+            p_live = np.searchsorted(union, rec["live"])
+            R, Rc, b = self._information_marginal(R, Rc, b, p_live)
+        return R, Rc, b
+
+    @staticmethod
+    def _information_solution(R: np.ndarray, Rc, b):
+        """
+        Solution of a square-root information array ``[R Rc | b]``.
+
+        Parameters
+        ----------
+        R : numpy.ndarray
+            Upper-triangular square-root information of the estimated states.
+        Rc : numpy.ndarray or None
+            Its block on the considered states, ``None`` without them.
+        b : numpy.ndarray or None
+            Information vector, ``None`` in a covariance analysis.
+
+        Returns
+        -------
+        deviation : numpy.ndarray or None
+            :math:`R^{-1} b`, the estimate for zero considered deviations;
+            ``None`` when ``b`` is.
+        covariance : numpy.ndarray
+            :math:`R^{-1} R^{-T}`, conditional on the considered states.
+        sensitivity : numpy.ndarray or None
+            :math:`-R^{-1} R_c`, ``None`` without considered states.
+        """
+        R_inv = solve_triangular(R, np.eye(R.shape[0]), lower=False)
+        S = None if Rc is None else -R_inv @ Rc
+        return (None if b is None else R_inv @ b), R_inv @ R_inv.T, S
+
+    def _smoother_information_step(self, step: dict, R: np.ndarray, Rc, b):
+        """
+        One backward step of the square-root information smoother.
+
+        Takes the smoothed array at the epoch of ``step`` to the previous
+        epoch through the step's dynamics and, with process noise, its noise
+        rows (see :meth:`_smoother`).
+
+        Parameters
+        ----------
+        step : dict
+            Smoother record of the later epoch. Reads ``Phi``, ``Psi``,
+            ``Phi_c`` and ``noise``, all in the partition of the leg the
+            interval lies on.
+        R : numpy.ndarray
+            Smoothed square-root information of the estimated states at the
+            later epoch, in that partition.
+        Rc : numpy.ndarray or None
+            Its block on the considered states, ``None`` without them.
+        b : numpy.ndarray or None
+            Smoothed information vector, ``None`` in a covariance analysis
+            (the transformations do not depend on it).
+
+        Returns
+        -------
+        R, Rc, b : numpy.ndarray
+            The smoothed array at the earlier epoch, ``R`` upper triangular,
+            ``Rc`` ``None`` without considered states and ``b`` ``None`` when
+            it was.
+        """
+        Phi, Psi, Phi_c = step["Phi"], step["Psi"], step["Phi_c"]
+        nx = Phi.shape[1]
+        nc = 0 if Rc is None else Rc.shape[1]
+        state_rows = [R @ Phi]
+        if Rc is not None:
+            state_rows.append(R @ Psi + Rc @ Phi_c)
+        if b is not None:
+            state_rows.append(b)
+
+        if step["noise"] is None:
+            _, T = np.linalg.qr(np.hstack(state_rows))
+            rows = slice(0, nx)
+            first = 0
+        else:
+            Ru, Rux, Ruc, bu, gamma = step["noise"]
+            q = Ru.shape[0]
+            noise_rows = [Ru + Rux @ gamma, Rux @ Phi]
+            if Rc is not None:
+                noise_rows.append(Rux @ Psi + Ruc @ Phi_c)
+            if b is not None:
+                noise_rows.append(bu)
+            _, T = np.linalg.qr(
+                np.vstack((np.hstack(noise_rows), np.hstack([R @ gamma] + state_rows)))
+            )
+            rows = slice(q, q + nx)
+            first = q
+
+        cols = first + nx
+        R = T[rows, first:cols]
+        Rc = None if Rc is None else T[rows, cols : cols + nc]
+        b = None if b is None else T[rows, cols + nc : cols + nc + 1]
+        return R, Rc, b
+
+    def _joint_information(self, idx_est, idx_con, R: np.ndarray, Rc, Pcc, b=None):
+        """
+        Joint square-root information array of the estimated and considered states.
+
+        The Schmidt filter carries the information of the estimated states
+        conditional on the considered ones, :math:`[R\\ R_c\\ |\\ b]`, and
+        the covariance :math:`P_{cc}` of the considered states, which carry no
+        deviation. Together they form the array
+
+        .. math::
+
+            \\begin{bmatrix} R & R_c & b \\\\ 0 & R_{cc} & 0 \\end{bmatrix},
+            \\qquad R_{cc}^T R_{cc} = P_{cc}^{-1},
+
+        of the joint covariance
+        :math:`[[P' + S P_{cc} S^T,\\ S P_{cc}], [P_{cc} S^T,\\ P_{cc}]]`,
+        :math:`P' = R^{-1} R^{-T}`, :math:`S = -R^{-1} R_c`.
+
+        Parameters
+        ----------
+        idx_est, idx_con : numpy.ndarray
+            Indices of the estimated and considered states in the leg's full
+            state definition (see :meth:`_partition_indices`).
+        R : numpy.ndarray
+            ``(n_est, n_est)`` square-root information of the estimated
+            states; it need not be triangular.
+        Rc : numpy.ndarray or None
+            ``(n_est, n_con)`` block on the considered states, ``None``
+            without them.
+        Pcc : numpy.ndarray or None
+            ``(n_con, n_con)`` covariance of the considered states, ``None``
+            without them.
+        b : numpy.ndarray, optional
+            Information vector of the estimated states. Omitted (covariance
+            analysis), the array has no last column.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(n, n)``, or ``(n, n + 1)`` with ``b``, with the columns in the
+            order of the full state definition: the estimated states' rows
+            first, then those of the considered states.
+        """
+        nx, nc = len(idx_est), len(idx_con)
+        n_full = nx + nc
+        A = np.zeros((n_full, n_full + (b is not None)))
+        A[:nx, idx_est] = R
+        if nc:
+            A[:nx, idx_con] = Rc
+            A[nx:, idx_con] = self._sqrt_info_matrix(np.asarray(Pcc, dtype=float))
+        if b is not None:
+            A[:nx, n_full:] = np.asarray(b, dtype=float).reshape(-1, 1)
+        return A
+
+    def _smoother_information_node_back(self, step: dict, R: np.ndarray, Rc, b):
+        """
+        Carry the smoothed square-root information backward across a node.
+
+        The smoothed array of leg ``e = step["leg"]`` at the node, after the
+        leg's burn, is completed into the joint array of its estimated and
+        considered states (:meth:`_joint_information`). It is taken back
+        across the burn, :math:`A\\, \\Phi_{burn}`, and the node
+        (:meth:`_map_information_back_across_node`, which marginalises the
+        states augmented at the node and recovers those the new leg dropped
+        from the forward joint information at the node). A QR factorisation
+        with the estimated states of leg ``e - 1`` first splits the result
+        again: its leading rows are the array :math:`[\\tilde{R}\\
+        \\tilde{R}_c\\ |\\ \\tilde{b}]` of those states, conditional on
+        the considered ones, and the trailing rows, the information on the
+        considered states alone, are left out, as the Schmidt filter does not
+        update them (their covariance is the forward one of leg ``e - 1``).
+
+        Each step is an orthogonal transformation or a change of variables of
+        the array, so the solution never passes through a covariance. Without
+        considered states on either side of the node this is the plain
+        crossing of :meth:`_map_information_back_across_node`.
+
+        Parameters
+        ----------
+        step : dict
+            Smoother record of the node epoch, the first epoch of leg
+            ``step["leg"]``. Reads ``leg``, ``STM`` (the new leg's first STM,
+            i.e. its burn) and, with considered states, ``Pcc``.
+        R : numpy.ndarray
+            Smoothed square-root information of the estimated states at the
+            node, after the burn, in that leg's partition.
+        Rc : numpy.ndarray or None
+            Its block on the considered states, ``None`` without them.
+        b : numpy.ndarray or None
+            Smoothed information vector, ``None`` in a covariance analysis.
+
+        Returns
+        -------
+        R, Rc, b : numpy.ndarray
+            The array at the node in the previous leg's partition, ``R`` upper
+            triangular, ``Rc`` ``None`` when that leg has no considered states
+            and ``b`` ``None`` when it was.
+        """
+        leg = step["leg"]
+        idx_est, idx_con, n_full = self._partition_indices(
+            self._leg_state_definition(leg)
+        )
+        A = self._joint_information(
+            idx_est, idx_con, R, Rc, step["Pcc"] if idx_con.size else None, b
+        )
+        R_full, z = self._map_information_back_across_node(
+            leg,
+            A[:, :n_full] @ step["STM"],
+            None if b is None else A[:, n_full:],
+            None if b is None else self._node_deviations[leg - 1],
+            self._node_informations[leg - 1],
+        )
+
+        # Split in the previous leg's partition
+        idx_est, idx_con, _n = self._partition_indices(
+            self._leg_state_definition(leg - 1)
+        )
+        if idx_con.size == 0:
+            return R_full, None, z
+        nx, nc = idx_est.size, idx_con.size
+        z_col = [] if z is None else [z]
+        _, T = np.linalg.qr(np.hstack([R_full[:, idx_est], R_full[:, idx_con]] + z_col))
+        b = None if z is None else T[:nx, nx + nc : nx + nc + 1]
+        return T[:nx, :nx], T[:nx, nx : nx + nc], b

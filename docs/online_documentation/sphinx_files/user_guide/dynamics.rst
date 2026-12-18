@@ -126,6 +126,11 @@ they move the dynamic states.
 - ``integrator``: ``"DOP853"`` (default, tolerances ``atol``/``rtol`` = 2.2e-14) or
   ``"IAS15"`` (Rust). IAS15 does not propagate the STM yet, so it needs
   ``propagate_STM=False``.
+- Gauss-Markov accelerations (``a_fogm``, ``a_pfogm``) are not integrated. Their
+  values and STM rows follow the exact exponential decay from the start of each arc,
+  timed by a clock the integrator carries. A dynamic ``a_fogm`` or ``a_pfogm``
+  whose model is not enabled in the force model raises
+  ``Propagator.MissingEvolutionModelError`` when the propagation is prepared.
 - ``tspan``: an :class:`~scarabaeus.EpochArray` sets the output grid. A ``(t0, tf)``
   tuple outputs on the integrator's own steps, resampled ``n_densifier`` times.
 - ``write_to_spk`` writes the SPK plus JSON sidecars with the STMs, the parameters and

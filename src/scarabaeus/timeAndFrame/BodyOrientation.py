@@ -798,7 +798,7 @@ class BodyOrientation:
             dpsi, deps = erfa.nut80(tt1, tt2)
             celestial = erfa.numat(eps, dpsi + self.nutation_delta_psi,
                                    deps + self.nutation_delta_epsilon) @ erfa.pmat76(tt1, tt2)
-            # JPL/NAIF (and MONTE) equation of the equinoxes: (dpsi+dPsi)cos(eps),
+            # JPL/NAIF equation of the equinoxes: (dpsi+dPsi)cos(eps),
             # without the EqEq94 complementary terms (-2.6 mas in 2029).
             angle = erfa.gmst82(ut11, ut12) + (dpsi + self.nutation_delta_psi) * np.cos(eps)
             sp = np.zeros_like(epochs)

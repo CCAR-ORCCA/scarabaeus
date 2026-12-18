@@ -22,6 +22,7 @@ from scarabaeus import (
 )
 from typing import Optional, Union, Sequence, Literal, Tuple, Iterable
 import copy
+import time
 import scarabaeus.utils.NumpyWrapper as np
 import numpy
 import os
@@ -29,6 +30,9 @@ from scipy.integrate import solve_ivp
 
 from tqdm import tqdm
 
+from scarabaeus.utils.SCBPolynomial import SCBPolynomial
+from scarabaeus.dynamics.DynamicalUtils import DynamicalUtils
+from scarabaeus.utils.Verbosity import Verbosity
 from scarabaeus.utils.Serialization import (
     owner_to_dict,
     owner_from_dict,
@@ -41,6 +45,8 @@ from scarabaeus.utils.Serialization import (
 # ----------------------------#
 
 kg, km, sec, unitless = Units.get_units(["kg", "km", "sec", "unitless"])
+
+
 J2000, ITRF93, ECLIPJ2000, IAUEARTH = Frame.generate_common_frames()
 
 
@@ -78,6 +84,18 @@ class Propagator:
     where :math:`\\mathbf{A}(t) = \\partial\\mathbf{f}/\\partial\\mathbf{x}`
     is the Jacobian of the dynamics.
 
+    With batch-grid parameters in the state (``a_pfogm``, ``beta_pfogm``,
+    ``a_ppoly``), only the columns of the batch active on each arc are
+    propagated next to the rest of the state, and of their rows only those of
+    the dynamic states are integrated: the batch's own rows have a closed
+    form. Static parameters are not integrated either: their rows stay those
+    of the identity, and so do the columns of the ones no force reads
+    (measurement biases, station coordinates), which are not stored at all.
+    With either kind of parameter the STM history is kept in that factored
+    form (:attr:`structured_STM`), whose memory and cost do not grow with the
+    number of batches or of parameters outside the dynamics, and the full
+    matrices are rebuilt on demand.
+
     Parameters
     ----------
     primary_body : Spacecraft
@@ -98,12 +116,25 @@ class Propagator:
         Frame in which dynamics are evaluated. Defaults to J2000 if ``None``.
     atol, rtol : float, optional
         Absolute/relative tolerances for the numerical integrator.
+    max_step : float, optional
+        Longest step, in seconds, that ``"DOP853"`` may take. Defaults to
+        ``None``: no limit, so the integrator picks its steps from the
+        tolerances alone.
+
+        Output epochs are interpolated from the dense output of the steps that
+        cover them, and those steps depend on where the propagation ends. So
+        the same initial state can give slightly different states at the same
+        epoch for different spans (e.g. a fraction of a mm to ~1 cm over a
+        week of interplanetary cruise at the default tolerances). Capping the
+        step at about the output spacing keeps those differences at the
+        integrator's local error, at the cost of more steps. Not supported
+        with ``integrator="IAS15"``.
     integrator : str, optional
         Integration scheme identifier (e.g. ``"DOP853"``).
     n_densifier : int, optional
         Number of sub-intervals each integration step is resampled into, using
         the integrator's dense output. Defaults to ``10``; pass ``1`` to get the
-        solver's own steps unchanged.
+        solver's own steps without extra epochs.
 
         It applies only when ``tspan`` is a ``(t0, tf)`` tuple, because that is
         the case in which the output sits on the integrator's adaptive steps.
@@ -118,8 +149,13 @@ class Propagator:
         The extra epochs come from the solver's interpolant, not from fresh
         integration: DOP853 carries a dedicated 7th-order dense output, so they
         cost no additional function evaluations beyond the ones ``dense_output``
-        already requires. The solver's own step endpoints are reproduced
-        exactly, making the densified grid a superset of the undensified one.
+        already requires. The densified grid is a superset of the undensified
+        one. With any value, the solver's start-up steps and the clipped last
+        step of every arc are first spread evenly over the step next to them:
+        they can be microseconds long, and an SPK interpolating velocity across
+        nodes that close turns position round-off into m/s errors. The arcs
+        between batch boundaries of a piecewise model are joined the same way,
+        with no extra epoch just before a boundary.
 
         An ``EpochArray`` tspan already names every output epoch, and
         ``integrator="IAS15"`` builds no interpolant, so neither can be
@@ -141,10 +177,49 @@ class Propagator:
         If True, map results back to the original state frame after propagation.
     mass_is_variable : bool, optional
         If True, treat mass as a dynamic state (used with thrust models).
-    display_progress : bool, optional
-        If True, displays integration progress bar in the terminal. Defaults to ``True``.
+    display_progress : int, bool or None, optional
+        Verbosity of propagate(), as in :class:`~scarabaeus.Verbosity`: 0
+        prints nothing, 1 one line, 2 the banners and the progress bar
+        (``False`` is 0, ``True`` 2). Defaults to ``None``, the library
+        default (``scb.set_verbosity``).
     copy_force_models : bool, optional
         If True, creates deep copies of the provided force models to avoid side effects.
+    backward : bool, optional
+        If True, integrate backward in time. Defaults to ``False``.
+    integration_centers : dict, optional
+        Bodies to integrate relative to another propagated body, as
+        ``{body: center}``; bodies or SPICE IDs are accepted on both sides.
+        Both must have their position and velocity propagated, in the same
+        units, and a center may itself be integrated relative to a third body.
+        Defaults to ``None``: every body is integrated relative to the
+        propagation origin.
+
+        The state, its history and the STM stay referred to the propagation
+        origin; only the coordinates handed to the integrator change. An
+        orbiter a thousand km from a body a few AU from the origin carries a
+        heliocentric position whose last bit is a few cm, about
+        :math:`10^{-10}` of the orbit, and the forces of the nearby body inherit
+        that rounding as noise. At tight tolerances the step-size control then
+        chases the noise instead of the dynamics. Integrated relative to the
+        nearby body, the orbit keeps its full precision: the relative position
+        is carried as the integration variable, and the force models get the
+        digits the heliocentric position cannot hold through a position
+        residual in their state (see
+        :meth:`~scarabaeus.DynamicModel._relative_position`).
+
+        The STM is integrated in the same coordinates, rows and columns, and
+        :attr:`integrated_STM` returns it as integrated. Its coupling block,
+        the relative orbit's sensitivity to the center's initial state, is
+        then a variable of the integration, driven by the tidal gradient of
+        the distant bodies across the relative orbit, which the dynamics
+        matrix evaluates without summing the center's attraction against its
+        negative. Referred to the origin, as :attr:`STM` returns it, that block
+        is the difference of two sensitivities that agree to a part in
+        :math:`10^{12}`, so only :attr:`integrated_STM` keeps its digits.
+        Likewise :attr:`integrated_state` returns the states as integrated,
+        and an arc continuing another in the same coordinates starts from
+        that arc's last state and STM through :attr:`integrated_state0` and
+        :attr:`integrated_STM0`, without the round trip through the origin.
 
     See Also
     --------
@@ -170,6 +245,9 @@ class Propagator:
       - ``initialize_force_models(state_vector, base_frame, t0)``
       - ``dynamics_mode_list`` (property)
       - the appropriate acceleration/partial APIs used by the propagator.
+    - A Gauss-Markov acceleration (``a_fogm``, ``a_pfogm``) is not
+      integrated: it decays in closed form, and so do its STM rows, including
+      their partial by estimated decay rates (see :meth:`_fill_analytic`).
     """
 
     #: Sub-intervals each integration step is resampled into when the caller
@@ -177,6 +255,21 @@ class Propagator:
     #: a (t0, tf) propagation has enough nodes for SPICE to interpolate between
     #: without the caller having to think about it.
     _DENSIFIER_DEFAULT = 10
+
+    #: A solve's leading and trailing steps shorter than this fraction of
+    #: their neighbour are spread over it before the output is densified (see
+    #: :meth:`_even_out_end_steps`).
+    _END_STEP_RATIO = 0.5
+
+    #: Integrate and store the STM in factored form when the state has
+    #: batch-grid or static parameters (see :attr:`structured_STM`). The dense
+    #: form is the same matrices at the same epochs, n*n numbers each; it is
+    #: kept for checking the factored one.
+    _STRUCTURED_STM = True
+
+    class StructuredSTMError(ValueError):
+        """Raised when a state cannot be split as a :attr:`structured_STM`
+        needs, e.g. a body integrated relative to a center outside its core."""
 
     class DensifierValueError(ValueError):
         """Raised when ``n_densifier`` is not a whole number of at least 1."""
@@ -195,14 +288,47 @@ class Propagator:
 
     class MissingScaleFactorModelError(ValueError):
         """Raised when the state holds a force-model scale factor
-        (``eta_srp``, ``eta_thermal``, ``eta_antenna``) but no force model
-        applies it, so it would be estimated with a zero partial."""
+        (``eta_srp``, ``eta_thermal``, ``eta_antenna``, numbered or not) but
+        no force model applies it, so it would be estimated with a zero
+        partial."""
+
+    class IntegrationCenterError(ValueError):
+        """Raised when ``integration_centers`` names a body, or a center,
+        whose position and velocity are not both propagated, or closes a
+        cycle."""
+
+    class DuplicateNumberedParameterError(ValueError):
+        """Raised when the state holds two active numbered versions of one
+        force-model parameter for the same owner (``eta_srp1`` and
+        ``eta_srp2``): the force model reads a single one."""
+
+    class MissingEvolutionModelError(ValueError):
+        """Raised when a dynamic Gauss-Markov acceleration is in the state but
+        its owner's force model does not enable the model that evolves it."""
+
+    class ParameterUnitsError(ValueError):
+        """Raised when a state component is given in units that cannot be
+        converted to the ones the force models read it in
+        (:meth:`~scarabaeus.StateDefinition.model_units`)."""
+
+    class MissingForceModelError(ValueError):
+        """Raised when a dynamic state component belongs to a body no force
+        model propagates, such as a ground station's bias declared dynamic:
+        nothing gives it a rate."""
 
     #: Scale factors in the state and the force-model modes that apply them.
     _SCALE_FACTOR_MODELS = {
         "eta_srp": ("CannonballSRP", "nPlateSRP"),
         "eta_thermal": ("ThermalRadiation",),
         "eta_antenna": ("AntennaRadiationPressure",),
+    }
+
+    #: Dynamic parameters evolved in closed form instead of integrated, by
+    #: base name: the force-model mode whose ``_transition`` gives their
+    #: decay, and the decay rates it reads.
+    _ANALYTIC_MODELS = {
+        "a_fogm": ("FirstOrderGaussMarkov", "beta_fogm"),
+        "a_pfogm": ("PiecewiseFirstOrderGaussMarkov", "beta_pfogm"),
     }
 
     def __init__(
@@ -221,12 +347,17 @@ class Propagator:
         look_event: Optional[str] = None,
         convert_to_original_frame: bool = False,
         mass_is_variable: bool = False,
-        display_progress: bool = True,
+        display_progress: int | bool | None = None,
         copy_force_models: bool = True,
         backward: bool = False,
+        integration_centers: Optional[dict] = None,
+        max_step: Optional[float] = None,
     ):
         # store base objects / copies
         self._primary_body = primary_body
+        self._integration_centers = self._normalize_integration_centers(
+            integration_centers
+        )
         self._prop_origin = state_vector.origin
 
         self._full_state_vector_original_frames = copy.deepcopy(state_vector)
@@ -241,7 +372,7 @@ class Propagator:
         self._look_event = look_event
         self._convert_to_original_frame = convert_to_original_frame
         self._mass_is_variable = mass_is_variable
-        self._display_progress = display_progress
+        self._display_progress = Verbosity.normalize(display_progress)
         self._backward = backward
 
         # Base frame
@@ -285,6 +416,7 @@ class Propagator:
         # Numerics
         self._atol = atol
         self._rtol = rtol
+        self._max_step = self._validate_max_step(max_step)
         self._integrator = integrator
         # Whether the caller named a value, as opposed to taking the default.
         # An impossible combination is an error when it was asked for and a
@@ -299,9 +431,24 @@ class Propagator:
         # property is documented as returning None otherwise, so it has to
         # exist either way.
         self._STM = None
+        self._integrated_STM = None
+        # The factored STM history of a propagation with batch-grid
+        # parameters (see structured_STM), the arc being integrated and its
+        # clock (see propagate)
+        self._STM_structure = None
+        self._arc_stm = None
+        self._arc_clock = None
+        self._integrated_state = None
+        # (W0, T) from the integrated_STM0 setter: the initial STM in the
+        # integrated coordinates and the transform T those were.
+        self._integrated_STM0 = None
+        # (z0, T) from the integrated_state0 setter, likewise for the state.
+        self._integrated_state0 = None
 
-        # (name, spice_id) of state components carried through this arc without
-        # acting on it; see reinitialize(dormant_parameters=...).
+        # (name, spice_id) of state components carried through this arc, as
+        # given to reinitialize(dormant_parameters=...), and those of them that
+        # do not act on it (see _dormant_among).
+        self._carried_parameters = frozenset()
         self._dormant_parameters = frozenset()
 
         # Force models: normalize to list and initialize all
@@ -358,20 +505,12 @@ class Propagator:
         else:
             self._STM0 = STM0.reshape(n_state**2)
 
-        match self.tspan:
-            case EpochArray():
-                # given EpochArray -> preallocate solution size for requested times
-                init_size = self.tspan.size
-            case tuple():
-                # given (t0, tf) tuple -> don't know what the solution size will be
-                init_size = 1
-
-        self._ys = np.zeros(
-            (init_size, self._reduced_state_vector.size + self._STM0.size)
-        )
+        # Only the initial condition: propagate() sets the history, and an
+        # STM per requested epoch allocated here would cost n*n numbers each
+        # before anything is integrated.
+        self._ys = np.zeros((1, self._reduced_state_vector.size + self._STM0.size))
         self._As = np.zeros((0, n_state, n_state))
-        self._As_list = []
-        self._times = np.zeros((init_size, 1))
+        self._times = np.zeros((1, 1))
 
         # initial condition (state + STM)
         self._ys[0] = np.concatenate(
@@ -382,6 +521,7 @@ class Propagator:
         self._state_units, self._state_frames = (
             self._accumulate_and_save_units_and_frames()
         )
+        self._fm_aliases = self._numbered_aliases()
         self._STM_units = self._accumulate_and_save_stm_units()
         self._STM_frame = self._accumulate_and_save_frame_ratios()
 
@@ -407,24 +547,43 @@ class Propagator:
         Continuing from a new initial condition is
         :meth:`reinitialize`'s job, not a second call to propagate.
         """
-        match self.tspan:
-            case EpochArray():
-                init_size = self.tspan.size
-            case _:
-                init_size = 1
-
-        self._ys = np.zeros(
-            (init_size, self._reduced_state_vector.size + self._STM0.size)
-        )
+        self._ys = np.zeros((1, self._reduced_state_vector.size + self._STM0.size))
         self._ys[0] = np.concatenate(
             (self._reduced_state_vector.values0.values, self._STM0)
         )
+        self._STM_structure = None
+
+    def _analytic_model(self, name: str):
+        """
+        The :attr:`_ANALYTIC_MODELS` entry of a dynamic component, or ``None``
+        when it is integrated.
+
+        Parameters
+        ----------
+        name : str
+            Component name, numbered or not (``a_pfogm2`` is an ``a_pfogm``).
+
+        Returns
+        -------
+        tuple or None
+            ``(force-model mode, decay-rate name)``.
+        """
+        base = StateDefinition.numbered_base_name(name) or name
+        return self._ANALYTIC_MODELS.get(base)
 
     def _create_reduced_state_vector(self):
-        # Separate dynamic and static parameters
+        """
+        Split the full state into what is integrated and what is not.
+
+        The reduced state holds the integrated dynamic components. Static
+        components keep their initial values, and the dynamic ones of
+        :attr:`_ANALYTIC_MODELS` (the Gauss-Markov accelerations) follow their
+        closed-form transition; neither is integrated.
+        """
         self._dynamic_indices = []
         self._static_indices = []
         self._static_values = []
+        self._analytic_indices = []
 
         for i, param in enumerate(self.full_state_vector.state_definition):
             if param[3] == "static":
@@ -432,6 +591,9 @@ class Propagator:
                 self._static_values.append(
                     self.full_state_vector.state[i][-1].quantity.values
                 )
+            elif self._analytic_model(param[0]) is not None:
+                # Gauss-Markov: closed form, not integrated
+                self._analytic_indices.append(i)
             else:
                 self._dynamic_indices.append(i)
 
@@ -457,9 +619,8 @@ class Propagator:
             ``eta_thermal`` needs ``"ThermalRadiation"`` and ``eta_antenna`` needs
             ``"AntennaRadiationPressure"``.
         ValueError
-            If a force model enables ``"ThreeBodyGravity"`` with an empty
-            ``third_bodies`` list, or with the propagation origin among its third
-            bodies.
+            If a force model enables ``"ThreeBodyGravity"`` with the propagation
+            origin among its third bodies.
         TypeError
             If mass is modeled as dynamic but ``primary_body`` is not a
             :class:`~scarabaeus.Spacecraft`.
@@ -482,17 +643,18 @@ class Propagator:
             for mode in getattr(fm, "dynamics_mode_list", [])
         }
         for param, modes in self._SCALE_FACTOR_MODELS.items():
-            in_state = any(
-                entry[0] == param
+            in_state = [
+                entry[0]
+                for entry in components
+                if StateDefinition.numbered_base_name(entry[0]) == param
                 and (entry[0], getattr(entry[-1], "spice_id", None))
                 not in self._dormant_parameters
-                for entry in components
-            )
+            ]
             if in_state and not active_modes.intersection(modes):
                 raise self.MissingScaleFactorModelError(
-                    f"Invalid configuration: '{param}' is present in the state "
-                    f"vector, but no model applying it is enabled (expected "
-                    f"{' or '.join(repr(m) for m in modes)})."
+                    f"Invalid configuration: '{in_state[0]}' is present in the "
+                    f"state vector, but no model applying it is enabled "
+                    f"(expected {' or '.join(repr(m) for m in modes)})."
                 )
 
         # Time span: tspan[0] must match state epoch
@@ -527,7 +689,9 @@ class Propagator:
         #    "must be equal to the epoch of the initial state."
         # )
 
-        # Third-body: require point masses & exclude origin
+        # Third-body: exclude origin. The third_bodies list may be empty: the
+        # model is also enabled for the celestial bodies integrated in the
+        # state, which attract without being listed.
         origin_name = getattr(self._prop_origin, "name", None)
         origin_name_low = origin_name.lower() if origin_name else None
 
@@ -535,12 +699,6 @@ class Propagator:
             modes = getattr(fm, "dynamics_mode_list", [])
             if "ThreeBodyGravity" in modes:
                 third_bodies = getattr(fm, "third_bodies", []) or []
-
-                if not third_bodies:
-                    raise ValueError(
-                        "Invalid configuration: 'ThreeBodyGravity' is enabled in a ForceModel "
-                        "but its 'third_bodies' list is empty."
-                    )
 
                 if origin_name_low is not None:
                     pm_names_low = []
@@ -566,26 +724,33 @@ class Propagator:
 
     def _convert_to_base_frame(self):
         """
-        Converts all components of the state vector to the base frame before propagation.
-        Stores the original frames for restoring later.
+        Converts the position and velocity components of the state vector to the
+        base frame before propagation, each body's pair together
+        (:meth:`~scarabaeus.StateArray.convert_components_frames`), and every
+        component the force models read to the units they read it in
+        (:meth:`_model_units`): km and km/s for position and velocity.
+        The dynamics work on the raw values, so a state given in other units
+        (m and m/s, a GM in m^3/s^2, a pole angle in degrees) is converted here
+        rather than misread. Stores every component's original frame and units
+        for restoring later.
         """
-        self._original_frames = {}  # Dictionary to store original frames
-        converted_state = []  # New state vector after frame conversion
+        components = list(self._full_state_vector.state)
 
-        for i, param in enumerate(self._full_state_vector.state):
-            name, size, est_type, dyn_type, body, awf = param  # Unpack state component
+        # Store the original frames and units, for restoring later
+        self._original_frames = {i: c[5].frame for i, c in enumerate(components)}
+        self._original_units = {i: c[5].quantity.units for i, c in enumerate(components)}
 
-            # Store the original frame
-            self._original_frames[i] = awf.frame
-
-            # Convert only if the frame is different from base_frame
-            if name == "position" or name == "velocity":
-                if awf.frame:
-                    if awf.frame.name != self._base_frame.name:
-                        awf.convert_to(self._base_frame, self._t0)
-
-            # Append the converted state component to the new list
-            converted_state.append((name, size, est_type, dyn_type, body, awf))
+        # Position and velocity go to the base frame together, so a state given in
+        # a rotating frame keeps the frame-rotation term in its velocity
+        converted_state = StateArray.convert_components_frames(
+            components,
+            [self._base_frame] * len(components),
+            self._t0,
+            self._full_state_vector.origin,
+        )
+        converted_state = Propagator._components_in_units(
+            converted_state, lambda i, name: self._model_units(name)
+        )
 
         # Reinitialize the state vector with the converted components
         self._full_state_vector = StateArray(
@@ -593,6 +758,32 @@ class Propagator:
             origin=self._full_state_vector.origin,
             state=StateDefinition.from_components(converted_state),
         )
+
+    def _original_units_of(self, i, name):
+        """The units component ``i`` was given in, or ``None`` if not recorded."""
+        return getattr(self, "_original_units", {}).get(i)
+
+    def _model_units(self, name):
+        """
+        Units a state component is read in, and integrated in.
+
+        Parameters
+        ----------
+        name : str
+            Component name.
+
+        Returns
+        -------
+        Units or None
+            The first units a force model gives
+            (:meth:`~scarabaeus.ForceModel._parameter_units`), or ``None``
+            when every force model reads the component as given.
+        """
+        for fm in self._force_models:
+            units = fm._parameter_units(name)
+            if units is not None:
+                return units
+        return None
 
     def _accumulate_and_save_units_and_frames(self):
         """
@@ -622,81 +813,18 @@ class Propagator:
 
         return units, frames
 
-    def _probe_partial_units(self, fm, partial_name, position, full_state, epoch, body):
-        """
-        Query a partial for the sake of its units, retrying at an epoch whose
-        mass is known.
-
-        Units are epoch-invariant, but *evaluating* a partial is not: models
-        that scale with spacecraft mass (SRP, thrust) read ``Body.mass``, which
-        is only defined over the spans already propagated. Legs of a
-        :class:`~scarabaeus.MissionSequence` are built up front, so a later
-        leg's start epoch usually predates any profile covering it. Retrying
-        inside a span that does exist keeps the units exact rather than falling
-        back to unitless, and a partial that cannot be evaluated at all simply
-        has no units to record.
-
-        Parameters
-        ----------
-        fm : ForceModel or None
-            Force model owning the partial.
-        partial_name : str
-            Partial key, ``'<name>@<spice_id>_by_<name>@<spice_id>'``.
-        position : ArrayWUnits
-            Position of the body the row belongs to.
-        full_state : dict
-            Direct representation of the initial state.
-        epoch : float
-            Preferred evaluation epoch (this leg's start).
-        body : Body
-            Body the row belongs to.
-
-        Returns
-        -------
-        ArrayWUnits or None
-            The partial, or ``None`` when it cannot be evaluated.
-        """
-        if fm is None:
-            return None
-
-        def _query(at_epoch):
-            return fm._collect_partials(
-                name=partial_name,
-                position=position,
-                current_state=full_state,
-                epoch=at_epoch,
-                body=body,
-            )
-
-        try:
-            return _query(epoch)
-        except Exception:
-            # Fall through to an epoch the mass profile covers.
-            pass
-
-        for owner in (body, self._primary_body):
-            spans = getattr(owner, "_mass_profiles_tspan", None)
-            if not spans:
-                continue
-            span = np.asarray(spans[-1], dtype=float).ravel()
-            try:
-                return _query(0.5 * (float(span[0]) + float(span[-1])))
-            except Exception:
-                continue
-
-        return None
-
     def _accumulate_and_save_stm_units(self):
         """
         Build the units matrix for the State Transition Matrix (STM).
 
-        For each time-derivative entry in ``state_dot_definition`` and for each
-        state component in ``state_definition``, this method queries the
-        appropriate :class:`ForceModel` for the corresponding partial derivative.
-        The units of these partials are stored in a matrix with shape
-        (n_state, n_state), aligned with the STM layout.
-
-        Any STM entry without an associated physical partial is set to unitless.
+        Entry :math:`(i, j)` of the STM is the derivative of state element
+        :math:`i` by element :math:`j` at the start, both in the units the
+        propagator integrates them in (see :meth:`_convert_to_base_frame`),
+        so its units are theirs divided, :math:`[x_i] / [x_j]`: no partial is
+        evaluated for them. Where that ratio is a pure number other than one,
+        as km by m between a position and a range bias, which a
+        :class:`~scarabaeus.Units` object cannot hold, the entry is labelled
+        unitless; its values stay in :math:`[x_i]` per :math:`[x_j]`.
 
         Returns
         -------
@@ -705,135 +833,56 @@ class Propagator:
             (full_state_vector.size, full_state_vector.size).
         """
         n_full = self._full_state_vector.size
-        STM_units = np.full((n_full, n_full), None, dtype=object)
+        STM_units = numpy.empty((n_full, n_full), dtype=object)
 
-        # Precompute indices for full state and its derivatives
-        _, _, indices_map, indices_dot_map, _ = self._precompute_indices()
+        # (start, end, units) per component
+        spans = []
+        start = 0
+        for _, size, _, _, _, template in self._full_state_vector.state:
+            spans.append((start, start + size, template.quantity.units))
+            start += size
 
-        # Initial state / epoch context
-        Y0 = self._ys[0]
-
-        match self._tspan:
-            case EpochArray():
-                # get t0 for EpochArray configuration (raw ET, rep-independent)
-                epoch0 = float(self._tspan.et[0])
-            case tuple():
-                # get t0 for tuple of t0, tf EpochArrays configuration
-                epoch0 = float(self._tspan[0].et)
-
-        full_state = self._force_model_state(Y0)
-
-        # Helper: position unit for a given body from template state
-        def _get_position_unit(target_body):
-            for name, _, _, _, param_body, template in self._full_state_vector.state:
-                if name == "position" and getattr(
-                    param_body, "spice_id", None
-                ) == getattr(target_body, "spice_id", None):
-                    return template.quantity.units
-            return None
-
-        unit_cache = {}
-
-        # ============================================================
-        # Loop over derivatives (rows)
-        # ============================================================
-        for param_dot in self._full_state_vector.state_dot_definition:
-            name_dot, _, _, dynamics_type, body = param_dot
-
-            # Static params (gm, cnm, pole_*, etc.) have zero derivative;
-            # their STM rows are left unset and filled with unitless below.
-            if dynamics_type != "dynamic":
-                continue
-
-            # Resolve position indices: for non-spacecraft, fall back to primary
-            if isinstance(body, Spacecraft):
-                pos_start, pos_end = indices_map.get(
-                    ("position", body.spice_id), (None, None)
-                )
-            else:
-                pos_start, pos_end = indices_map.get(
-                    ("position", self._primary_body.spice_id), (None, None)
-                )
-
-            start_index, end_index = indices_dot_map.get(
-                (name_dot, body.spice_id), (None, None)
-            )
-
-            if None in (pos_start, pos_end, start_index, end_index):
-                raise ValueError(
-                    f"Indices not found for derivative '{name_dot}' and body {body}."
-                )
-
-            # Get / cache units for this body's position
-            if body.spice_id not in unit_cache:
-                unit_cache[body.spice_id] = _get_position_unit(
-                    body
-                ) or _get_position_unit(self._primary_body)
-                if unit_cache[body.spice_id] is None:
-                    raise ValueError(
-                        f"Could not find 'position' units for body {body} "
-                        f"or fallback primary_body {self._primary_body}."
-                    )
-
-            pos_unit = unit_cache[body.spice_id]
-            position = ArrayWUnits(Y0[pos_start:pos_end], pos_unit)
-
-            # Pick the correct force model for this body
-            fm = self._get_force_model_for_body(body)
-
-            # Partial keys are '<name>@<spice_id>_by_<name>@<spice_id>', the
-            # format ode() builds and _collect_partials parses. Anything else
-            # fails to parse and silently yields no partial, which would leave
-            # every STM entry unitless.
-            dot_sid = getattr(body, "spice_id", None)
-
-            # ========================================================
-            # Loop over state components (columns)
-            # ========================================================
-            for param in self._full_state_vector.state_definition:
-                param_sid = getattr(param[-1], "spice_id", None)
-                if (param[0], param_sid) in self._dormant_parameters:
-                    continue
-                partial_name = (
-                    f"{name_dot}@{dot_sid}_by_{param[0]}@{param_sid}"
-                )
-
-                partial = self._probe_partial_units(
-                    fm, partial_name, position, full_state, epoch0, body
-                )
-
-                if partial is not None:
-                    # param[-1] is the owner/body of this parameter
-                    param_body = param[-1]
-                    param_start, param_end = indices_map.get(
-                        (param[0], param_body.spice_id), (None, None)
-                    )
-
-                    if None in (param_start, param_end):
-                        raise ValueError(
-                            f"Indices not found for parameter '{param[0]}' "
-                            f"and body {param_body} in STM units accumulation."
-                        )
-
-                    # Extract units from partial; assume ArrayWUnits-like
-                    partial_units = getattr(partial, "units", None)
-                    if partial_units is None:
-                        # If units are missing, fall back to unitless for safety
-                        partial_units = unitless
-
-                    # Fill the block [start_index:end_index, param_start:param_end]
-                    # We multiply by 'sec' here to align with your original convention.
-                    for i in range(start_index, end_index):
-                        for j in range(param_start, param_end):
-                            STM_units[i, j] = partial_units * sec
-
-        # Fill all unset entries with unitless
-        for i in range(n_full):
-            for j in range(n_full):
-                if STM_units[i, j] is None:
-                    STM_units[i, j] = unitless
+        # One division per pair of components
+        for r0, r1, row_units in spans:
+            for c0, c1, col_units in spans:
+                try:
+                    STM_units[r0:r1, c0:c1] = row_units / col_units
+                except Units.UnitlessFactorError:
+                    # A pure number other than one has no Units
+                    STM_units[r0:r1, c0:c1] = unitless
 
         return STM_units
+
+    def _analytic_beta_slice(self, name: str, sid, indices_map: dict):
+        """
+        Full-state indices of the decay rates a Gauss-Markov acceleration's
+        transition reads.
+
+        Parameters
+        ----------
+        name : str
+            Name of the acceleration, numbered or not.
+        sid : int
+            SPICE ID of its owner.
+        indices_map : dict
+            ``(name, spice_id) -> (start, end)`` in the full state.
+
+        Returns
+        -------
+        tuple or None
+            ``(start, end)`` of the active rates its model reads for that
+            owner (``beta_fogm`` or ``beta_pfogm``, numbered or not); ``None``
+            when the state does not carry them.
+        """
+        beta_name = self._analytic_model(name)[1]
+        for key, span in indices_map.items():
+            # Dormant rates are not the ones read
+            if key in self._dormant_parameters:
+                continue
+            # The model's rates for this owner, numbered or not
+            if self._fm_aliases.get(key, key) == (beta_name, sid):
+                return span
+        return None
 
     def _accumulate_and_save_frame_ratios(self):
         """
@@ -899,12 +948,10 @@ class Propagator:
                     # If both frames are valid, calculate the ratio
                     frame_ratio = f"{frame_i.name}/{frame_j.name}"
 
-                # Set the frame ratio for STM matrix at position (i, j)
-                # For example, frame_i/frame_j for the state components i and j
-                for k in range(size_i):  # Iterate over the size of the component i
-                    for l in range(size_j):  # Iterate over the size of the component j
-                        # Map frame_i/frame_j to the correct positions in STM matrix
-                        STM_frames[start_index_i + k, start_index_j + l] = frame_ratio
+                # Ratio frame_i/frame_j over the block of components i and j
+                STM_frames[start_index_i:end_index_i, start_index_j:end_index_j] = (
+                    frame_ratio
+                )
 
         return STM_frames
 
@@ -1135,18 +1182,20 @@ class Propagator:
             raise
 
     @property
-    def display_progress(self) -> bool:
+    def display_progress(self) -> int | None:
         """
-        Whether propagate() shows a progress bar. Settable.
+        Verbosity of propagate(), 0, 1 or 2, or ``None`` for the library
+        default (see :class:`~scarabaeus.Verbosity`). Settable; ``False`` is
+        0 and ``True`` 2.
 
         :base: Propagator
-        :type: bool
+        :type: int or None
         """
         return self._display_progress
 
     @display_progress.setter
-    def display_progress(self, value: bool) -> None:
-        self._display_progress = bool(value)
+    def display_progress(self, value: int | bool | None) -> None:
+        self._display_progress = Verbosity.normalize(value)
 
     # --- Propagation Settings ---
     @property
@@ -1178,6 +1227,40 @@ class Propagator:
     def rtol(self, value: float) -> None:
         self._rtol = float(value)
 
+    @property
+    def max_step(self) -> float | None:
+        """
+        Longest integration step in seconds, or ``None`` for no limit. Settable.
+
+        :base: Propagator
+        :type: float or None
+        """
+        return self._max_step
+
+    @max_step.setter
+    def max_step(self, value: float | None) -> None:
+        # Like the tolerances, only read by the integrator call.
+        self._max_step = self._validate_max_step(value)
+
+    @staticmethod
+    def _validate_max_step(value) -> float | None:
+        if value is None:
+            return None
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise TypeError(
+                f"max_step must be a number of seconds or None, got {value!r}"
+            ) from None
+        if not value > 0:
+            raise ValueError(f"max_step must be positive, got {value}")
+        return value
+
+    @property
+    def _solve_ivp_max_step(self) -> float:
+        # solve_ivp's own default is no limit
+        return numpy.inf if self._max_step is None else self._max_step
+
     @classmethod
     def _validate_densifier(cls, n_densifier) -> int:
         """Check ``n_densifier`` is a whole number of at least 1 and return it."""
@@ -1197,6 +1280,72 @@ class Propagator:
                 "steps, or a larger whole number to subdivide them."
             )
         return int(n_densifier)
+
+    @staticmethod
+    def _settled_step(ode_sol, h_prev):
+        """The step a finished solve settled on, to start the next one with.
+
+        The longer of its last two steps, since the last one is clipped to the
+        end of the span; a solve of a single step can only have been clipped,
+        so the step carried in is kept if longer.
+        """
+        steps = numpy.abs(numpy.diff(ode_sol.sol.ts))
+        if steps.size == 0:
+            return h_prev
+        # The last step is clipped: the longer of the last two
+        h = float(steps[-2:].max())
+        # A lone step was clipped too: keep the carried one if longer
+        if steps.size == 1 and h_prev is not None:
+            h = max(h, h_prev)
+        return h
+
+    def _even_out_end_steps(self, step_epochs):
+        """Spread the short steps at either end of a solve over their neighbours.
+
+        DOP853 starts a solve from a cautious first step and grows it up to
+        tenfold per step, and it clips its last step to land on the end of the
+        span however little of the span is left. Both put output epochs far
+        closer together than the steps around them, down to microseconds. An
+        SPK interpolates velocity from the positions at neighbouring nodes, so
+        position round-off divided by such a gap becomes a velocity error, m/s
+        at microsecond spacing.
+
+        The leading steps each shorter than ``_END_STEP_RATIO`` times the next
+        one, together with the first step that is not, are replaced by equal
+        steps no longer than that step; the trailing ones likewise. Interior
+        steps and the two ends of the span are kept exactly. The states at the
+        new epochs come from the solver's dense output, so this changes where
+        the solution is sampled, not the solution; and no new step is longer
+        than one the solver took, so a ``max_step`` cap still holds.
+        """
+        t = numpy.asarray(step_epochs, dtype=float)
+        h = numpy.abs(numpy.diff(t))
+        if h.size < 2:
+            return t
+        ratio = self._END_STEP_RATIO
+
+        # The first step not much shorter than the one after it, and the last
+        # step not much shorter than the one before it
+        a = 0
+        while a + 1 < h.size and h[a] < ratio * h[a + 1]:
+            a += 1
+        b = h.size - 1
+        while b > 0 and h[b] < ratio * h[b - 1]:
+            b -= 1
+
+        # Equal steps from t_a to t_b, none longer than h_ref
+        def even(t_a, t_b, h_ref):
+            n = max(1, int(numpy.ceil(abs(t_b - t_a) / h_ref)))
+            return numpy.linspace(t_a, t_b, n + 1)
+
+        if a >= b:
+            # The two ends meet: one even grid over the lot
+            return even(t[0], t[-1], h.max())
+        # Even out both ends, keep the interior steps
+        head = even(t[0], t[a + 1], h[a])
+        tail = even(t[b], t[-1], h[b])
+        # Shared end nodes taken once
+        return numpy.concatenate([head[:-1], t[a + 1 : b], tail])
 
     def _densify_epochs(self, step_epochs):
         """Place ``n_densifier - 1`` extra epochs inside every integration step.
@@ -1220,7 +1369,9 @@ class Propagator:
         """
         Number of sub-intervals each integration step is resampled into.
 
-        Defaults to ``10``; ``1`` returns the integrator's own steps unchanged.
+        Defaults to ``10``; ``1`` returns the integrator's own steps, with the
+        start-up and clipped closing steps of each arc spread evenly over their
+        neighbours.
         Only a ``(t0, tf)`` tuple tspan under ``"DOP853"`` is densified -- an
         :class:`EpochArray` tspan and ``"IAS15"`` have no solver-chosen grid or
         no interpolant to refine, and the default is a no-op there.
@@ -1332,21 +1483,44 @@ class Propagator:
     @property
     def ys(self) -> numpy.ndarray:
         """
-        Numerical solution of the propagated state.
+        Numerical solution of the propagated state: one row per output epoch,
+        the full state followed, when :attr:`propagate_STM` is on, by the
+        flattened STM.
+
+        With a :attr:`structured_STM`, the STM part is rebuilt from it on
+        every access, n*n numbers per epoch.
 
         :base: Propagator
         :type: np.ndarray
         """
+        if self._STM_structure is not None:
+            # Imported here: Trajectory is loaded after this module
+            from scarabaeus.environment.Trajectory import Trajectory
+
+            return numpy.concatenate(
+                (
+                    numpy.asarray(self._ys, dtype=float),
+                    Trajectory.structured_stm_history(self._STM_structure),
+                ),
+                axis=1,
+            )
         return self._ys
 
     @property
     def As(self) -> numpy.ndarray:
         """
-        Dynamic Matrices of the propagated state.
+        Dynamics matrices :math:`A(t_k) = \\partial \\dot{x} / \\partial x` of the
+        full state, one per output epoch, shape ``(n_epochs, n, n)``.
+
+        Evaluated on first access from the propagated trajectory, so the
+        propagation itself stores no matrices. Empty unless the STM was
+        propagated.
 
         :base: Propagator
         :type: np.ndarray
         """
+        if self._As is None:
+            self._As = self._dynamics_matrices()
         return self._As
 
     @property
@@ -1374,10 +1548,283 @@ class Propagator:
         """
         State Transition Matrix array corresponding to the propagated solution.
 
+        With a :attr:`structured_STM`, rebuilt from it on every access: one
+        n*n matrix per output epoch, which is what the factored form saves.
+        Pass :attr:`structured_STM` on instead where it is accepted
+        (:meth:`~scarabaeus.Trajectory.add_STMs`).
+
         :base: Propagator
         :type: np.ndarray
         """
+        if self._STM_structure is not None:
+            # Imported here: Trajectory is loaded after this module
+            from scarabaeus.environment.Trajectory import Trajectory
+
+            return ArrayWFrame(
+                ArrayWUnits(
+                    Trajectory.structured_stm_history(self._STM_structure),
+                    self._STM_units,
+                ),
+                self.base_frame,
+            )
         return self._STM
+
+    @property
+    def structured_STM(self) -> dict | None:
+        """
+        The STM history in factored form, or ``None`` when it is stored as one
+        matrix per epoch: a state of dynamic states only.
+
+        With batch-grid parameters in the state (``a_pfogm``, ``beta_pfogm``,
+        ``a_ppoly``), the state splits into a core and one group of columns
+        per batch (per node for a first-order polynomial).
+        A group's columns are zero in the core rows before its window,
+        integrated during it, and :math:`\\Phi_{CC}(t, t_0)\\,G_g` after it,
+        with :math:`G_g = \\Phi_{CC}(\\tau_g, t_0)^{-1}\\Phi_{Cg}(\\tau_g)`
+        fixed at the window's end :math:`\\tau_g`; the group's own rows are
+        constant from then on. Each arc between batch boundaries therefore
+        holds only the block of the core and the columns of its active batch,
+        and stores that block at its output epochs. Of the block, only the
+        rows without a closed form are integrated: the rows of a state
+        without dynamics (a static parameter, a polynomial coefficient) keep
+        their values, and the rows of the Gauss-Markov accelerations, the
+        active batch's included, follow their closed-form decay (see
+        :meth:`_fill_analytic`), which leaves the rows of the dynamic core
+        states to the integrator. A static parameter that no force reads
+        (a measurement bias, a station coordinate, a dormant parameter) is in
+        neither the core nor a group: its row and column are those of the
+        identity throughout, so they are neither integrated nor stored, and
+        the same split is made without batch-grid parameters, as one arc.
+        Memory and cost follow the core size, not the number of batches or
+        of parameters outside the dynamics. This is exact: rebuilt at an
+        output epoch, the matrix is the one the dense integration gives, to
+        the integrator's tolerance (the integrated vector, and with it the
+        integrator's error control, holds only the integrated rows).
+
+        :meth:`~scarabaeus.Trajectory.add_STMs` keeps it factored, and the
+        trajectory's lookups (:meth:`~scarabaeus.Trajectory.get_STM`,
+        :meth:`~scarabaeus.Trajectory.get_STM_sequence`,
+        :meth:`~scarabaeus.Trajectory.get_stored_STM`) rebuild the full matrix
+        at the epoch asked for; :meth:`~scarabaeus.Trajectory.stm_at` (by
+        index) and :meth:`~scarabaeus.Trajectory.structured_stm_at_epoch` (by
+        epoch) do the same on the record itself.
+
+        :base: Propagator
+        :type: dict
+        """
+        return self._STM_structure
+
+    @property
+    def integrated_STM(self) -> ArrayWFrame | None:
+        """
+        State Transition Matrix in the coordinates it was integrated in.
+
+        With ``integration_centers`` the integrator carries
+        :math:`W = T \\Phi T^{-1}`, the STM of the state with each body in
+        ``integration_centers`` referred to its center, rows and columns (see
+        the ``integration_centers`` argument). Its coupling block, a relative
+        orbit's sensitivity to its center's initial state, holds digits that
+        :attr:`STM`, the same matrix referred to the origin, cannot: there it
+        is the difference of two sensitivities that agree to a part in
+        :math:`10^{12}`. Without ``integration_centers`` this is :attr:`STM`.
+        Its first row is :attr:`integrated_STM0`. With a
+        :attr:`structured_STM`, rebuilt from it on every access.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        if self._STM_structure is not None:
+            # Imported here: Trajectory is loaded after this module
+            from scarabaeus.environment.Trajectory import Trajectory
+
+            return ArrayWFrame(
+                ArrayWUnits(
+                    Trajectory.structured_stm_history(
+                        self._STM_structure, integrated=True
+                    ),
+                    self._STM_units,
+                ),
+                self.base_frame,
+            )
+        return self._integrated_STM
+
+    @property
+    def integrated_state(self) -> ArrayWFrame | None:
+        """
+        State array in the coordinates it was integrated in, laid out as
+        :attr:`state`.
+
+        With ``integration_centers`` the integrator carries :math:`z = T y`,
+        each body in ``integration_centers`` referred to its center (see
+        :meth:`integration_transform`). A relative orbit keeps digits there
+        that :attr:`state`, the same states referred to the origin, rounds
+        away: referred to the origin, an orbiter's position is its offset
+        from the center plus the center's distance from the origin, held to
+        the precision of that distance. Static entries are those of
+        :attr:`state`. Without ``integration_centers`` this is :attr:`state`.
+        Its first row is :attr:`integrated_state0`.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        return self._integrated_state
+
+    @property
+    def integrated_STM0(self) -> numpy.ndarray:
+        """
+        The initial STM in the integrated coordinates, flattened like
+        :attr:`STM0`.
+
+        With ``integration_centers`` this is :math:`W_0 = T \\Phi_0 T^{-1}`
+        (see :meth:`integration_transform`); without, it is :attr:`STM0`.
+        Setting it starts the integration from :math:`W_0` as given and sets
+        :attr:`STM0` to :math:`T^{-1} W_0 T`. Formed from :attr:`STM0`
+        instead, :math:`W_0` would lack the digits :attr:`STM0` cannot hold
+        (see :attr:`integrated_STM`), so an arc that continues another in the
+        same coordinates starts from that arc's last :attr:`integrated_STM`
+        through this setter. The value set holds until :attr:`STM0` is set
+        again (:meth:`reinitialize` or its setter) or the integrated
+        coordinates change; :attr:`STM0` then rules. ``None`` sets the
+        identity.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        W0 = self._integrated_STM0_seed()
+        if W0 is not None:
+            return W0.reshape(-1).copy()
+        n = self._full_state_vector.size
+        W0 = self._STM0.reshape(n, n).copy()
+        return self._center_columns(self._center_rows(W0, True)).reshape(-1)
+
+    @integrated_STM0.setter
+    def integrated_STM0(self, value: numpy.ndarray | None) -> None:
+        """Flattened or square; ``None`` sets the identity."""
+        n = self._full_state_vector.size
+        if value is None:
+            W0 = np.identity(n)
+        else:
+            W0 = np.array(value, dtype=float).reshape(n, n)
+        self._integrated_STM0 = (W0, self.integration_transform())
+        Phi0 = self._uncenter_columns(self._uncenter_rows(W0.copy(), True))
+        self._STM0 = Phi0.reshape(n**2)
+        self._reset_integration_state()
+
+    @property
+    def integrated_state0(self) -> numpy.ndarray:
+        """
+        The initial state in the integrated coordinates, laid out as the full
+        state.
+
+        With ``integration_centers`` this is :math:`z_0 = T y_0`, from the
+        initial state :math:`y_0` of :attr:`full_state_vector` (see
+        :meth:`integration_transform`); without, it is :math:`y_0`. Setting
+        it starts the integration from :math:`z_0` as given. Formed from
+        :math:`y_0` instead, :math:`z_0` would lack the digits :math:`y_0`
+        cannot hold (see :attr:`integrated_state`), so an arc that continues
+        another in the same coordinates starts from that arc's last
+        :attr:`integrated_state` through this setter. :attr:`full_state_vector`
+        is left as it is, holding the same state referred to the origin to
+        the precision that allows; the first row of :attr:`state` is then
+        :math:`T^{-1} z_0`. Only the dynamic entries are integrated: static
+        ones keep the values of :attr:`full_state_vector`. The value set
+        holds until a new initial state is given (:meth:`reinitialize` with
+        ``state_vector``) or the integrated coordinates change; ``None``
+        clears it.
+
+        :base: Propagator
+        :type: np.ndarray
+        """
+        z0 = self._integrated_state0_seed()
+        if z0 is not None:
+            return z0.copy()
+        y0 = numpy.array(self._full_state_vector.values0.values, dtype=float)
+        return self._center_rows(y0.reshape(-1), True)
+
+    @integrated_state0.setter
+    def integrated_state0(self, value: numpy.ndarray | None) -> None:
+        """Laid out as the full state; ``None`` clears it."""
+        if value is None:
+            self._integrated_state0 = None
+            return
+        z0 = numpy.array(value, dtype=float).reshape(-1)
+        if z0.size != self._full_state_vector.size:
+            raise ValueError(
+                f"integrated_state0 has {z0.size} entries; the full state has "
+                f"{self._full_state_vector.size}."
+            )
+        self._integrated_state0 = (z0, self.integration_transform())
+
+    def integration_transform(self, inverse: bool = False) -> numpy.ndarray:
+        """
+        The matrix :math:`T` taking the full state referred to the origin to
+        the integrated coordinates, :math:`z = T y`.
+
+        Its entries are 0 and :math:`\\pm 1`: each body in
+        ``integration_centers`` has its center's position and velocity
+        subtracted. Without ``integration_centers`` it is the identity.
+
+        Parameters
+        ----------
+        inverse : bool, optional
+            Return :math:`T^{-1}` instead. Default False.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(n, n)``, with ``n`` the full state size; a new array.
+        """
+        eye = np.identity(self._full_state_vector.size)
+        if inverse:
+            return self._uncenter_rows(eye, True)
+        return self._center_rows(eye, True)
+
+    def _integrated_STM0_seed(self) -> numpy.ndarray | None:
+        """
+        The ``(n, n)`` matrix last given to :attr:`integrated_STM0`, while
+        the integrated coordinates are still the ones it was given in;
+        otherwise None.
+        """
+        if self._integrated_STM0 is None:
+            return None
+        W0, T = self._integrated_STM0
+        if not np.array_equal(T, self.integration_transform()):
+            return None
+        return W0
+
+    def _integrated_state0_seed(self) -> numpy.ndarray | None:
+        """
+        The full-layout vector last given to :attr:`integrated_state0`, while
+        the integrated coordinates are still the ones it was given in;
+        otherwise None.
+        """
+        if self._integrated_state0 is None:
+            return None
+        z0, T = self._integrated_state0
+        if not np.array_equal(T, self.integration_transform()):
+            return None
+        return z0
+
+    @property
+    def integration_centers(self) -> dict:
+        """
+        Bodies integrated relative to another propagated body.
+
+        ``{spice_id: center_spice_id}``, a copy, empty when every body is
+        integrated relative to the propagation origin. It is accepted back by
+        the ``integration_centers`` argument, so a propagator rebuilt from this
+        one's settings integrates in the same coordinates.
+
+        :base: Propagator
+        :type: dict
+        """
+        return dict(self._integration_centers)
+
+    @integration_centers.setter
+    def integration_centers(self, value: dict | None) -> None:
+        """Shorthand for ``reinitialize(integration_centers=value)``; ``None``
+        clears the centers, as at construction."""
+        self.reinitialize(integration_centers={} if value is None else value)
 
     @property
     def propagated_state_array(self) -> StateArray:
@@ -1438,7 +1885,9 @@ class Propagator:
 
     def _convert_to_original_frames(self, propagated_state):
         """
-        Converts the propagated state back to the original frames.
+        Converts the position and velocity components of the propagated state back
+        to their original frames, each body's pair together, and every
+        component back to its original units.
 
         Parameters
         ----------
@@ -1450,19 +1899,14 @@ class Propagator:
         StateArray
             A new state array with components converted back to their original frames.
         """
-        restored_state = []
-        for i, param in enumerate(propagated_state.state):
-            name, size, est_type, dyn_type, body, awf = param
-
-            # Get the original frame
-            original_frame = self._original_frames.get(i, self._base_frame)
-
-            # Convert back only if needed
-            if name == "position" or name == "velocity":
-                if awf.frame != original_frame:
-                    awf.convert_to(original_frame, self._t0)
-
-            restored_state.append((name, size, est_type, dyn_type, body, awf))
+        components = list(propagated_state.state)
+        restored_state = StateArray.convert_components_frames(
+            components,
+            [self._original_frames.get(i, self._base_frame) for i in range(len(components))],
+            propagated_state.epoch,
+            self._prop_origin,
+        )
+        restored_state = Propagator._components_in_units(restored_state, self._original_units_of)
 
         # Reinitialize a new state vector with restored components
         return StateArray(
@@ -1558,16 +2002,9 @@ class Propagator:
 
         self._n_full = self._full_state_vector.size
         self._n_red = self._reduced_state_vector.size
+        self._full_indices_map = indices_map
+        self._arc_stm = None
         primary_sid = getattr(self._primary_body, "spice_id", None)
-
-        # Position unit per body spice_id (avoids linear scan every ODE call)
-        self._pos_unit_cache = {}
-        for name, _, _, _, body, template in self._full_state_vector.state:
-            if name == "position":
-                self._pos_unit_cache[getattr(body, "spice_id", None)] = (
-                    template.quantity.units
-                )
-        fallback_unit = self._pos_unit_cache.get(primary_sid)
 
         # Force model per body spice_id (avoids linear scan every ODE call)
         self._fm_cache = {}
@@ -1593,8 +2030,8 @@ class Propagator:
         # Dynamics plan — one entry per reduced state_dot that is "dynamic".
         # Tuple layout:
         #   velocity    : ("velocity",    s, e, vel_s, vel_e)
-        #   acceleration: ("acceleration",s, e, pos_s, pos_e, pos_unit, fm, body)
-        #   other param : ("param",       s, e, pos_s, pos_e, pos_unit, fm, body, name)
+        #   acceleration: ("acceleration",s, e, pos_s, pos_e, fm, body)
+        #   other param : ("param",       s, e, pos_s, pos_e, fm, body, name)
         self._dyn_plan = []
         for param_dot in self._reduced_state_vector.state_dot_definition:
             name, _, _, dynamics_type, body = param_dot
@@ -1603,21 +2040,66 @@ class Propagator:
             sid = getattr(body, "spice_id", None)
             pos_s, pos_e = reduced_indices_map.get(("position", sid), (None, None))
             s, e = reduced_indices_dot_map.get((name, sid), (None, None))
-            pos_unit = self._pos_unit_cache.get(sid) or fallback_unit
             fm = self._fm_cache.get(sid)
+            if name != "velocity" and fm is None:
+                owner = getattr(body, "name", sid)
+                if name == "acceleration":
+                    what = f"The position and velocity of {owner} are"
+                else:
+                    what = f"'{name.removesuffix('_dot')}' of {owner} is"
+                raise self.MissingForceModelError(
+                    f"{what} declared dynamic, but no force model propagates "
+                    f"{owner}, so nothing gives a rate. Add a force model for "
+                    "it, or declare the component static."
+                )
             if name == "velocity":
                 vel_s, vel_e = reduced_indices_map.get(("velocity", sid), (None, None))
                 self._dyn_plan.append(("velocity", s, e, vel_s, vel_e))
             elif name == "acceleration":
                 self._dyn_plan.append(
-                    ("acceleration", s, e, pos_s, pos_e, pos_unit, fm, body)
+                    ("acceleration", s, e, pos_s, pos_e, fm, body)
                 )
             else:
                 self._dyn_plan.append(
-                    ("param", s, e, pos_s, pos_e, pos_unit, fm, body, name)
+                    (
+                        "param",
+                        s,
+                        e,
+                        pos_s,
+                        pos_e,
+                        fm,
+                        body,
+                        self._force_model_name(name, sid),
+                    )
                 )
 
-        # STM plan — one row-block entry per dynamic state_dot of the full state.
+        # Analytic plan: (row_s, row_e, model, body, rate slice or None) per
+        # Gauss-Markov acceleration; the rates are read from the initial state
+        self._gm_state = self._force_model_state(self._y_full0)
+        self._analytic_plan = []
+        for i in self._analytic_indices:
+            name, _, _, _, body, _ = self._full_state_vector.state[i]
+            sid = getattr(body, "spice_id", None)
+            mode = self._analytic_model(name)[0]
+            model = getattr(self._fm_cache.get(sid), "force_models", {}).get(mode)
+            if model is None:
+                raise self.MissingEvolutionModelError(
+                    f"'{name}' is declared dynamic, but '{mode}', which evolves "
+                    f"it, is not enabled in the force model of body {sid}. "
+                    "Enable it, or declare the acceleration static."
+                )
+            row_s, row_e = indices_map[(name, sid)]
+            self._analytic_plan.append(
+                (row_s, row_e, model, body, self._analytic_beta_slice(name, sid, indices_map))
+            )
+        analytic_rows = {(entry[0], entry[1]) for entry in self._analytic_plan}
+        # Values at the arc's start, and the rows of the dense STM
+        self._analytic_start = [
+            self._y_full0[entry[0] : entry[1]].copy() for entry in self._analytic_plan
+        ]
+        self._analytic_fill = self._analytic_fill_entries(numpy.arange(self._n_full))
+
+        # STM plan — one row-block entry per integrated state_dot.
         # col_entries: list of (partial_name_str, col_s, col_e) — strings prebuilt here.
         self._stm_plan = []
         for param_dot in self._full_state_vector.state_dot_definition:
@@ -1626,12 +2108,14 @@ class Propagator:
                 continue
             dot_sid = getattr(dot_body, "spice_id", None)
             row_s, row_e = indices_dot_map.get((dot_name, dot_sid), (None, None))
+            # Closed-form rows are filled, not integrated
+            if (row_s, row_e) in analytic_rows:
+                continue
             pos_s, pos_e = reduced_indices_map.get(("position", dot_sid), (None, None))
             if None in (pos_s, pos_e):
                 pos_s, pos_e = reduced_indices_map.get(
                     ("position", primary_sid), (None, None)
                 )
-            pos_unit = self._pos_unit_cache.get(dot_sid) or fallback_unit
             fm = self._fm_cache.get(dot_sid)
             col_entries = []
             for param in self._full_state_vector.state_definition:
@@ -1644,10 +2128,13 @@ class Propagator:
                     continue
                 col_s, col_e = indices_map.get((var_name, var_sid), (None, None))
                 if None not in (col_s, col_e):
-                    pname = f"{dot_name}@{dot_sid}_by_{var_name}@{var_sid}"
+                    pname = (
+                        f"{self._force_model_name(dot_name, dot_sid)}@{dot_sid}_by_"
+                        f"{self._force_model_name(var_name, var_sid)}@{var_sid}"
+                    )
                     col_entries.append((pname, col_s, col_e))
             self._stm_plan.append(
-                (row_s, row_e, pos_s, pos_e, pos_unit, fm, dot_body, col_entries)
+                (row_s, row_e, pos_s, pos_e, fm, dot_body, col_entries)
             )
 
         # First ode() call prunes structurally-None partial entries from the plan.
@@ -1656,6 +2143,357 @@ class Propagator:
         # Cache env-var flag so ode() doesn't hit os.environ every step
         self._check_partials = os.environ.get("check_force_model_partials") == "TRUE"
 
+        # Partials-check plan — each force model is checked at the position of
+        # the body it propagates: (fm, pos_s, pos_e, body).
+        self._check_plan = [
+            (entry[5], entry[3], entry[4], entry[6])
+            for entry in self._dyn_plan
+            if entry[0] == "acceleration" and entry[5] is not None
+        ]
+
+        # Bodies integrated relative to another propagated body
+        self._center_plan = self._build_center_plan(reduced_indices_map, indices_map)
+        self._translation_plan = self._build_translation_plan(
+            reduced_indices_map, indices_map, indices_dot_map
+        )
+
+    def _dormant_among(self, carried: frozenset) -> frozenset:
+        """
+        The carried parameters that do not act on this arc.
+
+        A carried parameter is dormant, with one exception. A force that acts
+        on this arc is scaled by its scale factor whether or not the arc
+        declares it, so a carried ``eta_srp``, ``eta_thermal`` or
+        ``eta_antenna`` whose model is enabled for its spacecraft is not
+        dormant: holding it constant while the force ran at another value
+        would propagate an arc inconsistent with the estimate on either side.
+
+        The scale factor stays dormant when the arc declares one of its own
+        for the same spacecraft (``eta_srp2`` on an arc ``eta_srp1`` is carried
+        through), or when several carried ones share the base name, since the
+        model reads a single value.
+
+        Parameters
+        ----------
+        carried : frozenset
+            ``(name, spice_id)`` of the components carried through this arc.
+
+        Returns
+        -------
+        frozenset
+            The ``(name, spice_id)`` of the dormant ones.
+        """
+        if not carried:
+            return frozenset()
+
+        modes_of = {}
+        for fm in self._force_models:
+            primary = getattr(fm, "primary_body", None) or getattr(
+                fm, "main_spacecraft", None
+            )
+            modes_of.setdefault(getattr(primary, "spice_id", None), set()).update(
+                getattr(fm, "dynamics_mode_list", [])
+            )
+
+        # Scale factors in the state, per (base name, owner): those the arc
+        # declares and those carried through it.
+        declared = set()
+        candidates = {}
+        for entry in self._full_state_vector.state_definition:
+            name = entry[0]
+            sid = getattr(entry[-1], "spice_id", None)
+            base = StateDefinition.numbered_base_name(name)
+            if base not in self._SCALE_FACTOR_MODELS:
+                continue
+            if (name, sid) in carried:
+                candidates.setdefault((base, sid), []).append((name, sid))
+            else:
+                declared.add((base, sid))
+
+        acting = {
+            keys[0]
+            for (base, sid), keys in candidates.items()
+            if len(keys) == 1
+            and (base, sid) not in declared
+            and modes_of.get(sid, set()).intersection(self._SCALE_FACTOR_MODELS[base])
+        }
+        return frozenset(carried) - acting
+
+    @classmethod
+    def _normalize_integration_centers(cls, integration_centers) -> dict:
+        """
+        ``integration_centers`` keyed and valued by SPICE ID.
+
+        Parameters
+        ----------
+        integration_centers : dict or None
+            ``{body: center}``, bodies or SPICE IDs on either side.
+
+        Returns
+        -------
+        dict
+            ``{spice_id: center_spice_id}``; empty for ``None``.
+        """
+        if integration_centers is None:
+            return {}
+        if not isinstance(integration_centers, dict):
+            raise cls.IntegrationCenterError(
+                "integration_centers must be a dict {body: center}, got "
+                f"{type(integration_centers).__name__}."
+            )
+        return {
+            getattr(body, "spice_id", body): getattr(center, "spice_id", center)
+            for body, center in integration_centers.items()
+        }
+
+    def _build_center_plan(self, reduced_indices_map, indices_map) -> list:
+        """
+        Rows to difference for the bodies integrated relative to a center.
+
+        The integrator works on :math:`z = T y`, where :math:`y` is the state
+        referred to the propagation origin and :math:`T` replaces the position
+        and velocity of each body in ``integration_centers`` by their values
+        relative to its center. :math:`T` is unit lower triangular once the
+        bodies are ordered by their depth in the chain of centers, so both it
+        and its inverse are applied exactly as row differences and sums.
+
+        Parameters
+        ----------
+        reduced_indices_map, indices_map : dict
+            ``(name, spice_id) -> (start, end)`` in the reduced and the full
+            state.
+
+        Returns
+        -------
+        list of tuple
+            ``(spice_id, center_spice_id, reduced_pairs, full_pairs)``, centers
+            before the bodies integrated relative to them. Each ``pairs`` is
+            ``((position_body, position_center), (velocity_body,
+            velocity_center))`` as slices.
+        """
+        centers = self._integration_centers
+        if not centers:
+            return []
+
+        plan = []
+        for sid, center_sid in centers.items():
+            # Depth in the chain of centers, which has to end at a body
+            # integrated relative to the propagation origin.
+            chain = [sid]
+            while chain[-1] in centers:
+                if centers[chain[-1]] in chain:
+                    raise self.IntegrationCenterError(
+                        f"integration_centers closes a cycle through {chain}: a "
+                        "body cannot be integrated relative to itself or to a "
+                        "body integrated relative to it."
+                    )
+                chain.append(centers[chain[-1]])
+
+            reduced_pairs, full_pairs = [], []
+            for name in ("position", "velocity"):
+                for key in ((name, sid), (name, center_sid)):
+                    if key not in reduced_indices_map or key not in indices_map:
+                        raise self.IntegrationCenterError(
+                            f"integration_centers pairs {sid} with {center_sid}, "
+                            f"but the {name} of {key[1]} is not propagated."
+                        )
+                reduced_pairs.append(tuple(
+                    slice(*reduced_indices_map[(name, s_id)]) for s_id in (sid, center_sid)
+                ))
+                full_pairs.append(tuple(
+                    slice(*indices_map[(name, s_id)]) for s_id in (sid, center_sid)
+                ))
+            plan.append((len(chain), sid, center_sid, tuple(reduced_pairs), tuple(full_pairs)))
+
+        plan.sort(key=lambda entry: entry[0])
+        return [entry[1:] for entry in plan]
+
+    def _build_translation_plan(
+        self, reduced_indices_map, indices_map, indices_dot_map
+    ) -> list:
+        """
+        Blocks of :math:`A T^{-1}` that :meth:`ode` evaluates in one piece.
+
+        A column of :math:`A T^{-1}` belonging to the position of a center
+        :math:`k` is the sum of the columns of :math:`A` belonging to the
+        positions of :math:`k` and of every body integrated relative to it,
+        directly or down a chain of centers: the sensitivity to a common
+        translation of the lot. In the acceleration rows of those same bodies
+        the sum cancels the attraction of every body that moves along, so it
+        is evaluated as the translation partial of the force model
+        (:meth:`~scarabaeus.ForceModelTranslation._compute_total_acceleration_partial_by_translation`),
+        in which those terms are left out, instead of being summed. Summed,
+        the center's gradient at a close orbiter would cancel against its
+        negative and leave only a few correct digits of the distant bodies'
+        tidal gradient, which drives the coupling block of :math:`W`.
+
+        Parameters
+        ----------
+        reduced_indices_map, indices_map, indices_dot_map : dict
+            ``(name, spice_id) -> (start, end)`` in the reduced state, the
+            full state and the full state derivative.
+
+        Returns
+        -------
+        list of tuple
+            ``(acceleration_rows, center_position_columns, position, fm, body,
+            translated)`` per center and per body translated with it whose
+            acceleration is integrated: the block's slices in the full state
+            derivative and the full state, the body's position slice in the
+            reduced state, its force model and the body, and the SPICE IDs of
+            the bodies translated together.
+        """
+        centers = self._integration_centers
+        if not centers:
+            return []
+
+        def passes_through(sid, center_sid):
+            while sid in centers:
+                sid = centers[sid]
+                if sid == center_sid:
+                    return True
+            return False
+
+        accelerated = {
+            getattr(body, "spice_id", None): body
+            for name, _, _, dynamics_type, body
+            in self._full_state_vector.state_dot_definition
+            if name == "acceleration" and dynamics_type == "dynamic"
+        }
+
+        plan = []
+        for center_sid in sorted(set(centers.values())):
+            translated = frozenset(
+                [center_sid] + [sid for sid in centers if passes_through(sid, center_sid)]
+            )
+            for sid in sorted(translated):
+                fm = self._fm_cache.get(sid)
+                if sid not in accelerated or fm is None:
+                    continue
+                plan.append((
+                    slice(*indices_dot_map[("acceleration", sid)]),
+                    slice(*indices_map[("position", center_sid)]),
+                    slice(*reduced_indices_map[("position", sid)]),
+                    fm,
+                    accelerated[sid],
+                    translated,
+                ))
+        return plan
+
+    def _center_rows(self, X, full: bool, plan=None):
+        """
+        :math:`T X` in place, on the leading axis of ``X``.
+
+        Parameters
+        ----------
+        X : numpy.ndarray
+            Rows laid out as the reduced state (``full=False``) or the full
+            state (``full=True``).
+        full : bool
+            Which layout ``X`` has.
+        plan : list, optional
+            The center plan to apply, laid out as ``_center_plan``; default
+            that one. An arc of a :attr:`structured_STM` passes its own, on
+            its local columns.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``X``, modified.
+        """
+        k = 3 if full else 2
+        # Deepest first, so each center row still holds its own coordinates
+        for entry in reversed(self._center_plan if plan is None else plan):
+            for rows, center_rows in entry[k]:
+                X[rows] -= X[center_rows]
+        return X
+
+    def _uncenter_rows(self, X, full: bool, plan=None):
+        """
+        :math:`T^{-1} X` in place, on the leading axis of ``X``; the inverse
+        of :meth:`_center_rows`.
+        """
+        k = 3 if full else 2
+        # Centers first, so each center row is already back in its own coordinates
+        for entry in self._center_plan if plan is None else plan:
+            for rows, center_rows in entry[k]:
+                X[rows] += X[center_rows]
+        return X
+
+    def _center_columns(self, X, plan=None):
+        """
+        :math:`X T^{-1}` in place, on the second axis of ``X``, laid out as
+        the full state: the columns of an STM taken from derivatives with
+        respect to the initial state referred to the origin to derivatives
+        with respect to the initial integrated coordinates.
+
+        Parameters
+        ----------
+        X : numpy.ndarray
+            ``(n_full, n_full, ...)`` array.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``X``, modified.
+        """
+        # T^-1 is the product of the row sums of _uncenter_rows; applied from
+        # the right, they act on the center columns, deepest pair first.
+        for entry in reversed(self._center_plan if plan is None else plan):
+            for cols, center_cols in entry[3]:
+                X[:, center_cols] += X[:, cols]
+        return X
+
+    def _uncenter_columns(self, X, plan=None):
+        """
+        :math:`X T` in place, on the second axis of ``X``; the inverse of
+        :meth:`_center_columns`.
+        """
+        for entry in self._center_plan if plan is None else plan:
+            for cols, center_cols in entry[3]:
+                X[:, center_cols] -= X[:, cols]
+        return X
+
+    def _uncenter_state(self, z):
+        """
+        Reduced state from the integrated one, with the position residuals.
+
+        The position of a body integrated relative to a center is the rounded
+        sum of the two; the rounding error of that sum is recovered exactly by
+        the TwoSum algorithm (Knuth, TAOCP vol. 2, 4.2.2) and handed to the
+        force models as the body's position residual, so that
+        ``position + residual`` is the exact sum.
+
+        Parameters
+        ----------
+        z : numpy.ndarray
+            ``(n_red,)`` integrated reduced state.
+
+        Returns
+        -------
+        y : numpy.ndarray
+            ``(n_red,)`` reduced state referred to the propagation origin.
+        residuals : dict
+            ``("position_residual", spice_id) -> (3,)`` residual, in the
+            position's units, for each body in ``integration_centers``.
+        """
+        y = numpy.array(z, dtype=float)
+        residual = {}
+        for sid, center_sid, ((pos, pos_c), (vel, vel_c)), _ in self._center_plan:
+            a, b = y[pos_c], y[pos]
+            total = a + b
+            b_virtual = total - a
+            error = (a - (total - b_virtual)) + (b - b_virtual)
+            center_residual = residual.get(center_sid)
+            residual[sid] = (
+                error if center_residual is None else error + center_residual
+            )
+            y[pos] = total
+            y[vel] += y[vel_c]
+        return y, {
+            ("position_residual", sid): value for sid, value in residual.items()
+        }
+
     def _force_model_state(self, y_full: np.ndarray) -> dict:
         """
         Direct representation of the full state, as the force models see it.
@@ -1663,7 +2501,9 @@ class Propagator:
         Dormant parameters are left out. Force models resolve numbered burn
         parameters by their base name (``k_thrust1`` answers a lookup of
         ``k_thrust``), so a thrust group merely carried through another burn arc
-        would otherwise drive that arc's thrust.
+        would otherwise drive that arc's thrust. The other numbered parameters
+        go in under their base name (``eta_srp2`` as ``eta_srp``), the only
+        one their models read.
 
         Parameters
         ----------
@@ -1678,7 +2518,68 @@ class Propagator:
         state = self._full_state_vector._make_direct_representation(y_full)
         for key in self._dormant_parameters:
             state.pop(key, None)
+        for key, base_key in self._fm_aliases.items():
+            state[base_key] = state.pop(key)
         return state
+
+    def _numbered_aliases(self) -> dict:
+        """
+        Base-name keys of the numbered force-model parameters.
+
+        A numbered parameter (``eta_srp2``, ``a_pfogm2``, ...) is a parameter
+        of its own, with its own a priori, but its model still reads the base
+        name (:attr:`StateDefinition.NUMBERED_PARAMETER_PATTERN`).
+
+        Returns
+        -------
+        dict
+            Mapping ``(name, spice_id)`` to ``(base_name, spice_id)`` for each
+            numbered, non-dormant component of the full state.
+
+        Raises
+        ------
+        DuplicateNumberedParameterError
+            If two active components of the state share a base name and owner.
+        """
+        aliases = {}
+        seen = {}
+        for entry in self._full_state_vector.state_definition:
+            name = entry[0]
+            base = StateDefinition.numbered_base_name(name)
+            sid = getattr(entry[-1], "spice_id", None)
+            if base is None or (name, sid) in self._dormant_parameters:
+                continue
+            if (base, sid) in seen:
+                raise self.DuplicateNumberedParameterError(
+                    f"The state holds both '{seen[(base, sid)]}' and '{name}' "
+                    f"for body {sid}, but the force model reads only one "
+                    f"'{base}'. Declare one of them per segment."
+                )
+            seen[(base, sid)] = name
+            if name != base:
+                aliases[(name, sid)] = (base, sid)
+        return aliases
+
+    def _force_model_name(self, name: str, spice_id) -> str:
+        """
+        Name a state or state-derivative component goes by in the force models.
+
+        Parameters
+        ----------
+        name : str
+            Component name, e.g. ``"eta_srp2"`` or ``"u_vec2_dot"``.
+        spice_id : int or None
+            SPICE ID of the component's owner.
+
+        Returns
+        -------
+        str
+            The base name for a numbered force-model parameter
+            (``"u_vec_dot"`` for ``"u_vec2_dot"``), otherwise ``name``.
+        """
+        stem = name[: -len("_dot")] if name.endswith("_dot") else name
+        alias = self._fm_aliases.get((stem, spice_id))
+        return name if alias is None else alias[0] + name[len(stem) :]
 
     def list_forces(self) -> dict:
         """
@@ -1759,6 +2660,320 @@ class Propagator:
             "Make sure you created a ForceModel for this object and added it to Propagator(force_models=...)."
         )
 
+    def _ode_state(self, y_red, epoch=None):
+        """
+        The reduced state referred to the origin, and the full state as the
+        force models see it, from the integrated reduced state.
+
+        The Gauss-Markov accelerations, which are not in the reduced state,
+        take their values at ``epoch`` (see :meth:`_analytic_values`).
+
+        Parameters
+        ----------
+        y_red : numpy.ndarray
+            ``(n_red,)`` reduced state in the integrated coordinates.
+        epoch : float, optional
+            TDB seconds past J2000; needed while an arc is integrated.
+
+        Returns
+        -------
+        y_state : numpy.ndarray
+            ``(n_red,)`` reduced state referred to the propagation origin.
+        full_state : dict
+            See :meth:`_force_model_state`, with the position residuals of
+            the bodies in ``integration_centers``.
+        """
+        if self._center_plan:
+            y_state, position_residuals = self._uncenter_state(y_red)
+        else:
+            y_state = y_red
+
+        # Expand reduced → full state using precomputed slice list
+        y_full = self._y_full0.copy()
+        for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+            y_full[i0f:i1f] = y_state[i0r:i1r]
+        for entry, value in zip(self._analytic_plan, self._analytic_values(epoch)):
+            y_full[entry[0] : entry[1]] = value
+        full_state = self._force_model_state(y_full)
+        if self._center_plan:
+            full_state.update(position_residuals)
+        return y_state, full_state
+
+    def _analytic_values(self, epoch=None, tau=None) -> list:
+        """
+        The Gauss-Markov accelerations, one array per entry of the analytic
+        plan, ``tau`` seconds after the start of the arc being integrated.
+
+        They are their values at the arc's start moved on by their model's
+        transition (:meth:`~scarabaeus.FirstOrderGaussMarkov._transition`).
+        ``tau`` is the arc's clock, integrated with the state, not ``epoch``
+        minus the arc's start: an ephemeris epoch is rounded at about 1e-7 s,
+        which the decay would turn into noise in the STM rows that the
+        integrator's error control resolves with ever smaller steps.
+
+        Parameters
+        ----------
+        epoch : float, optional
+            TDB seconds past J2000, which selects a piecewise model's batch.
+        tau : float, optional
+            Seconds since the arc's start, negative backward; the clock being
+            integrated by default. Outside an arc, with no clock, the values at
+            the start are returned as they are.
+
+        Returns
+        -------
+        list of numpy.ndarray
+        """
+        if tau is None:
+            tau = self._arc_clock
+        # Outside an arc: the values at its start
+        if tau is None:
+            return self._analytic_start
+        # Decay since the arc's start times the start value
+        return [
+            model._transition(self._gm_state, body, epoch, tau)[0] * start
+            for (_, _, model, body, _), start in zip(
+                self._analytic_plan, self._analytic_start
+            )
+        ]
+
+    def _analytic_fill_entries(self, loc) -> list:
+        """
+        Where the rows :meth:`_fill_analytic` fills sit in an STM or a block
+        of one.
+
+        Parameters
+        ----------
+        loc : numpy.ndarray
+            ``(n_full,)``: the row of each full-state index in the matrix, or
+            -1 for one it does not hold.
+
+        Returns
+        -------
+        list of tuple
+            ``(plan index, model, body, elements, rows, rate rows or None)``
+            per Gauss-Markov acceleration with rows in the matrix: which of
+            its elements those are, their rows, and the row of the decay rate
+            each one reads.
+
+        Raises
+        ------
+        StructuredSTMError
+            If the matrix holds an acceleration's row without the row of its
+            decay rate.
+        """
+        entries = []
+        for j, (row_s, row_e, model, body, beta) in enumerate(self._analytic_plan):
+            # Rows of this acceleration in the matrix, -1 where not held
+            r = loc[row_s:row_e]
+            elements = numpy.flatnonzero(r >= 0)
+            if elements.size == 0:
+                continue
+            beta_rows = None
+            if beta is not None:
+                # One rate per element, or one for every axis
+                if beta[1] - beta[0] == row_e - row_s:
+                    beta_full = beta[0] + elements
+                else:
+                    beta_full = numpy.full(elements.size, beta[0])
+                beta_rows = loc[beta_full]
+                if numpy.any(beta_rows < 0):
+                    raise self.StructuredSTMError(
+                        f"State entries {row_s}..{row_e} decay at rates the "
+                        "block of the structured STM does not hold."
+                    )
+            entries.append((j, model, body, elements, r[elements], beta_rows))
+        return entries
+
+    def _fill_analytic(self, W, entries, epoch, tau) -> numpy.ndarray:
+        """
+        The STM rows of the Gauss-Markov accelerations, ``tau`` seconds after
+        the start of the arc being integrated.
+
+        An acceleration follows its model's transition
+        :math:`a(t) = D(\\tau)\\, a(t_s)` from the arc's start :math:`t_s`, a
+        diagonal decay that depends on the decay rates :math:`\\beta` only.
+        Its STM rows are not integrated: the integrator holds them, and those
+        of :math:`\\beta`, which is static, at their values at :math:`t_s`.
+        Differentiating the transition by the initial state gives
+
+        .. math::
+
+            \\Phi_a(t) = D(\\tau)\\, \\Phi_a(t_s)
+                + \\mathrm{diag}\\left(\\frac{\\partial D(\\tau)}{\\partial \\beta}
+                \\, a(t_s)\\right) \\Phi_\\beta(t_s),
+
+        the second term only when :math:`\\beta` is in the state. Both terms
+        are linear in the rows of the STM, so this holds for the integrated
+        STM :math:`T \\Phi T^{-1}` with ``integration_centers`` too, whose
+        translation :math:`T` leaves those rows alone, and for the block of a
+        :attr:`structured_STM`, whose rows of the accelerations' batches and
+        rates it holds together.
+
+        Parameters
+        ----------
+        W : numpy.ndarray
+            STM, or block of one, with the rows held at the arc's start;
+            overwritten.
+        entries : list
+            From :meth:`_analytic_fill_entries` for ``W``.
+        epoch : float
+            TDB seconds past J2000, which selects a piecewise model's batch.
+        tau : float
+            Seconds since the arc's start, from the arc's clock.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``W``, with the Gauss-Markov rows at ``tau``.
+        """
+        for j, model, body, elements, rows, beta_rows in entries:
+            decay, ddecay_dbeta = model._transition(self._gm_state, body, epoch, tau)
+            # Only the elements that decay change (a piecewise model's active batch)
+            moving = (decay[elements] != 1.0) | (ddecay_dbeta[elements] != 0.0)
+            if not moving.any():
+                continue
+            elements, rows = elements[moving], rows[moving]
+            # D(tau) Phi_a(t_s)
+            filled = decay[elements, None] * W[rows]
+            if beta_rows is not None:
+                # Plus diag(dD/dbeta a(t_s)) Phi_beta(t_s)
+                weight = ddecay_dbeta[elements] * self._analytic_start[j][elements]
+                filled += weight[:, None] * W[beta_rows[moving]]
+            W[rows] = filled
+        return W
+
+    def _analytic_outputs(self, arc_t, arc_y, dense) -> numpy.ndarray:
+        """
+        The Gauss-Markov accelerations at an arc's outputs, and, in a dense
+        STM, their rows of each output's STM, filled in place.
+
+        Parameters
+        ----------
+        arc_t : numpy.ndarray
+            ``(N,)`` output epochs, TDB seconds past J2000.
+        arc_y : numpy.ndarray
+            ``(n_y, N)`` integrated vectors at them, the arc's clock last.
+        dense : bool
+            Whether ``arc_y`` holds the full STM, whose Gauss-Markov rows the
+            integrator held at the arc's start.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(n_analytic, N)``: the accelerations stacked in the order of the
+            analytic plan.
+        """
+        n_red, n_full = self._n_red, self._n_full
+        # Dense STM: its Gauss-Markov rows are filled here
+        fill = dense and self._propagate_STM and self._analytic_fill
+        values = numpy.empty(
+            (sum(e[1] - e[0] for e in self._analytic_plan), numpy.size(arc_t))
+        )
+        for j, epoch in enumerate(numpy.atleast_1d(arc_t)):
+            # The arc's clock, last in the vector
+            tau = float(arc_y[-1, j])
+            values[:, j] = numpy.concatenate(self._analytic_values(epoch, tau))
+            if fill:
+                # STM part, between the states and the clock
+                W = numpy.array(arc_y[n_red:-1, j], dtype=float).reshape(n_full, n_full)
+                arc_y[n_red:-1, j] = self._fill_analytic(
+                    W, self._analytic_fill, epoch, tau
+                ).ravel()
+        return values
+
+    def _close_analytic_arc(self, epoch, y_close, dense) -> None:
+        """
+        Move the Gauss-Markov accelerations to the end of the arc just
+        integrated, where the next one starts, and, in a dense STM, their rows
+        of the closing STM, in place.
+
+        Parameters
+        ----------
+        epoch : float
+            The arc's closing epoch, TDB seconds past J2000.
+        y_close : numpy.ndarray
+            ``(n_y,)`` integrated vector there, the arc's clock last.
+        dense : bool
+            Whether ``y_close`` holds the full STM.
+        """
+        if not self._analytic_plan:
+            return
+        n_red, n_full = self._n_red, self._n_full
+        # The arc's clock at its end
+        tau = float(y_close[-1])
+        if dense and self._propagate_STM and self._analytic_fill:
+            W = numpy.array(y_close[n_red:-1], dtype=float).reshape(n_full, n_full)
+            y_close[n_red:-1] = self._fill_analytic(
+                W, self._analytic_fill, epoch, tau
+            ).ravel()
+        # The next arc starts from these values
+        self._analytic_start = [
+            numpy.asarray(value, dtype=float)
+            for value in self._analytic_values(epoch, tau)
+        ]
+
+    def _prune_stm_plan(self, epoch, y_state, full_state) -> None:
+        """
+        Drop the STM plan's partials that are structurally ``None``.
+
+        Column entries whose partial is ``None`` (e.g. d(velocity)/d(position))
+        and rows that contribute nothing are dropped, and the block shapes of
+        the rest are validated once. None-ness depends only on the state
+        definition and the active force models, not on the epoch or the state,
+        so the pruned plan serves every later step. Does nothing once pruned.
+
+        Parameters
+        ----------
+        epoch : float
+            Epoch to evaluate the partials at.
+        y_state : numpy.ndarray
+            Reduced state referred to the origin.
+        full_state : dict
+            Full state as the force models see it.
+
+        Raises
+        ------
+        ValueError
+            If a partial's block has the wrong shape.
+        """
+        if self._stm_plan_pruned:
+            return
+        pruned_plan = []
+        for (
+            row_s, row_e, pos_s, pos_e, fm, dot_body, col_entries
+        ) in self._stm_plan:
+            if fm is None:
+                continue
+            # Evaluate each partial once to see which exist
+            position = y_state[pos_s:pos_e]
+            kept_cols = []
+            for pname, col_s, col_e in col_entries:
+                partial = fm._collect_partials(
+                    name=pname,
+                    position=position,
+                    current_state=full_state,
+                    epoch=epoch,
+                    body=dot_body,
+                )
+                # Structurally zero: dropped
+                if partial is None:
+                    continue
+                block = np.atleast_2d(np.asarray(partial, dtype=float))
+                if block.shape != (row_e - row_s, col_e - col_s):
+                    raise ValueError(
+                        f"Partial '{pname}' returned shape {block.shape}, "
+                        f"expected ({row_e - row_s}, {col_e - col_s})."
+                    )
+                kept_cols.append((pname, col_s, col_e))
+            # Rows with no partial left are dropped
+            if kept_cols:
+                pruned_plan.append(
+                    (row_s, row_e, pos_s, pos_e, fm, dot_body, kept_cols)
+                )
+        self._stm_plan = pruned_plan
+        self._stm_plan_pruned = True
+
     def ode(
         self,
         epoch: float,
@@ -1769,6 +2984,19 @@ class Propagator:
 
         Y layout: [y_reduced, vec(Phi_full)].
         All static loop structure is precomputed in _precompute_ode_cache().
+
+        The Gauss-Markov accelerations are not in ``y_reduced``: their values
+        follow their model's closed-form transition from the start of the arc,
+        and their STM rows, which the integrator holds, are filled before
+        :math:`A \\Phi` is formed (:meth:`_fill_analytic`). Their derivative
+        rows are zero.
+
+        With ``integration_centers``, ``Y`` holds the integrated coordinates
+        :math:`z = T y` and :math:`W = T \\Phi T^{-1}` (see
+        :meth:`_build_center_plan`) and so does the returned derivative,
+        :math:`\\dot{W} = T A T^{-1} W` with :math:`T A T^{-1}` assembled as
+        in :meth:`_build_translation_plan`; the force models still see the
+        state referred to the propagation origin.
         """
         Y = np.asarray(Y)
         Y_dot = np.zeros_like(Y)
@@ -1776,34 +3004,20 @@ class Propagator:
         n_full = self._n_full
         n_red = self._n_red
 
-        y_state = Y[:n_red]
+        y_state, full_state = self._ode_state(Y[:n_red], epoch)
         stm_flat = Y[n_red:]
-
-        # Expand reduced → full state using precomputed slice list
-        y_full = self._y_full0.copy()
-        for i0r, i1r, i0f, i1f in self._red_to_full_slices:
-            y_full[i0f:i1f] = y_state[i0r:i1r]
-        full_state = self._force_model_state(y_full)
 
         # ============================================================
         # 1) Dynamics of reduced state  (plan built once in __init__)
         # ============================================================
-        position = None  # kept for the optional partials check below
-        body = None
         for entry in self._dyn_plan:
             kind = entry[0]
             s, e = entry[1], entry[2]
             if kind == "velocity":
                 Y_dot[s:e] = y_state[entry[3] : entry[4]]
             else:
-                pos_s, pos_e, pos_unit, fm, body = (
-                    entry[3],
-                    entry[4],
-                    entry[5],
-                    entry[6],
-                    entry[7],
-                )
-                position = ArrayWUnits.from_trusted(y_state[pos_s:pos_e], pos_unit)
+                pos_s, pos_e, fm, body = entry[3], entry[4], entry[5], entry[6]
+                position = y_state[pos_s:pos_e]
                 if kind == "acceleration":
                     Y_dot[s:e] = fm._compute_total_acceleration(
                         position=position,
@@ -1812,20 +3026,32 @@ class Propagator:
                         body=body,
                     )
                 else:  # "param"
-                    dyn = fm._collect_parameter_dynamics(
-                        name=entry[8],
+                    Y_dot[s:e] = fm._collect_parameter_dynamics(
+                        name=entry[7],
                         position=position,
                         current_state=full_state,
                         epoch=epoch,
                         body=body,
                     )
-                    Y_dot[s:e] = dyn.values if hasattr(dyn, "values") else dyn
 
         # ============================================================
         # 2) STM propagation  (plan built once in __init__)
         # ============================================================
-        if self._propagate_STM:
+        if self._propagate_STM and self._arc_stm is not None:
+            # Only the core and the active batch's columns (structured_STM)
+            Y_dot[n_red:] = self._arc_stm_derivative(
+                epoch, y_state, full_state, stm_flat
+            )
+        elif self._propagate_STM:
             STM_current = stm_flat.reshape((n_full, n_full))
+            # Gauss-Markov rows held at the arc's start: move them here
+            if self._analytic_fill and self._arc_clock is not None:
+                STM_current = self._fill_analytic(
+                    numpy.array(STM_current, dtype=float),
+                    self._analytic_fill,
+                    epoch,
+                    self._arc_clock,
+                )
             STM_dot = np.zeros((n_full, n_full))
 
             if self._stm_plan_pruned:
@@ -1833,81 +3059,136 @@ class Propagator:
                 # with only non-None partials and validated block shapes, so the
                 # per-step None/shape guards are unnecessary.
                 for (
-                    row_s, row_e, pos_s, pos_e, pos_unit, fm, dot_body, col_entries
+                    row_s, row_e, pos_s, pos_e, fm, dot_body, col_entries
                 ) in self._stm_plan:
-                    position = ArrayWUnits.from_trusted(y_state[pos_s:pos_e], pos_unit)
+                    position = y_state[pos_s:pos_e]
                     for pname, col_s, col_e in col_entries:
-                        partial = fm._collect_partials(
-                            name=pname,
-                            position=position,
-                            current_state=full_state,
-                            epoch=epoch,
-                            body=dot_body,
-                        )
                         STM_dot[row_s:row_e, col_s:col_e] = np.atleast_2d(
-                            np.asarray(
-                                partial.values if hasattr(partial, "values") else partial,
-                                dtype=float,
+                            fm._collect_partials(
+                                name=pname,
+                                position=position,
+                                current_state=full_state,
+                                epoch=epoch,
+                                body=dot_body,
                             )
                         )
             else:
-                # First evaluation: drop column entries whose partial is
-                # structurally None (e.g. d(velocity)/d(position)) and rows that
-                # contribute nothing, then validate shapes once. None-ness depends
-                # only on the state definition / active force models (not epoch or
-                # state), so the pruned plan is reused on every later step.
-                pruned_plan = []
+                # First evaluation: prune the plan (see _prune_stm_plan), then
+                # fill the blocks that are left.
+                self._prune_stm_plan(epoch, y_state, full_state)
                 for (
-                    row_s, row_e, pos_s, pos_e, pos_unit, fm, dot_body, col_entries
+                    row_s, row_e, pos_s, pos_e, fm, dot_body, col_entries
                 ) in self._stm_plan:
-                    if fm is None:
-                        continue
-                    position = ArrayWUnits.from_trusted(y_state[pos_s:pos_e], pos_unit)
-                    kept_cols = []
+                    position = y_state[pos_s:pos_e]
                     for pname, col_s, col_e in col_entries:
-                        partial = fm._collect_partials(
-                            name=pname,
-                            position=position,
-                            current_state=full_state,
-                            epoch=epoch,
-                            body=dot_body,
-                        )
-                        if partial is None:
-                            continue
-                        block = np.atleast_2d(
-                            np.asarray(
-                                partial.values if hasattr(partial, "values") else partial,
-                                dtype=float,
+                        STM_dot[row_s:row_e, col_s:col_e] = np.atleast_2d(
+                            fm._collect_partials(
+                                name=pname,
+                                position=position,
+                                current_state=full_state,
+                                epoch=epoch,
+                                body=dot_body,
                             )
                         )
-                        if block.shape != (row_e - row_s, col_e - col_s):
-                            raise ValueError(
-                                f"Partial '{pname}' returned shape {block.shape}, "
-                                f"expected ({row_e - row_s}, {col_e - col_s})."
-                            )
-                        STM_dot[row_s:row_e, col_s:col_e] = block
-                        kept_cols.append((pname, col_s, col_e))
-                    if kept_cols:
-                        pruned_plan.append(
-                            (row_s, row_e, pos_s, pos_e, pos_unit, fm, dot_body, kept_cols)
-                        )
-                self._stm_plan = pruned_plan
-                self._stm_plan_pruned = True
 
-            # dPhi/dt = A * Phi
+            # dPhi/dt = A Phi, and dW/dt = B W with B = T A T^-1. The blocks
+            # of A T^-1 that sum a center's gradient with its negative are
+            # replaced by translation partials (see _build_translation_plan).
+            if self._center_plan:
+                B = self._center_columns(STM_dot)
+                for rows, cols, pos, fm, body, translated in self._translation_plan:
+                    B[rows, cols] = fm._compute_total_acceleration_partial_by_translation(
+                        y_state[pos], full_state, epoch, body, translated
+                    )
+                self._center_rows(B, True)
+                STM_dot = B
             Y_dot[n_red:] = (STM_dot @ STM_current).ravel()
-
-            # accumulate A-matrix into a list (converted to array at end of propagate)
-            self._As_list.append(STM_dot)
 
         # Optional partial-derivative checking (flag cached; no env lookup per step)
         if self._check_partials:
-            for fm in self._force_models:
-                fm._check_all_partials(position, full_state, epoch, body)
+            for fm, pos_s, pos_e, body in self._check_plan:
+                fm._check_all_partials(y_state[pos_s:pos_e], full_state, epoch, body)
+
+        if self._center_plan:
+            self._center_rows(Y_dot[:n_red], False)
+            # The relative position moves with the integrated relative
+            # velocity, exactly rather than through the difference of the two
+            # velocities referred to the origin.
+            for _, _, ((pos, _), (vel, _)), _ in self._center_plan:
+                Y_dot[pos] = Y[vel]
 
         return Y_dot
 
-    def propagate(self, display_progress: bool | None = None) -> None:
+    def _dynamics_matrices(self) -> numpy.ndarray:
+        """
+        Evaluate the dynamics matrix along the propagated trajectory.
+
+        At each output epoch, :meth:`ode` is called on the propagated state
+        with an identity STM, so its STM derivative
+        :math:`\\dot{\\Phi} = A \\Phi` is :math:`A` itself, assembled by the
+        same force-model calls as during the integration. With
+        ``integration_centers`` it is :math:`T A T^{-1}` instead (see
+        :meth:`ode`), taken back to :math:`A`.
+
+        The Gauss-Markov rows are not integrated, so :meth:`ode` gives them
+        none; they are the rows of the model's decay,
+        :math:`\\dot{a} = -B a` with :math:`B` the diagonal of the rates active
+        at that epoch, by :math:`a` and, when they are in the state, by the
+        rates.
+
+        Returns
+        -------
+        numpy.ndarray
+            Array of shape ``(n_epochs, n, n)``, with ``n`` the full state
+            size; empty when the STM was not propagated.
+        """
+        n_full, n_red = self._n_full, self._n_red
+        if not self._propagate_STM:
+            return numpy.zeros((0, n_full, n_full))
+
+        # ode() takes and returns the integrated coordinates; with
+        # integration_centers, W = I makes its STM derivative T A T^-1.
+        # Outside an arc: Gauss-Markov values as set below, rows untouched
+        identity = numpy.identity(n_full).ravel()
+        y_red = numpy.empty(n_red)
+        As = numpy.empty((self._times.size, n_full, n_full))
+        start = self._analytic_start
+        try:
+            for k, (epoch, y_full) in enumerate(
+                zip(self._times.et, self._ys[:, :n_full])
+            ):
+                for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+                    y_red[i0r:i1r] = y_full[i0f:i1f]
+                self._center_rows(y_red, False)
+                # Gauss-Markov values at this epoch, for ode
+                self._analytic_start = [
+                    numpy.asarray(y_full[entry[0] : entry[1]], dtype=float)
+                    for entry in self._analytic_plan
+                ]
+                Y_dot = self.ode(epoch, numpy.concatenate((y_red, identity)))
+                As[k] = self._uncenter_columns(
+                    self._uncenter_rows(Y_dot[n_red:].reshape(n_full, n_full), True)
+                )
+                for (row_s, row_e, model, body, beta), a in zip(
+                    self._analytic_plan, self._analytic_start
+                ):
+                    rates = model._decay_rates(self._gm_state, body, epoch)
+                    # Decay rows: d(a_dot)/da = -diag(beta)
+                    As[k, row_s:row_e, row_s:row_e] = -numpy.diag(rates)
+                    if beta is not None:
+                        # Only the decaying elements depend on their rates
+                        column = -numpy.where(rates != 0.0, a, 0.0)
+                        # One rate per element, or one for every axis
+                        if beta[1] - beta[0] == row_e - row_s:
+                            As[k, row_s:row_e, beta[0] : beta[1]] = numpy.diag(column)
+                        else:
+                            As[k, row_s:row_e, beta[0]] = column
+        finally:
+            # Back to the arc-start values
+            self._analytic_start = start
+        return As
+
+    def propagate(self, display_progress: int | bool | None = None) -> None:
         """
         Propagates the state of the system using numerical integration.
 
@@ -1915,21 +3196,26 @@ class Propagator:
         using the specified integration method. The integration is performed over the time span defined by
         the initial and final times of the system's time vector.
 
+        Parameters
+        ----------
+        display_progress : int, bool or None, optional
+            Sets :attr:`display_progress` before the run (and keeps it):
+            0 prints nothing, 1 one line, 2 the banners and the progress bar.
+            ``None`` (the default) keeps the current setting.
+
         Returns
         -------
             None
         """
-        # notify beginning propagation if propagator setting is true
+        # notify beginning propagation at full verbosity
         if display_progress is not None:
-            self._display_progress = display_progress
-        if self._display_progress:
-            print("")
-            print("=" * 80)
-            print("Starting propagation...".center(80))
-            print("=" * 80)
-
-        # Reset A-matrix accumulation list for this run
-        self._As_list = []
+            self._display_progress = Verbosity.normalize(display_progress)
+        level = Verbosity.resolve(self._display_progress)
+        started = time.perf_counter()
+        if level >= Verbosity.FULL:
+            Verbosity.banner(
+                f"Propagator: propagating {self._body_name()} with {self.integrator}"
+            )
 
         # Restore the [reduced state | STM] row the integrator expects; a
         # previous run leaves the full state there instead.
@@ -1953,6 +3239,13 @@ class Propagator:
                     float(self.tspan[1].et),
                 )
 
+        # The state and STM as integrated, when they differ from the ones
+        # referred to the origin; see integrated_state and integrated_STM
+        integrated_red = None
+        integrated_stm = None
+        # The Gauss-Markov accelerations at the outputs (see _analytic_outputs)
+        analytic_out = None
+
         # Integrate the ODE
         match self.integrator:
             case "IAS15":
@@ -1966,6 +3259,13 @@ class Propagator:
                         "resample between them. Set n_densifier=1, or integrate "
                         'with integrator="DOP853", whose dense output the extra '
                         "epochs are drawn from."
+                    )
+
+                if self._max_step is not None:
+                    raise ValueError(
+                        f"max_step is {self._max_step}, but IAS15 chooses its "
+                        "own steps and takes no step limit. Set max_step=None, "
+                        'or integrate with integrator="DOP853".'
                     )
 
                 # IAS15 is handed the state alone (no flattened STM appended),
@@ -2012,12 +3312,6 @@ class Propagator:
                 propagated_dynamic_state = np.array(ys)[:, :total_dynamic_dim]
                 propagated_stm = np.array(ys)[:, total_dynamic_dim:]
 
-                # notify end of propagation if propagator setting is true
-                if self._display_progress:
-                    print(
-                        " =================== IAS15 integration complete. =================="
-                    )
-
             case "DOP853":
                 # condition tspan for scipy integrator
                 match self.tspan:
@@ -2056,16 +3350,17 @@ class Propagator:
                     desc="Integrating",
                     unit="s",
                     ncols=100,
-                    disable=not self._display_progress,
+                    disable=level < Verbosity.FULL,
                     bar_format="{l_bar}{bar}| {n:.2f}/{total:.2f} {unit} [{elapsed}<{remaining}]",
                 ) as pbar:
 
                     def progress_monitor(t, y):
-                        if self._display_progress:
+                        if level >= Verbosity.FULL:
                             delta_t = abs(float(t - t_start))
-                            pbar.n = delta_t
                             pbar.set_postfix({"∆t": f"{delta_t:.2f} s"}, refresh=False)
-                            pbar.refresh()
+                            # update() redraws at most every mininterval;
+                            # refresh() would redraw at every step
+                            pbar.update(delta_t - pbar.n)
                         return 0
 
                     # Get batch boundaries of every batch-grid model in play
@@ -2084,16 +3379,118 @@ class Propagator:
                             if t_lo < bp < t_hi:
                                 batch_breakpoints.append(bp)
 
+                    # Smoothed impulsive burns: pulses narrower than the steps
+                    # around them, so an arc ends and the next starts on each
+                    # (see _smoothed_burn_epochs)
+                    burn_breakpoints = [
+                        t for t in self._smoothed_burn_epochs() if t_lo < t < t_hi
+                    ]
+
                     # Build arc boundaries: [t_start, breakpoint_1, ..., t_end]
                     arc_boundaries = sorted(
-                        set([t_start] + batch_breakpoints + [t_end]),
+                        set([t_start] + batch_breakpoints + burn_breakpoints + [t_end]),
                         reverse=self._backward,
                     )
 
-                    # Integrate arc by arc
-                    y_current = self.ys[0]
+                    # Integrate arc by arc, in the integrated coordinates
+                    # (z = T y, W = T Phi T^-1 with integration_centers).
+                    # Without the STM the states alone: STM0 carried along
+                    # with a zero derivative would cost n*n numbers at every
+                    # stage and every output, and its zero error estimates
+                    # would weigh down the error norm of the states, so the
+                    # step size would follow the number of parameters.
+                    if self._propagate_STM:
+                        y_current = self.ys[0].copy()
+                    else:
+                        y_current = self.ys[0][: self._n_red].copy()
+                    z0 = self._integrated_state0_seed()
+                    if z0 is None:
+                        self._center_rows(y_current[: self._n_red], False)
+                    else:
+                        # Given in these coordinates: start from it, not
+                        # from the initial state centered again
+                        for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+                            y_current[i0r:i1r] = z0[i0f:i1f]
+                    if self._propagate_STM:
+                        W = y_current[self._n_red :].reshape(self._n_full, self._n_full)
+                        W0 = self._integrated_STM0_seed()
+                        if W0 is None:
+                            self._center_columns(self._center_rows(W, True))
+                        else:
+                            # Given in these coordinates: start from it, not
+                            # from STM0 centered again
+                            W[...] = W0
+
+                    # With batch-grid or static parameters the STM is
+                    # integrated arc by arc on the core and the active batch
+                    # only, from the identity, the static parameters outside
+                    # the dynamics left at it; the initial matrix multiplies
+                    # it on the right when it is rebuilt (see structured_STM).
+                    if self._propagate_STM:
+                        # Prune the whole plan once: the layout reads it, and
+                        # the arcs restrict it
+                        self._prune_stm_plan(
+                            t_start, *self._ode_state(y_current[: self._n_red])
+                        )
+                    layout = self._structured_stm_layout()
+                    if layout is not None:
+                        layout = self._pin_arc_groups(layout, batch_models, arc_boundaries)
+                    if layout is not None:
+                        n_red, n_full = self._n_red, self._n_full
+                        # Initial STM, applied on the right when rebuilt
+                        W_right = numpy.array(W, dtype=float)
+                        # Identity: nothing to apply
+                        if numpy.array_equal(W_right, numpy.identity(n_full)):
+                            W_right = None
+                        # States only: each arc appends its own block
+                        y_current = numpy.array(y_current[:n_red], dtype=float)
+                        structured_arcs, exits = [], []
+                        prev = None  # (active groups, cols, closing block)
                     all_t = []
                     all_y = []
+                    # Gauss-Markov accelerations at the outputs (not integrated)
+                    all_analytic = []
+                    analytic_initial = self._analytic_start
+                    # Last step the solver settled on, to restart the next arc
+                    # with instead of growing the step again from scratch
+                    h_prev = None
+
+                    # A first-order polynomial's weight, the Gauss-Markov
+                    # transitions and the rotation of a body-fixed empirical
+                    # acceleration are read off the arc's clock: the time since
+                    # the arc's start, integrated with the rest (tau-dot = 1)
+                    # at the end of the vector. Its stages are exact to the
+                    # size of the arc, where the integrator's epochs carry the
+                    # rounding of an ephemeris second (about 1e-7 s), noise in
+                    # the STM that its error control cannot step below (see
+                    # PiecewisePolynomialAcceleration.pin_arc_clock and
+                    # DynamicalUtils.body_fixed_rotation).
+                    clock_models = [
+                        model
+                        for model in batch_models
+                        if self._propagate_STM
+                        and hasattr(model, "pin_arc_clock")
+                        and model.order == 1
+                    ]
+                    body_fixed_models = (
+                        self._body_fixed_models() if self._propagate_STM else []
+                    )
+                    self._arc_clock = None
+
+                    def fun_clocked(t, y):
+                        # The clock is the last entry
+                        self._arc_clock = y[-1]
+                        for model in clock_models:
+                            model.pin_arc_clock(t, y[-1])
+                        # The stage's exact time, the arc's start plus the
+                        # clock, less the epoch it is evaluated at: the
+                        # difference of the two epochs is exact
+                        for model in body_fixed_models:
+                            DynamicalUtils.pin_stage_epoch(
+                                model, t, (t_arc_start - t) + y[-1]
+                            )
+                        # Clock rate tau-dot = 1
+                        return numpy.append(self.ode(epoch=t, Y=y[:-1]), 1.0)
 
                     # Small time offset to avoid integrating exactly onto an internal discontinuity
                     eps_time = max(
@@ -2106,8 +3503,9 @@ class Propagator:
                         t_arc_end = arc_boundaries[i + 1]
                         is_last_arc = i == len(arc_boundaries) - 2
 
-                        # Arcs are cut at batch boundaries, so each one lives in
-                        # a single batch. Pinning it keeps the dynamics
+                        # Arcs are cut at batch boundaries (and at smoothed
+                        # burns, inside a batch), so each one lives in a single
+                        # batch. Pinning it keeps the dynamics
                         # continuous right up to the arc's closing epoch, which
                         # would otherwise already belong to the next batch.
                         for batch_model in batch_models:
@@ -2153,17 +3551,65 @@ class Propagator:
                         ):
                             continue
 
+                        if layout is not None:
+                            # The block this arc integrates: the core and its
+                            # active groups. Windows that closed at its start
+                            # leave their gains and frozen rows behind.
+                            active = layout["arc_groups"][i]
+                            ctx = self._arc_stm_context(layout, active)
+                            # The first arc starts from the identity
+                            if prev is None:
+                                W_start = numpy.identity(ctx["m"])
+                            else:
+                                self._close_windows(
+                                    layout, prev, active, exits
+                                )
+                                W_start = self._carry_arc_block(
+                                    prev[2], prev[1], ctx["cols"], n_full
+                                )
+                            # Only the rows without a closed form are
+                            # integrated (see _arc_stm_context)
+                            ctx["W_start"] = W_start
+                            y_current = numpy.concatenate(
+                                (y_current[:n_red], W_start[ctx["rows"]].ravel())
+                            )
+                            self._arc_stm = ctx
+                        # A clock when anything reads the arc's time
+                        clock = (
+                            bool(clock_models)
+                            or bool(self._analytic_plan)
+                            or bool(body_fixed_models)
+                        )
+                        # The clock starts at zero on each arc
+                        y0 = numpy.append(y_current, 0.0) if clock else y_current
+                        fun = fun_clocked if clock else fun_ode
+
+                        # The dynamics are as smooth after a batch boundary as
+                        # before it, so the next arc starts from the step the
+                        # last one ended on. Left to itself the solver would
+                        # start from a cautious guess and grow it again, taking
+                        # a cascade of tiny steps at every boundary. On a
+                        # smoothed burn the first stage sits on the pulse's
+                        # peak, and the error control shortens the step there.
+                        restart_kw = {}
+                        if h_prev is not None:
+                            restart_kw["first_step"] = min(
+                                h_prev, abs(t_span_end - t_arc_start)
+                            )
+
                         # If there are no requested output times in this arc, still advance the state
                         if t_arc_eval is not None and len(t_arc_eval) == 0:
                             self._ode_sol = solve_ivp(
-                                fun=fun_ode,
+                                fun=fun,
                                 t_span=(t_arc_start, t_span_end),
-                                y0=y_current,
+                                y0=y0,
                                 method=self.integrator,
                                 rtol=self.rtol,
                                 atol=self.atol,
+                                max_step=self._solve_ivp_max_step,
                                 dense_output=True,
                                 events=progress_monitor,
+                                **restart_kw,
                             )
 
                             if not self._ode_sol.success:
@@ -2176,19 +3622,35 @@ class Propagator:
                             restart_time = (
                                 t_arc_end if not is_last_arc else self._ode_sol.t[-1]
                             )
-                            y_current = self._ode_sol.sol(restart_time)
+                            y_close = self._ode_sol.sol(restart_time)
+                            # Without the clock
+                            y_current = y_close[:-1] if clock else y_close
+                            h_prev = self._settled_step(self._ode_sol, h_prev)
+                            if layout is not None:
+                                prev = self._record_arc(
+                                    structured_arcs, exits, ctx, active,
+                                    t_arc_start, W_start, numpy.empty(0),
+                                    numpy.empty((y_close.size, 0)),
+                                    restart_time, y_close, clock,
+                                )
+                            # Gauss-Markov values on to the next arc
+                            self._close_analytic_arc(
+                                restart_time, y_close, layout is None
+                            )
                             continue
 
                         self._ode_sol = solve_ivp(
-                            fun=fun_ode,
+                            fun=fun,
                             t_span=(t_arc_start, t_span_end),
-                            y0=y_current,
+                            y0=y0,
                             method=self.integrator,
                             t_eval=t_arc_eval,
                             rtol=self.rtol,
                             atol=self.atol,
+                            max_step=self._solve_ivp_max_step,
                             dense_output=True,
                             events=progress_monitor,
+                            **restart_kw,
                         )
 
                         if not self._ode_sol.success:
@@ -2201,44 +3663,81 @@ class Propagator:
                         restart_time = (
                             t_arc_end if not is_last_arc else self._ode_sol.t[-1]
                         )
-                        y_current = self._ode_sol.sol(restart_time)
+                        y_close = self._ode_sol.sol(restart_time)
+                        # Without the clock
+                        y_current = y_close[:-1] if clock else y_close
+                        h_prev = self._settled_step(self._ode_sol, h_prev)
 
                         # With no t_eval the output sits on the solver's own
                         # adaptive steps, which an SPK then has to interpolate
-                        # across. Resampling each step from the dense output
-                        # keeps the grid fine where the steps are short and
-                        # coarse where they are long, instead of imposing one
-                        # fixed interval over the whole arc. The step endpoints
-                        # survive unchanged, so this only ever adds epochs --
+                        # across. The start-up and clipped closing steps are
+                        # first spread over their neighbours, then each step is
+                        # resampled from the dense output, which keeps the grid
+                        # fine where the steps are short and coarse where they
+                        # are long instead of imposing one fixed interval over
+                        # the whole arc. The arc's two ends survive unchanged,
                         # including the terminal event time, which the event
                         # handler below still finds at the end of the arc.
                         # t_arc_eval is None exactly when the solver chose the
                         # grid; a requested grid is returned untouched.
-                        if (
-                            t_arc_eval is None
-                            and self._n_densifier > 1
-                            and self._ode_sol.t.size > 1
-                        ):
-                            arc_t = self._densify_epochs(self._ode_sol.t)
+                        if t_arc_eval is None and self._ode_sol.t.size > 1:
+                            arc_t = self._even_out_end_steps(self._ode_sol.t)
+                            if self._n_densifier > 1:
+                                arc_t = self._densify_epochs(arc_t)
                             arc_y = self._ode_sol.sol(arc_t)
+                            # The arc stopped eps_time short of the boundary the
+                            # next arc starts on: that sample would sit
+                            # microseconds from the next arc's first one
+                            if not is_last_arc:
+                                arc_t, arc_y = arc_t[:-1], arc_y[:, :-1]
                         else:
                             arc_t = self._ode_sol.t
                             arc_y = self._ode_sol.y
 
-                        # Concatenate outputs without duplicating the first sample of each later arc
+                        # Gauss-Markov values at the outputs
+                        if self._analytic_plan:
+                            all_analytic.append(
+                                self._analytic_outputs(arc_t, arc_y, layout is None)
+                            )
+                        if layout is not None:
+                            prev = self._record_arc(
+                                structured_arcs, exits, ctx, active,
+                                t_arc_start, W_start, arc_t, arc_y,
+                                restart_time, y_close, clock,
+                            )
+                            # The states go on; the blocks stay in the arc
+                            arc_y = arc_y[:n_red]
+                        elif clock:
+                            # Without the clock
+                            arc_y = arc_y[:-1]
+                        # Gauss-Markov values on to the next arc
+                        self._close_analytic_arc(restart_time, y_close, layout is None)
+
                         all_t.append(arc_t)
                         all_y.append(arc_y)
 
-                    # The pin belongs to the arc loop only; anything evaluating
-                    # the model afterwards resolves its own batch again.
+                    # The pin and the arc's block belong to the arc loop only;
+                    # anything evaluating the model afterwards resolves its own
+                    # batch again.
                     for batch_model in batch_models:
                         batch_model.clear_batch_window()
+                    for model in body_fixed_models:
+                        DynamicalUtils.pin_stage_epoch(model, None, 0.0)
+                    self._arc_stm = None
+                    self._arc_clock = None
+                    self._analytic_start = analytic_initial
 
                     # Stitch arcs back together so the rest of propagate() works unchanged
                     self._ode_sol.t = numpy.concatenate(all_t)
                     self._ode_sol.y = numpy.concatenate(all_y, axis=1)
+                    if all_analytic:
+                        analytic_out = numpy.concatenate(all_analytic, axis=1)
+                    if layout is not None:
+                        self._STM_structure = self._assemble_structured_stm(
+                            layout, structured_arcs, exits, W_right
+                        )
 
-                    if self._display_progress:
+                    if level >= Verbosity.FULL:
                         pbar.n = total_time
                         pbar.set_postfix({"∆t": f"{total_time:.2f} s"})
                         pbar.refresh()
@@ -2247,14 +3746,6 @@ class Propagator:
                 if not self._ode_sol.success:
                     raise RuntimeError(
                         f"ODE integration failed: {self._ode_sol.message}"
-                    )
-
-                if self._display_progress:
-                    print(
-                        ""
-                    )  # stops the progress monitor from overwriting whatever is printed next
-                    print(
-                        " =================== DOP853 integration complete. =================="
                     )
 
                 # Check for event and handle it
@@ -2276,6 +3767,7 @@ class Propagator:
                         t_eval=resume_eval,
                         rtol=self.rtol,
                         atol=self.atol,
+                        max_step=self._solve_ivp_max_step,
                         # Only built when something is going to resample it.
                         dense_output=resume_eval is None and self._n_densifier > 1,
                     )
@@ -2308,7 +3800,23 @@ class Propagator:
                 if self._backward:
                     self._ode_sol.t = self._ode_sol.t[::-1]
                     self._ode_sol.y = self._ode_sol.y[:, ::-1]
-                    self._As_list = self._As_list[::-1]
+                    # Backward: reversed like the states
+                    if analytic_out is not None:
+                        analytic_out = analytic_out[:, ::-1]
+
+                # Back from the integrated coordinates to the origin
+                if self._center_plan:
+                    n_red, n_full = self._n_red, self._n_full
+                    self._ode_sol.y = numpy.array(self._ode_sol.y)
+                    integrated_red = self._ode_sol.y[:n_red].T.copy()
+                    # A structured STM is taken to the origin when rebuilt
+                    dense_stm = self._propagate_STM and self._STM_structure is None
+                    if dense_stm:
+                        integrated_stm = self._ode_sol.y[n_red:].T.copy()
+                    self._uncenter_rows(self._ode_sol.y[:n_red], False)
+                    if dense_stm:
+                        W = self._ode_sol.y[n_red:].reshape(n_full, n_full, -1)
+                        self._uncenter_columns(self._uncenter_rows(W, True))
 
                 # Extract propagated dynamic state and STM
                 dynamic_dims = [
@@ -2326,12 +3834,18 @@ class Propagator:
                     "Expected IAS15 or DOP853."
                 )
 
-        # Convert A-matrix list to array once (avoids O(N²) copy inside ode())
-        self._As = (
-            numpy.stack(self._As_list)
-            if self._As_list
-            else numpy.zeros((0, self._n_full, self._n_full))
-        )
+        # Raw integration output (states + flattened STM rows) and the epoch
+        # array (TDB seconds) each row corresponds to, exposed via the
+        # integrationYs/integrationEts properties.
+        if self.integrator == "IAS15":
+            self._integrationYs = numpy.array(ys)
+            self._integrationEts = numpy.array(ts)
+        else:
+            self._integrationYs = self._ode_sol.y.T
+            self._integrationEts = self._ode_sol.t
+
+        # Dynamics matrices are evaluated on demand by the As property
+        self._As = None
 
         # Allocate the full state array
         full_state = np.zeros(
@@ -2344,10 +3858,8 @@ class Propagator:
 
         # Iterate through all parameters in their natural order
         for i in range(len(self.full_state_vector.state)):
+            dim = self.full_state_vector.state[i][1]
             if i in self._dynamic_indices:
-                # Determine the dimension for this dynamic parameter
-                dim = self.full_state_vector.state[i][1]
-
                 # Assign dynamic state values
                 full_state = np.set(
                     full_state,
@@ -2358,9 +3870,6 @@ class Propagator:
                 # Update the propagated dynamic state pointer
                 start_idx += dim
             elif i in self._static_indices:
-                # Determine the dimension for this static parameter
-                dim = self.full_state_vector.state[i][1]
-
                 # Assign static values
                 full_state = np.set(
                     full_state,
@@ -2370,6 +3879,17 @@ class Propagator:
 
             # Update the cumulative offset to account for this parameter
             cumulative_offset += dim
+
+        # Gauss-Markov accelerations, from their closed-form transition
+        if analytic_out is not None:
+            row = 0
+            for row_s, row_e, *_ in self._analytic_plan:
+                full_state = np.set(
+                    full_state,
+                    (slice(None), slice(row_s, row_e)),
+                    analytic_out[row : row + row_e - row_s].T,
+                )
+                row += row_e - row_s
 
         # Update the class attributes with the full propagated state
         self._ys = np.concatenate((full_state, propagated_stm), axis=1)
@@ -2384,9 +3904,29 @@ class Propagator:
         self._state = ArrayWFrame(
             ArrayWUnits(full_state, self._state_units), self.base_frame
         )
-        if self.propagate_STM:
+        if integrated_red is None:
+            self._integrated_state = self._state
+        else:
+            integrated_full = numpy.array(full_state, dtype=float)
+            for i0r, i1r, i0f, i1f in self._red_to_full_slices:
+                integrated_full[:, i0f:i1f] = integrated_red[:, i0r:i1r]
+            self._integrated_state = ArrayWFrame(
+                ArrayWUnits(integrated_full, self._state_units), self.base_frame
+            )
+        if self.propagate_STM and self._STM_structure is not None:
+            # Kept factored; the STM properties rebuild it on demand
+            self._STM = None
+            self._integrated_STM = None
+        elif self.propagate_STM:
             self._STM = ArrayWFrame(
                 ArrayWUnits(propagated_stm, self._STM_units), self.base_frame
+            )
+            self._integrated_STM = (
+                self._STM
+                if integrated_stm is None
+                else ArrayWFrame(
+                    ArrayWUnits(integrated_stm, self._STM_units), self.base_frame
+                )
             )
 
         # Create the propagated state array
@@ -2475,21 +4015,31 @@ class Propagator:
 
                     original_frame = original_frames[idx]
 
-                    # Wrap with ArrayWFrame
+                    # Position and velocity are in the base frame until converted
+                    # back below; nothing else changed frame, so it keeps its own
+                    # (the base frame when it had none, as before)
+                    if name in ("position", "velocity") or original_frame is None:
+                        component_frame = self.base_frame
+                    else:
+                        component_frame = original_frame
                     component_AWF = ArrayWFrame(
                         component_values,
                         value_template.quantity.units,
-                        original_frame if original_frame else self.base_frame,
+                        component_frame,
                     )
-
-                    # Convert component back to original frame if necessary
-                    if original_frame:
-                        if self.base_frame.name != original_frame.name:
-                            component_AWF.convert_to(original_frame, epochs_array[i])
 
                     state_components.append(
                         (name, size, est_type, dyn_type, body, component_AWF)
                     )
+
+                # Back to the original frames, position and velocity together, and units
+                state_components = StateArray.convert_components_frames(
+                    state_components,
+                    [original_frames[idx] for idx in range(len(state_components))],
+                    epochs_array[i],
+                    self._prop_origin,
+                )
+                state_components = Propagator._components_in_units(state_components, self._original_units_of)
 
                 # Create final StateArray with converted components
                 propagated_states_original[i] = StateArray(
@@ -2506,9 +4056,39 @@ class Propagator:
                     "STM conversion to original frames not yet implemented."
                 )
 
-        # notify completion of propagation if propagator setting is true
-        if self._display_progress:
-            print("Propagation complete.")
+        # notify completion of propagation
+        if level >= Verbosity.SUMMARY:
+            print(self._propagation_summary(time.perf_counter() - started))
+
+    def _body_name(self) -> str:
+        """The name of the primary body, for the printout."""
+        return getattr(self.primary_body, "name", None) or "state"
+
+    def _propagation_summary(self, elapsed: float) -> str:
+        """
+        The line propagate() prints when done, at summary verbosity and above.
+
+        Parameters
+        ----------
+        elapsed : float
+            Wall-clock time of the run, in seconds.
+
+        Returns
+        -------
+        str
+            The body, the span in days, the integrator and the run time.
+        """
+        match self.tspan:
+            case EpochArray():
+                span = abs(float(self.tspan.et[-1] - self.tspan.et[0]))
+            case tuple():
+                span = abs(float(self.tspan[1].et - self.tspan[0].et))
+            case _:
+                span = float("nan")
+        return (
+            f"Propagator: {self._body_name()} propagated over {span / 86400.0:.3g} "
+            f"days with {self.integrator}, {elapsed:.1f} s"
+        )
 
     def _get_event_function(self):
         """
@@ -2523,9 +4103,27 @@ class Propagator:
                 """
                 Detects entry into the Earth's Sphere of Influence (SOI).
                 """
-                # Retrieve position indices dynamically from the state vector
-                position_indices = self.full_state_vector.find_indices(
-                    "position", self.origin, flag_dot=False
+                # full_state_vector is a deep copy of the constructor's state
+                # vector, so its body objects are never identity-equal to
+                # primary_body; resolve the matching clone by spice_id first
+                # (the same convention used elsewhere in this class), then
+                # look up its position indices.
+                primary_sid = getattr(self.primary_body, "spice_id", None)
+                primary_body_in_state = next(
+                    (
+                        body
+                        for name, _, _, _, body, _ in self.full_state_vector.state
+                        if name == "position"
+                        and getattr(body, "spice_id", None) == primary_sid
+                    ),
+                    None,
+                )
+                position_indices = (
+                    self.full_state_vector.find_indices(
+                        "position", primary_body_in_state, flag_dot=False
+                    )
+                    if primary_body_in_state is not None
+                    else None
                 )
                 if position_indices is None:
                     raise ValueError(
@@ -2543,20 +4141,19 @@ class Propagator:
 
                 # Calculate the distance from Earth:
                 # Earth distance = distance_from_origin + distance of the origin from Earth
-                if self.origin["spice_name"] == "EARTH":
+                if self.prop_origin.name.upper() == "EARTH":
                     origin_to_earth = 0  # Distance is zero if origin is Earth
                 else:
                     # Get the state vector of the origin with respect to Earth
-                    state, _ = SpiceManager.get_state(
-                        target=self.origin["spice_name"],
-                        et=t,  # Current epoch in ephemeris time
-                        ref=self.ref_frame,  # Reference frame
-                        abcorr="NONE",  # No light-time corrections
-                        obs="EARTH",  # Observer is Earth
+                    state = SpiceManager.get_state(
+                        self.prop_origin.name,  # Target body
+                        t,  # Current epoch in ephemeris time
+                        self.base_frame.name,  # Reference frame
+                        "EARTH",  # Observer is Earth
                     )
-                origin_to_earth = np.linalg.norm(
-                    state[:3]
-                )  # Use only the position components
+                    origin_to_earth = np.linalg.norm(
+                        state.values[:3]
+                    )  # Use only the position components
                 total_distance_to_earth = distance_from_origin + origin_to_earth
 
                 # Get SOI parameters for Earth
@@ -2565,7 +4162,7 @@ class Propagator:
                 # earth_sun_distance = Constants.SUN["average_distances"]["Earth"].values  # Average Earth-Sun distance
                 # NOTE: this constant doesn't exist? setting to 1 AU for now
                 AU = Units.get_units("AU")
-                earth_sun_distance = ArrayWUnits(1, AU).convert_to(km)
+                earth_sun_distance = ArrayWUnits(1, AU).convert_to(km).values
 
                 # Calculate Sphere of Influence (SOI) radius
                 soi_radius = earth_sun_distance * (earth_mass / sun_mass) ** (2 / 5)
@@ -2602,6 +4199,9 @@ class Propagator:
         force_models: Optional[Union[ForceModel, Sequence[ForceModel]]] = None,
         backward: bool | None = None,
         dormant_parameters: Iterable[tuple[str, int]] | None = None,
+        integration_centers: dict | None = None,
+        max_step: float | None = None,
+        clear_max_step: bool = False,
     ) -> "Propagator":
         """
         Reconfigure the propagator with updated inputs and rebuild its internal state.
@@ -2614,6 +4214,7 @@ class Propagator:
             Updated primary propagated object.
         state_vector : StateArray, optional
             Updated initial state. If provided, internal copies and t0 are updated.
+            Replaces any :attr:`integrated_state0` set before.
         tspan : EpochArray, optional
             Updated propagation timespan. Converted to TDB internally if needed.
         atol, rtol : float, optional
@@ -2627,6 +4228,7 @@ class Propagator:
             ``integrator="IAS15"`` (see :class:`Propagator.IAS15STMError`).
         STM0 : np.ndarray, optional
             Updated initial STM (flattened or matrix); reshaped internally.
+            Replaces any :attr:`integrated_STM0` set before.
         look_event : str, optional
             Updated event specification (WIP hook).
         base_frame : Frame, optional
@@ -2642,11 +4244,24 @@ class Propagator:
             Whether to integrate backward in time.
         dormant_parameters : iterable of (str, int), optional
             ``(name, spice_id)`` of static state components carried through
-            this arc without acting on it. They keep their value and an
-            identity STM block, and the force models never see them. Used by
-            :class:`~scarabaeus.ScenarioSetup` to keep one parameter across the
-            arcs that do not model it (e.g. a thrust group resumed after a
-            coast). An empty iterable clears the set.
+            this arc without being declared on it. They keep their value and
+            an identity STM block, and the force models never see them. Used
+            by :class:`~scarabaeus.ScenarioSetup` to keep one parameter across
+            the arcs that do not model it (e.g. a thrust group resumed after a
+            coast). The exception is a scale factor (``eta_srp``,
+            ``eta_thermal``, ``eta_antenna``) whose force acts on this arc: the
+            force is scaled by the carried value and the parameter gets its
+            partials, as if it had been declared here (see
+            :meth:`_dormant_among`). An empty iterable clears the set.
+        integration_centers : dict, optional
+            Updated ``{body: center}`` pairs integrated relative to each other
+            (see :class:`Propagator`). An empty dict integrates every body
+            relative to the propagation origin.
+        max_step : float, optional
+            Updated longest integration step in seconds.
+        clear_max_step : bool, optional
+            If True, remove the step limit (``None`` already means "leave
+            unchanged" here). Cannot be combined with ``max_step``.
 
         Returns
         -------
@@ -2664,6 +4279,8 @@ class Propagator:
             self._full_state_vector = copy.deepcopy(state_vector)
             self._prop_origin = state_vector.origin
             self._t0 = state_vector.epoch
+            # A new initial state replaces any integrated_state0 set before
+            self._integrated_state0 = None
 
         # Update tspan. Track the force-model rebind times (fm_t0/fm_tf); they are
         # left as None when tspan is not updated this call so that they fall back
@@ -2734,6 +4351,12 @@ class Propagator:
             self._atol = atol
         if rtol is not None:
             self._rtol = rtol
+        if max_step is not None and clear_max_step:
+            raise ValueError("Pass either max_step or clear_max_step, not both.")
+        if max_step is not None:
+            self._max_step = self._validate_max_step(max_step)
+        elif clear_max_step:
+            self._max_step = None
         if integrator is not None:
             self._integrator = integrator
         if n_densifier is not None:
@@ -2748,13 +4371,19 @@ class Propagator:
         if convert_to_original_frame is not None:
             self._convert_to_original_frame = convert_to_original_frame
         if dormant_parameters is not None:
-            self._dormant_parameters = frozenset(dormant_parameters)
+            self._carried_parameters = frozenset(dormant_parameters)
+        previous_centers = self._integration_centers
+        if integration_centers is not None:
+            self._integration_centers = self._normalize_integration_centers(
+                integration_centers
+            )
 
-        # Update STM0
+        # Update STM0; it replaces any integrated_STM0 set before
         if STM0 is not None:
             STM0 = np.array(STM0)
             n_state = self._full_state_vector.size
             self._STM0 = STM0.reshape(n_state**2)
+            self._integrated_STM0 = None
 
         # Replace force models if requested
         if force_models is not None:
@@ -2792,6 +4421,10 @@ class Propagator:
                                        t0           = fm_t0,
                                        tf           = fm_tf)
 
+        # The carried parameters that stay dormant depend on the forces of
+        # this arc, so they are settled once the force models are in place.
+        self._dormant_parameters = self._dormant_among(self._carried_parameters)
+
         # Internal frame work & consistency checks
         self._convert_to_base_frame()
         self._validate_configuration()
@@ -2804,21 +4437,12 @@ class Propagator:
             # If STM0 not set yet, default to identity
             self._STM0 = np.identity(n_state).reshape(n_state**2)
 
-        # Resize integration storage. As in the constructor, a (t0, tf) tuple
-        # leaves the number of output times up to the integrator, so only the
-        # initial condition can be allocated here.
-        match self.tspan:
-            case EpochArray():
-                init_size = self.tspan.size
-            case tuple():
-                init_size = 1
-
-        self._ys = np.zeros(
-            (init_size, self._reduced_state_vector.size + self._STM0.size)
-        )
+        # Reset integration storage to the initial condition alone, as in the
+        # constructor; propagate() sets the history.
+        self._ys = np.zeros((1, self._reduced_state_vector.size + self._STM0.size))
         self._As = np.zeros((0, n_state, n_state))
-        self._As_list = []
-        self._times = np.zeros((init_size, 1))
+        self._times = np.zeros((1, 1))
+        self._STM_structure = None
 
         # Initial condition: reduced state at t0 + STM0
         self._ys[0] = np.concatenate(
@@ -2829,10 +4453,20 @@ class Propagator:
         self._state_units, self._state_frames = (
             self._accumulate_and_save_units_and_frames()
         )
+        self._fm_aliases = self._numbered_aliases()
         self._STM_units = self._accumulate_and_save_stm_units()
         self._STM_frame = self._accumulate_and_save_frame_ratios()
 
-        self._precompute_ode_cache()
+        try:
+            self._precompute_ode_cache()
+        except self.IntegrationCenterError:
+            # Pairs are checked against the state only here. Rejected, they
+            # must not stay set: the caches would describe the previous ones.
+            if self._integration_centers is previous_centers:
+                raise
+            self._integration_centers = previous_centers
+            self._precompute_ode_cache()
+            raise
 
         return self
 
@@ -2849,10 +4483,16 @@ class Propagator:
         """
         force_models_data = []
         for fm in getattr(self, "_force_models", []):
+            # The body each model acts on: from_dict needs it to rebuild the
+            # model of a propagated body other than the primary one.
+            body = getattr(fm, "primary_body", None)
             force_models_data.append(
                 {
                     "class": fm.__class__.__name__,
                     "config": fm.to_dict() if hasattr(fm, "to_dict") else None,
+                    "primary_body": (
+                        owner_to_dict(body) if body is not None else None
+                    ),
                 }
             )
 
@@ -2868,6 +4508,7 @@ class Propagator:
             "tspan": self._tspan_to_dict(),
             "atol": self._atol,
             "rtol": self._rtol,
+            "max_step": self._max_step,
             "integrator": self._integrator,
             # None when left at the default, so from_dict does not turn the
             # default into an explicit request (that one is checked against
@@ -2883,6 +4524,10 @@ class Propagator:
             "mass_is_variable": self._mass_is_variable,
             "display_progress": self._display_progress,
             "backward": getattr(self, "_backward", False),
+            "integration_centers": [
+                [sid, center_sid]
+                for sid, center_sid in self._integration_centers.items()
+            ],
             "force_models": force_models_data,
         }
 
@@ -2934,18 +4579,35 @@ class Propagator:
         )
         tspan = cls._tspan_from_dict(data["tspan"])
 
+        # Owners of the rebuilt state, so that each force model acts on the
+        # same instance its state components belong to.
+        state_owners = {
+            getattr(owner, "spice_id", None): owner
+            for *_, owner, _ in state_vector.state
+        }
+
         # --- Rebuild force models (primary_body / t0 re-supplied here) ---
         force_models = []
         for fm_info in data.get("force_models", []):
             cls_name = fm_info.get("class")
             cfg = fm_info.get("config", None)
 
+            # Files written before the body was recorded hold the primary
+            # body's models only.
+            body_info = fm_info.get("primary_body")
+            if body_info is None:
+                fm_body = primary_body
+            else:
+                fm_body = state_owners.get(body_info.get("spice_id"))
+                if fm_body is None:
+                    fm_body = owner_from_dict(body_info)
+
             if cls_name == "ForceModelTranslation":
                 if cfg is None:
                     raise ValueError(
                         "ForceModelTranslation config missing in serialized data."
                     )
-                fm = ForceModelTranslation.from_dict(cfg, primary_body=primary_body)
+                fm = ForceModelTranslation.from_dict(cfg, primary_body=fm_body)
             elif cls_name == "ForceModelRotation":
                 fm = ForceModelRotation()
             else:
@@ -2975,14 +4637,18 @@ class Propagator:
             atol=data.get("atol", 2.220446049250313e-14),
             rtol=data.get("rtol", 2.220446049250313e-14),
             integrator=data.get("integrator", "DOP853"),
+            max_step=data.get("max_step"),
             n_densifier=data.get("n_densifier"),
             propagate_STM=data.get("propagate_STM", True),
             STM0=STM0,
             look_event=data.get("look_event"),
             convert_to_original_frame=data.get("convert_to_original_frame", False),
             mass_is_variable=data.get("mass_is_variable", False),
-            display_progress=data.get("display_progress", True),
+            display_progress=data.get("display_progress"),
             backward=data.get("backward", False),
+            integration_centers=dict(
+                map(tuple, data.get("integration_centers") or [])
+            ),
         )
 
     def save(self, filepath, fmt: str = None) -> "Path":
@@ -3033,6 +4699,614 @@ class Propagator:
                         batch_models.append(model)
         return batch_models
 
+    def _body_fixed_models(self) -> list:
+        """
+        Return the sub-models in play whose components are body-fixed.
+
+        Their rotation into the propagation frame follows the attitude, which
+        can turn through tens of degrees a minute in a slew, and the STM reads
+        it directly. They are given each stage's exact time off the arc's
+        clock (see :meth:`DynamicalUtils.body_fixed_rotation`).
+
+        Returns
+        -------
+        list of DynamicModel
+            The empirical accelerations (Gauss-Markov, piecewise Gauss-Markov,
+            piecewise polynomial, Fourier) with ``frame == "body_fixed"``.
+        """
+        models = []
+        for fm in self._force_models:
+            inner_models = getattr(fm, "force_models", None)
+            if isinstance(inner_models, dict):
+                models += [
+                    model
+                    for model in inner_models.values()
+                    if getattr(model, "frame", None) == "body_fixed"
+                ]
+        return models
+
+    def _smoothed_burn_epochs(self) -> list:
+        """
+        Epochs of the smoothed impulsive burns in play, where the integration
+        is split into arcs as at a batch boundary.
+
+        A smoothed burn is a pulse about ``1/a`` seconds wide, often a small
+        fraction of the steps the integrator takes in the coast around it. A
+        step that straddles the pulse with no stage inside it sees no thrust:
+        its error estimate stays small, the step is accepted and the maneuver
+        is lost. Ending one arc and starting the next on the pulse's peak puts
+        a stage there on both sides, so the error control sees the pulse and
+        resolves it.
+
+        Each epoch is the maneuver's ``t_burn + dt_dv``, with ``dt_dv`` as the
+        state holds it at the start: it has no dynamics, so it holds it all
+        along the arc (see
+        :meth:`~scarabaeus.SmoothedImpulsiveBurn.maneuver_epochs`).
+
+        Returns
+        -------
+        list of float
+            TDB seconds past J2000, one per maneuver.
+        """
+        epochs = []
+        full_state = None
+        for fm in self._force_models:
+            inner_models = getattr(fm, "force_models", None)
+            if not isinstance(inner_models, dict):
+                continue
+            model = inner_models.get("SmoothedImpulsiveBurn")
+            if model is None:
+                continue
+            if full_state is None:
+                full_state = self._force_model_state(self._y_full0)
+            epochs.extend(float(t) for t in model.maneuver_epochs(full_state))
+        return epochs
+
+    #: State parameters of each batch-grid model, by the base name its force
+    #: model reads: their columns split into one group per batch (per node of
+    #: a first-order polynomial) in a structured_STM.
+    _BATCH_GRID_PARAMETERS = {
+        "PiecewiseFirstOrderGaussMarkov": ("a_pfogm", "beta_pfogm"),
+        "PiecewisePolynomialAcceleration": ("a_ppoly",),
+    }
+
+    def _structured_stm_layout(self) -> dict | None:
+        """
+        How the STM splits into a core, batch groups and states it leaves at
+        the identity (see :attr:`structured_STM`), or ``None`` when the split
+        saves nothing: no batch group and no static parameter.
+
+        Every batch-grid model whose parameters the state carries contributes
+        one group per batch, the parameters' three components of that batch
+        (``a_pfogm`` and ``beta_pfogm`` together), or one per node of a
+        first-order polynomial. A static parameter that no partial of the
+        dynamics reads (a measurement bias, a station coordinate, a dormant
+        parameter) is neither: nothing acts on it and it acts on nothing, so
+        its rows and columns stay those of the identity, which is neither
+        integrated nor stored. The core is everything else; of it, the rows
+        of the static parameters are not integrated either (see
+        :meth:`_arc_stm_context`). Reads the pruned STM plan
+        (:meth:`_prune_stm_plan`).
+
+        Returns
+        -------
+        dict or None
+            ``"core"`` (indices), ``"groups"`` (list of index arrays) and
+            ``"models"``: ``(model, first group, first-order)`` per model.
+        """
+        if not (self._propagate_STM and self._STRUCTURED_STM):
+            return None
+        indices_map = self._full_indices_map
+        definition = list(self._full_state_vector.state_definition)
+
+        groups, models = [], []
+        for fm in self._force_models:
+            inner = getattr(fm, "force_models", None)
+            if not isinstance(inner, dict):
+                continue
+            # The body this force model acts on
+            owner = getattr(fm, "primary_body", None) or getattr(
+                fm, "main_spacecraft", None
+            )
+            sid = getattr(owner, "spice_id", None)
+            for kind, names in self._BATCH_GRID_PARAMETERS.items():
+                model = inner.get(kind)
+                if model is None:
+                    continue
+                # One group per batch, per node at first order
+                first_order = getattr(model, "order", 0) == 1
+                n_groups = model.n_batches + (1 if first_order else 0)
+                # Where this owner's parameters of the model start
+                starts = []
+                for entry in definition:
+                    name, size, p_sid = entry[0], int(entry[1]), getattr(entry[-1], "spice_id", None)
+                    if p_sid != sid or (name, p_sid) in self._dormant_parameters:
+                        continue
+                    base = self._force_model_name(name, p_sid)
+                    # Three components per group
+                    if base in names and size == 3 * n_groups:
+                        starts.append(indices_map[(name, p_sid)][0])
+                if not starts:
+                    continue
+                models.append((model, len(groups), first_order))
+                # Group j: components 3j..3j+2 of every parameter
+                for j in range(n_groups):
+                    groups.append(
+                        numpy.concatenate(
+                            [numpy.arange(s0 + 3 * j, s0 + 3 * j + 3) for s0 in starts]
+                        )
+                    )
+
+        # Static parameters, and the states the dynamics read
+        n = self._n_full
+        static = numpy.zeros(n, dtype=bool)
+        for entry in definition:
+            if entry[3] == "static":
+                s0, s1 = indices_map[(entry[0], getattr(entry[-1], "spice_id", None))]
+                static[s0:s1] = True
+        # Nothing to save without either
+        if not groups and not static.any():
+            return None
+        read = numpy.zeros(n, dtype=bool)
+        # Columns of the partials
+        for *_, col_entries in self._stm_plan:
+            for _, c0, c1 in col_entries:
+                read[c0:c1] = True
+        # Rows and decay rates of the Gauss-Markov fill
+        for row_s, row_e, _, _, beta in self._analytic_plan:
+            read[row_s:row_e] = True
+            if beta is not None:
+                read[beta[0] : beta[1]] = True
+        # Bodies integrated relative to a center, and their centers
+        for *_, full_pairs in self._center_plan:
+            for a, b in full_pairs:
+                read[a] = True
+                read[b] = True
+        for _, center_cols, *_ in self._translation_plan:
+            read[center_cols] = True
+
+        # Core: neither a group nor at the identity. A dormant static
+        # parameter is at the identity: its partials are not in the plan.
+        excluded = static & ~read
+        for g in groups:
+            excluded[g] = True
+        return {
+            "core": numpy.flatnonzero(~excluded),
+            "groups": groups,
+            "models": models,
+        }
+
+    @staticmethod
+    def _as_slice(idx):
+        """A contiguous ascending index array as a slice; otherwise as is."""
+        if idx.size and numpy.array_equal(idx, numpy.arange(idx[0], idx[0] + idx.size)):
+            return slice(int(idx[0]), int(idx[0]) + idx.size)
+        return idx
+
+    def _arc_stm_context(self, layout: dict, active: list) -> dict:
+        """
+        The arc's block is the square block of the STM on the core and the
+        groups ``active`` on it, core first. Only its rows without a closed
+        form are integrated: the rows of a state without dynamics (a static
+        parameter, the coefficients of a piecewise polynomial) keep the
+        values they start the arc with, and the Gauss-Markov accelerations'
+        rows (the core's ``a_fogm``, the active batch's ``a_pfogm``) are their
+        model's transition applied to their values at the arc's start (see
+        :meth:`_fill_analytic`). What is left, the core's dynamic rows, goes
+        to the integrator. The STM plan is restricted to those rows and to the
+        block's columns, asking the force models for the active batch's block
+        alone (``active_only``) wherever a block is cut, and the center and
+        translation plans are moved onto the local columns.
+
+        Parameters
+        ----------
+        layout : dict
+            From :meth:`_structured_stm_layout`.
+        active : list of int
+            The groups active on the arc, ascending.
+
+        Returns
+        -------
+        dict
+            ``"cols"`` (full-state indices of the block), ``"m"``, ``"rows"``
+            (local rows integrated, ascending), ``"fill"`` (the Gauss-Markov
+            rows of the block, from :meth:`_analytic_fill_entries`),
+            ``"plan"``, ``"center_plan"`` and ``"translation_plan"``.
+            :meth:`propagate` adds the arc's starting block, ``"W_start"``.
+        """
+        # Block columns: the core, then the active groups
+        cols = numpy.concatenate([layout["core"]] + [layout["groups"][g] for g in active])
+        # Local index of each full-state index, -1 outside
+        loc = numpy.full(self._n_full, -1, dtype=int)
+        loc[cols] = numpy.arange(cols.size)
+
+        def local(sl):
+            idx = loc[sl]
+            if numpy.any(idx < 0):
+                raise self.StructuredSTMError(
+                    f"State entries {sl} are integrated relative to a center but "
+                    "lie outside the core of the structured STM."
+                )
+            return self._as_slice(idx)
+
+        # Closed-form rows: the Gauss-Markov accelerations in the block
+        fill = self._analytic_fill_entries(loc)
+        analytic = numpy.zeros(cols.size, dtype=bool)
+        for entry in fill:
+            analytic[entry[4]] = True
+
+        # Rows with dynamics: those the STM plan fills on the block. The
+        # others have a zero row of A, so they keep their starting values.
+        dynamic = numpy.zeros(cols.size, dtype=bool)
+        for row_s, row_e, *_, col_entries in self._stm_plan:
+            r = loc[row_s:row_e]
+            if any(numpy.any(loc[c0:c1] >= 0) for _, c0, c1 in col_entries):
+                dynamic[r[r >= 0]] = True
+        # Centering mixes a body's rows with its center's
+        for _, _, _, full_pairs in self._center_plan:
+            for a, b in full_pairs:
+                dynamic[loc[a]] = True
+                dynamic[loc[b]] = True
+        # Integrated: dynamic and not closed form
+        integrated = dynamic & ~analytic
+
+        plan = []
+        for row_s, row_e, pos_s, pos_e, fm, dot_body, col_entries in self._stm_plan:
+            r = loc[row_s:row_e]
+            # This entry's integrated rows in the block
+            rsel = numpy.flatnonzero(r >= 0)
+            rsel = rsel[integrated[r[rsel]]]
+            if rsel.size == 0:
+                continue
+            rows = self._as_slice(r[rsel])
+            entries = []
+            for pname, col_s, col_e in col_entries:
+                c = loc[col_s:col_e]
+                csel = numpy.flatnonzero(c >= 0)
+                if csel.size == 0:
+                    continue
+                cols_local = self._as_slice(c[csel])
+                # Cut: the block holds only part of the partial
+                cut = rsel.size < row_e - row_s or csel.size < col_e - col_s
+                # Slices when contiguous, else a fancy index
+                target = (
+                    (rows, cols_local)
+                    if isinstance(rows, slice) and isinstance(cols_local, slice)
+                    else numpy.ix_(numpy.atleast_1d(r[rsel]), numpy.atleast_1d(c[csel]))
+                )
+                entries.append(
+                    (pname, cut, (rsel.size, csel.size), numpy.ix_(rsel, csel), target)
+                )
+            if entries:
+                plan.append((pos_s, pos_e, fm, dot_body, entries))
+
+        # Center and translation plans on the local columns
+        center_plan = [
+            (sid, center_sid, reduced_pairs, tuple((local(a), local(b)) for a, b in full_pairs))
+            for sid, center_sid, reduced_pairs, full_pairs in self._center_plan
+        ]
+        translation_plan = [
+            (local(rows), local(cols_), pos, fm, body, translated)
+            for rows, cols_, pos, fm, body, translated in self._translation_plan
+        ]
+        return {
+            "cols": cols,
+            "m": int(cols.size),
+            "rows": numpy.flatnonzero(integrated),
+            "fill": fill,
+            "plan": plan,
+            "center_plan": center_plan,
+            "translation_plan": translation_plan,
+        }
+
+    def _arc_block(self, epoch, w_flat, tau=None) -> numpy.ndarray:
+        """
+        The block ``W`` of the arc being integrated at ``epoch``, from its
+        integrated rows (see :meth:`_arc_stm_context`): the other rows are
+        those it started the arc with, and the Gauss-Markov rows are moved on
+        by their transition over the time since the arc's start
+        (:meth:`_fill_analytic`).
+
+        That time is the arc's clock (see :meth:`propagate`), not ``epoch``
+        minus the arc's start: the integrator's epochs are rounded at the size
+        of an ephemeris second (about 1e-7 s), which the decay would turn into
+        noise in the derivatives that its error control resolves with ever
+        smaller steps.
+
+        Parameters
+        ----------
+        epoch : float
+            TDB seconds past J2000.
+        w_flat : numpy.ndarray
+            ``(rows * m,)``: the integrated rows, flattened.
+        tau : float, optional
+            The arc's clock at ``epoch``; needed when the block has
+            Gauss-Markov rows.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(m, m)``.
+        """
+        ctx = self._arc_stm
+        m, rows = ctx["m"], ctx["rows"]
+        # Rows not integrated keep their arc-start values
+        W = ctx["W_start"].copy()
+        W[rows] = numpy.asarray(w_flat, dtype=float).reshape(rows.size, m)
+        # Gauss-Markov rows from their decay
+        if ctx["fill"]:
+            self._fill_analytic(W, ctx["fill"], epoch, float(tau))
+        return W
+
+    def _arc_stm_derivative(self, epoch, y_state, full_state, w_flat) -> numpy.ndarray:
+        """
+        :math:`\\dot W = A W` on the integrated rows of the block of the arc
+        being integrated (see :meth:`_arc_stm_context`), flattened; the
+        counterpart of the dense STM derivative in :meth:`ode`.
+        """
+        ctx = self._arc_stm
+        m = ctx["m"]
+        # A on the block's columns
+        A = numpy.zeros((m, m))
+        for pos_s, pos_e, fm, dot_body, entries in ctx["plan"]:
+            position = y_state[pos_s:pos_e]
+            for pname, cut, shape, select, target in entries:
+                # A cut block asks for the active batch only
+                block = numpy.atleast_2d(
+                    fm._collect_partials(
+                        name=pname,
+                        position=position,
+                        current_state=full_state,
+                        epoch=epoch,
+                        body=dot_body,
+                        active_only=cut,
+                    )
+                )
+                # A partial without an active-batch form comes at full width
+                if block.shape != shape:
+                    block = block[select]
+                A[target] = block
+
+        # Integrated coordinates, as in ode
+        if self._center_plan:
+            B = self._center_columns(A, ctx["center_plan"])
+            for rows, cols, pos, fm, body, translated in ctx["translation_plan"]:
+                B[rows, cols] = fm._compute_total_acceleration_partial_by_translation(
+                    y_state[pos], full_state, epoch, body, translated
+                )
+            A = self._center_rows(B, True, ctx["center_plan"])
+        # Whole block, then A W on the integrated rows
+        W = self._arc_block(epoch, w_flat, self._arc_clock)
+        return (A[ctx["rows"]] @ W).ravel()
+
+    def _pin_arc_groups(self, layout, batch_models, arc_boundaries) -> dict | None:
+        """
+        ``layout`` with the groups active on each arc (``"arc_groups"``), or
+        ``None`` when some arc cannot be pinned to a single batch of every
+        model, which the factored form needs.
+        """
+        arc_groups = []
+        try:
+            for t_a, t_b in zip(arc_boundaries[:-1], arc_boundaries[1:]):
+                groups = []
+                for model, first, first_order in layout["models"]:
+                    # The model's batch over this arc
+                    k = model.pin_batch_window(t_a, t_b)
+                    # The arc straddles a batch boundary
+                    if k is None:
+                        return None
+                    groups.append(first + k)
+                    # First order: both nodes of the batch
+                    if first_order:
+                        groups.append(first + k + 1)
+                arc_groups.append(sorted(groups))
+        finally:
+            for model in batch_models:
+                model.clear_batch_window()
+        return {**layout, "arc_groups": arc_groups}
+
+    @staticmethod
+    def _group_positions(layout, active, n_core) -> dict:
+        """Local positions of each active group in an arc's block."""
+        positions, cursor = {}, n_core
+        for g in active:
+            size = layout["groups"][g].size
+            positions[g] = numpy.arange(cursor, cursor + size)
+            cursor += size
+        return positions
+
+    def _close_windows(self, layout, prev, active, exits) -> None:
+        """
+        Close the windows of the groups the last arc integrated and this one
+        does not: from the last arc's closing block, their gains
+        :math:`G = W_{CC}^{-1} W_{Cg}` and frozen blocks
+        :math:`F = W_{gg}`, appended to ``exits`` as ``(columns, G, F)``.
+        """
+        prev_active, _, W_close = prev
+        # Active on the last arc, not on this one
+        closing = [g for g in prev_active if g not in active]
+        if not closing:
+            return
+        nc = layout["core"].size
+        positions = self._group_positions(layout, prev_active, nc)
+        local = numpy.concatenate([positions[g] for g in closing])
+        # Gains G = W_CC^-1 W_Cg
+        G = numpy.linalg.solve(W_close[:nc, :nc], W_close[:nc, local])
+        cursor = 0
+        for g in closing:
+            size = layout["groups"][g].size
+            pos = positions[g]
+            # Columns, gains and frozen block F = W_gg
+            exits.append(
+                (
+                    layout["groups"][g],
+                    G[:, cursor : cursor + size],
+                    W_close[numpy.ix_(pos, pos)].copy(),
+                )
+            )
+            cursor += size
+
+    def _record_arc(
+        self, arcs, exits, ctx, active, t_start, W_start, arc_t, arc_y, t_close, y_close, clock
+    ) -> tuple:
+        """
+        Keep one integrated arc's blocks for the :attr:`structured_STM`: at
+        its start, its output epochs and its closing epoch, each completed
+        from its integrated rows (:meth:`_arc_block`). With ``clock`` the
+        integrated vectors end with the arc's clock.
+
+        Returns
+        -------
+        tuple
+            ``(active groups, columns, closing block)``, what the next arc
+            starts from.
+        """
+        n_red, m = self._n_red, ctx["m"]
+        out_t = numpy.array(arc_t, dtype=float)
+        arc_y = numpy.asarray(arc_y, dtype=float)
+
+        # The clock last, when there is one
+        def block(t, y):
+            if clock:
+                return self._arc_block(t, y[n_red:-1], y[-1])
+            return self._arc_block(t, y[n_red:])
+
+        # Blocks at the outputs, then at the close
+        out_W = numpy.empty((out_t.size, m, m))
+        for j, t in enumerate(out_t):
+            out_W[j] = block(t, arc_y[:, j])
+        W_close = block(t_close, numpy.asarray(y_close, dtype=float))
+        arcs.append(
+            {
+                "t_start": float(t_start),
+                "W_start": W_start,
+                "out_t": out_t,
+                "out_W": out_W,
+                "t_close": float(t_close),
+                "W_close": W_close,
+                "cols": ctx["cols"],
+                "exits_before": len(exits),
+            }
+        )
+        return active, ctx["cols"], W_close
+
+    def _assemble_structured_stm(self, layout, arcs, exits, W_right) -> dict:
+        """
+        The :attr:`structured_STM` record from the arcs and closed windows of
+        one propagation, in ascending time (see ``Trajectory`` for the layout).
+        """
+        n = self._n_full
+        nc = layout["core"].size
+        # Running totals of exit data, by windows closed
+        g_count, f_count, rows_count = [0], [0], [0]
+        for cols, G, F in exits:
+            g_count.append(g_count[-1] + cols.size)
+            f_count.append(f_count[-1] + cols.size * cols.size)
+            rows_count.append(rows_count[-1] + cols.size)
+
+        records = []
+        for arc in arcs:
+            times = [arc["t_start"], *arc["out_t"].tolist(), arc["t_close"]]
+            W = [arc["W_start"][None], arc["out_W"], arc["W_close"][None]]
+            n_out = arc["out_t"].size
+            # Start and close nodes, unless an output sits there
+            keep_start = n_out == 0 or arc["out_t"][0] != arc["t_start"]
+            keep_close = n_out == 0 or arc["out_t"][-1] != arc["t_close"]
+            first = 0 if keep_start else 1
+            last = len(times) if keep_close else len(times) - 1
+            times = numpy.asarray(times[first:last], dtype=float)
+            W = numpy.concatenate(W, axis=0)[first:last]
+            # Node of each output
+            out_nodes = numpy.arange(n_out) + (1 if keep_start else 0)
+            # Backward: nodes ascending in time
+            if self._backward:
+                times, W = times[::-1].copy(), W[::-1].copy()
+                out_nodes = (times.size - 1 - out_nodes)[::-1].copy()
+            e = arc["exits_before"]
+            records.append(
+                {
+                    "times": times,
+                    "W": W,
+                    "cols": arc["cols"],
+                    "G_done": g_count[e],
+                    "F_done": f_count[e],
+                    "n_identity": n - arc["cols"].size - rows_count[e],
+                    "n_out": n_out,
+                    "out_nodes": out_nodes,
+                }
+            )
+        # Arcs ascending in time too
+        if self._backward:
+            records.reverse()
+        # Output-index range of each arc
+        cursor = 0
+        for record in records:
+            record["out"] = (cursor, cursor + record.pop("n_out"))
+            cursor = record["out"][1]
+
+        epochs = numpy.concatenate(
+            [record["times"][record["out_nodes"]] for record in records]
+        ) if records else numpy.empty(0)
+        # Exit data in the order the windows closed
+        if exits:
+            G = numpy.concatenate([G for _, G, _ in exits], axis=1)
+            G_cols = numpy.concatenate([cols for cols, _, _ in exits])
+            # Frozen blocks as (row, column, value) entries
+            F_rows = numpy.concatenate([numpy.repeat(cols, cols.size) for cols, _, _ in exits])
+            F_cols = numpy.concatenate([numpy.tile(cols, cols.size) for cols, _, _ in exits])
+            F_vals = numpy.concatenate([F.ravel() for _, _, F in exits])
+        else:
+            G = numpy.zeros((nc, 0))
+            G_cols = F_rows = F_cols = numpy.zeros(0, dtype=int)
+            F_vals = numpy.zeros(0)
+        # Body and center rows, for the rebuild
+        centers = [
+            ((rows.start, rows.stop), (center.start, center.stop))
+            for entry in self._center_plan
+            for rows, center in entry[3]
+        ]
+        # Imported here: Trajectory is loaded after this module
+        from scarabaeus.environment.Trajectory import Trajectory
+
+        return {
+            "structured_stm": Trajectory.STRUCTURED_STM_VERSION,
+            "n": n,
+            "epochs": epochs,
+            "core": layout["core"],
+            "groups": [numpy.asarray(g, dtype=int) for g in layout["groups"]],
+            "G": G,
+            "G_cols": G_cols,
+            "F_rows": F_rows,
+            "F_cols": F_cols,
+            "F_vals": F_vals,
+            "arcs": records,
+            "W0": W_right,
+            "centers": centers,
+            "units": self._STM_units,
+            "frame": self.base_frame,
+        }
+
+    @staticmethod
+    def _carry_arc_block(W_prev, cols_prev, cols_next, n_full) -> numpy.ndarray:
+        """
+        The block the next arc starts from: the entries of the last arc's
+        closing block on the columns both arcs integrate, and the identity on
+        the groups whose window opens here (zero in the core rows before it).
+        """
+        m = cols_next.size
+        W = numpy.zeros((m, m))
+        # Position of each state in the last arc's block
+        pos_prev = numpy.full(n_full, -1, dtype=int)
+        pos_prev[cols_prev] = numpy.arange(cols_prev.size)
+        p = pos_prev[cols_next]
+        # Columns both arcs integrate carry on
+        kept = numpy.flatnonzero(p >= 0)
+        W[numpy.ix_(kept, kept)] = W_prev[numpy.ix_(p[kept], p[kept])]
+        # Groups opening here: identity
+        new = numpy.flatnonzero(p < 0)
+        W[new, new] = 1.0
+        return W
+
     def _sync_fm_spacecraft_mass_profile(self) -> None:
         """
         Share the primary body's mass history with every sub-model holding a
@@ -3046,7 +5320,8 @@ class Propagator:
         a constant, but wrong the moment a previous propagation has turned it
         into a polynomial, since the copy's profiles then cover the wrong span.
 
-        The profile lists are shared rather than copied, so later legs appending
+        The profile lists are shared rather than copied
+        (:meth:`~scarabaeus.Body.share_mass_history`), so later legs appending
         to the primary body stay visible to the sub-models: one spacecraft, one
         mass history.
         """
@@ -3067,24 +5342,34 @@ class Propagator:
                 if getattr(spacecraft, "spice_id", None) != primary_id:
                     continue
 
-                spacecraft._mass_profile = primary._mass_profile
-                spacecraft._mass_units = primary._mass_units
-                spacecraft._mass_profiles = primary._mass_profiles
-                spacecraft._mass_profiles_tspan = primary._mass_profiles_tspan
+                spacecraft.share_mass_history(primary)
 
     def _initialize_mass_profile(self):
         """
         Initialize or update the mass profile of the primary spacecraft.
 
         If the associated force model defines a maneuver (finite burn with
-        prescribed mass flow), integrate m(t) over the propagation timespan.
-        Otherwise, assume constant mass over [t0, tf] and fit a trivial profile.
+        prescribed mass flow), integrate m(t) over the propagation timespan and
+        fit the samples with a polynomial one degree higher than the mass flow
+        polynomial (a constant rate gives a linear mass profile, a cubic rate a
+        quartic one), so the fitted profile reproduces the integral exactly.
+        Otherwise, record the mass as a constant over [t0, tf]: a degree-0
+        profile that :meth:`~scarabaeus.Body.mass` returns without evaluating
+        it, at every step of the integrator.
 
         The constant is the mass the spacecraft has when this leg starts: the
-        previously stored profile is sampled at ``t0`` (clamped into the span it
-        was fitted over), so a coast leg following a burn carries the burn's
-        propellant consumption forward instead of resetting to the pre-burn mass.
+        stored mass history is sampled at ``t0`` as a burn leg samples it, so a
+        coast leg following a burn carries the burn's propellant consumption
+        forward instead of resetting to the pre-burn mass, and a leg
+        re-propagated from an earlier epoch starts from the mass held then. When
+        ``t0`` lies outside every stored span, the mass at the nearest stored
+        epoch is held.
+
+        A primary body without mass gets no profile: no force model on it can
+        need one.
         """
+        if self._primary_body.mass_profile is None:
+            return
 
         # Short-hands for times (raw ET, rep-independent)
         match self._tspan:
@@ -3125,8 +5410,9 @@ class Propagator:
 
             # Maneuver stores mass_flow coefficients highest degree first (the
             # constant rate is the last entry), the same ordering FiniteBurn
-            # evaluates thrust with. Reversing them turns a constant rate into
-            # the t^6 coefficient of an absolute-ET polynomial.
+            # evaluates thrust with and np.polyval expects, so they are used
+            # as stored. Reversing them would turn a constant rate into the t^6
+            # coefficient of an absolute-ET polynomial.
             mass_flow_coeffs = np.asarray(maneuver.mass_flow.values, dtype=float)
 
             def mass_dynamics(t, m):
@@ -3146,6 +5432,7 @@ class Propagator:
                 method=self._integrator,
                 rtol=self._rtol,
                 atol=self._atol,
+                max_step=self._solve_ivp_max_step,
                 dense_output=False,
             )
 
@@ -3154,49 +5441,113 @@ class Propagator:
                     f"Mass integration failed during maneuver-driven profile: {sol.message}"
                 )
 
+            # The mass is the integral of the mass flow, so it is one degree
+            # higher: a constant rate gives a linear mass, a cubic rate a
+            # quartic one. Capped by the number of samples available.
+            flow = np.atleast_1d(mass_flow_coeffs)
+            nonzero = np.flatnonzero(flow)
+            mass_flow_deg = (flow.size - 1 - nonzero[0]) if nonzero.size else 0
+            mass_deg = min(mass_flow_deg + 1, len(sol.t) - 1)
+
             # Fit/update spacecraft mass profile from integrated samples
             self._primary_body.fit_mass_profile_from_data(
                 t_array=sol.t,
                 m_array=sol.y[0],
                 domain=(t0, tf),
                 units=m0.units,
+                deg=mass_deg,
             )
             self._mass_profile = self._primary_body.mass_profile
             self._sync_fm_spacecraft_mass_profile()
 
         # Case 2: no maneuver -> constant mass profile over [t0, tf]
         else:
-            t_array_span = np.linspace(t0, tf, 60)
-
             # Get mass directly from stored profile to avoid range check
             mass_profile = self._primary_body.mass_profile
+            m_units = self._primary_body.mass_units
             if isinstance(mass_profile, ArrayWUnits):
                 # constant mass stored directly
                 m_val = float(np.asarray(mass_profile.values).ravel()[0])
-                m_units = mass_profile.units
             else:
-                # polynomial — sample it at THIS leg's start, clamped into the
-                # span the stored profile was fitted over. Reading the span's
-                # first sample instead would rewind the mass to what it was when
-                # the previous leg began, throwing away the propellant a
-                # preceding burn consumed.
-                t_span_prev = np.asarray(
-                    self._primary_body._mass_profiles_tspan[-1], dtype=float
-                ).ravel()
-                t_lo = float(min(t_span_prev[0], t_span_prev[-1]))
-                t_hi = float(max(t_span_prev[0], t_span_prev[-1]))
-                t_valid = float(np.clip(t0, t_lo, t_hi))
-                poly = self._primary_body._mass_profiles[-1]
-                m_val = float(poly(t_valid))
-                m_units = self._primary_body._mass_units
+                # polynomial — sample the stored history at THIS leg's start,
+                # as a burn leg does. Reading the last profile's first sample
+                # instead would rewind the mass to what it was when the previous
+                # leg began, throwing away the propellant a preceding burn
+                # consumed; reading the last profile when an earlier one covers
+                # t0 would start a re-propagated leg from a later mass.
+                try:
+                    m_val = float(
+                        np.asarray(self._primary_body.mass(t0).values).ravel()[0]
+                    )
+                except ValueError:
+                    # t0 lies outside every stored span (a gap between legs, or
+                    # before or after the whole history): hold the mass at the
+                    # stored epoch nearest to t0
+                    stored_ends = [
+                        (abs(t0 - t_end), poly, t_end)
+                        for span, poly in self._primary_body.mass_history
+                        for t_end in span
+                        if np.isfinite(t_end)
+                    ]
+                    if not stored_ends:
+                        # nothing on record to hold: the current profile
+                        # simply does not cover t0
+                        raise
+                    _, poly, t_near = min(stored_ends, key=lambda end: end[0])
+                    m_val = float(poly(t_near))
 
-            m_array = np.full_like(t_array_span, m_val, dtype=float)
-
-            self._primary_body.fit_mass_profile_from_data(
-                t_array=t_array_span,
-                m_array=m_array,
-                domain=(t0, tf),
+            # An exact constant rather than a polynomial fitted to constant
+            # samples: a fit in absolute TDB seconds leaves a slope of rounding
+            # error, which forces a polynomial evaluation at every step.
+            self._primary_body.set_mass_profile(
+                SCBPolynomial([m_val], domain=(t0, tf)),
                 units=m_units,
+                span=(t0, tf),
             )
             self._mass_profile = self._primary_body.mass_profile
             self._sync_fm_spacecraft_mass_profile()
+
+    # region Helpers
+    @staticmethod
+    def _components_in_units(components, units):
+        """
+        State components expressed in new units.
+
+        Parameters
+        ----------
+        components : list of tuple
+            ``(name, dim, estimation, dynamics, owner, value)`` with
+            :class:`~scarabaeus.ArrayWFrame` values.
+        units : callable
+            ``units(i, name)``: the units to express component ``i`` in, or
+            ``None`` to leave it as it is.
+
+        Returns
+        -------
+        list of tuple
+            The components, those in other units converted; the others are
+            the same objects.
+
+        Raises
+        ------
+        ParameterUnitsError
+            If a component's units cannot be converted to the ones asked.
+        """
+        out = list(components)
+        for i, (name, dim, est, dyn, owner, awf) in enumerate(components):
+            target = units(i, name)
+            if target is None or awf.quantity.units == target:
+                continue
+            try:
+                values = numpy.asarray(
+                    awf.quantity.convert_to(target).values, dtype=float
+                )
+            except ValueError as exc:
+                raise Propagator.ParameterUnitsError(
+                    f"'{name}' is given in {awf.quantity.units}, which cannot be "
+                    f"converted to {target}, the units it is read in."
+                ) from exc
+            out[i] = (name, dim, est, dyn, owner,
+                      ArrayWFrame(ArrayWUnits(values, target), awf.frame, origin=awf.origin))
+        return out
+    # endregion Helpers

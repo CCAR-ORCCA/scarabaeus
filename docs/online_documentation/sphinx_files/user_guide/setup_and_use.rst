@@ -116,10 +116,6 @@ Steps to add the ``scarabaeus/src`` folder path to the Python path for both macO
 
         source ~/.zshrc
 
-6. Close this terminal and connect to the **LASP VPN**.
-
-7. Make sure to add the ``db_config.json`` file to the config folder (It contains the DB Credentials - DB Name, HostName, URI, Port Number).
-
 **Steps for Windows**
 
 1. Press ``Win + R`` to open the Run dialog.

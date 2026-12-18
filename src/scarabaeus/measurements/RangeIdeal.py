@@ -9,7 +9,6 @@ from scarabaeus import (
     ArrayWFrame,
     EpochArray,
     Spacecraft,
-    Noise,
     Instrument,
     StateDefinition,
 )
@@ -145,6 +144,9 @@ class RangeIdeal(Measurement):
             observed_meas=obs_quantities_range,
         )
     """
+
+    # Units of the computed range and of the files the model writes
+    _MEAS_UNITS = km
 
     # -------------#
     # Constructor #
@@ -317,10 +319,8 @@ class RangeIdeal(Measurement):
 
             # Noise
             if noisy:
-                range_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0,
-                    sigma=self.sigma.values,
-                    units=self.sigma.units,
+                range_meas += ArrayWUnits(
+                    self._measurement_noise(range_meas.units), range_meas.units
                 )
 
             meas_list.append(range_meas)
@@ -368,13 +368,10 @@ class RangeIdeal(Measurement):
            Orbit Determination*. Elsevier Academic Press. ISBN
            978-0-12-683630-1, p. 161, eq. 4.2.6.
         """
-        range_val = relative_state[0:3].norm()
-        h_tilde = [
-            (relative_state[0] / range_val).values,
-            (relative_state[1] / range_val).values,
-            (relative_state[2] / range_val).values,
-        ]
-        return np.array(h_tilde)
+        # km and km/s (Measurement._relative_state): plain values, since the
+        # units arithmetic of each product costs more than the epoch's update
+        rel = np.asarray(relative_state.values, dtype=float).reshape(-1)
+        return rel[0:3] / np.linalg.norm(rel[0:3])
 
     # velocity
     def _compute_h_tilde_vel(self, relative_state: ArrayWUnits) -> list:
@@ -540,9 +537,10 @@ class RangeIdeal(Measurement):
                 elif "range_bias" in state_allowed and state_allowed["range_bias"][
                     2
                 ].match(component):
+                    # Per unit the bias is given in, the range in km
                     h_tilde.extend(
                         self._bias_partials(
-                            component, component_def[1], comp_body, epoch
+                            component, component_def[1], comp_body, epoch, km
                         )
                     )
 
@@ -556,7 +554,7 @@ class RangeIdeal(Measurement):
                     # Station location and orientation corrections chain the
                     # position partial through the station's own Jacobian.
                     h_tilde.extend(self._compute_h_tilde_station(
-                        component_def, epoch.times.values, frame,
+                        component_def, epoch.et, frame,
                         self._compute_h_tilde_pos(relative_state))[0])
 
                 elif self._electronic_delay_kind(component) is not None:

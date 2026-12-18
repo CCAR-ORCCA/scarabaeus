@@ -82,7 +82,9 @@ class DynamicalUtils:
     rotation and the relative-body offset memoized for the epoch of the RHS
     step in progress: the acceleration and every partial are evaluated at the
     same epoch, so each SPICE lookup happens once per step rather than per
-    call.
+    call. The propagator also pins there the exact time of the stage being
+    evaluated (:meth:`pin_stage_epoch`), which the body-fixed rotation is
+    taken at.
 
     All methods are static or class methods and work on raw NumPy arrays; no
     instantiation is required::
@@ -108,6 +110,12 @@ class DynamicalUtils:
     # (inputs, (C, D_r, D_v)) of the last untraced nadir evaluation with
     # derivatives; the arrays are read-only since every caller shares them.
     _nadir_memo: tuple = (None, None)
+
+    # (inputs, (C, D_r, D_v)) of the last untraced RTN evaluation, D_r and D_v
+    # None when it was asked without derivatives; read-only, as above. A
+    # frame-expressed model asks for the triad several times per RHS step (its
+    # acceleration and each of its partials), at the same state.
+    _rtn_memo: tuple = (None, None)
 
     ATTITUDE_MODES = ("CK", "nadirPointingSun", "inertialFixedAttitude")
     """``Spacecraft.attitudeMode`` values the surface-force models support.
@@ -153,17 +161,17 @@ class DynamicalUtils:
         """The spacecraft velocity is not in the propagated state.
 
         The ``nadirPointingSun`` attitude uses the heliocentric velocity to
-        fix the spacecraft Y axis, and the RTN triad uses the orbital angular
-        momentum, so the state must hold ``("velocity", spice_id)`` or a plain
-        ``"velocity"`` entry.
+        fix the spacecraft Y axis, and the RTN and CVN triads use the orbital
+        angular momentum, so the state must hold ``("velocity", spice_id)`` or
+        a plain ``"velocity"`` entry.
         """
 
     class DegenerateGeometryError(ValueError):
-        """The RTN triad is undefined for the given state.
+        """The RTN or CVN triad is undefined for the given state.
 
-        The along-track and cross-track directions follow the orbital angular
+        The cross-track (orbit normal) direction follows the orbital angular
         momentum :math:`\\mathbf{r}\\times\\mathbf{v}`, which vanishes for a
-        zero radius or a purely radial trajectory.
+        zero radius, a zero speed or a purely radial trajectory.
         """
 
     class InvalidFrameError(ValueError):
@@ -357,6 +365,11 @@ class DynamicalUtils:
         -------
         numpy.ndarray
             ``(3, 3)`` spacecraft-fixed to inertial DCM.
+
+        Raises
+        ------
+        SpiceManager.AttitudeLookupError
+            If SPICE cannot give the attitude at ``epoch``.
         """
         frame = frame if isinstance(frame, Frame) else J2000
         # get_attitude returns the inertial->body quaternion
@@ -393,7 +406,7 @@ class DynamicalUtils:
             vel = current_state["velocity"]
         else:
             raise cls.MissingVelocityError(
-                "The nadirPointingSun attitude or the RTN frame needs the "
+                "The nadirPointingSun attitude or the RTN or CVN frame needs the "
                 f"spacecraft velocity, but the state has no ('velocity', {sid}) "
                 "or 'velocity' entry."
             )
@@ -600,6 +613,21 @@ class DynamicalUtils:
         DegenerateGeometryError
             If the radius or the angular momentum vanishes.
         """
+        traced = isinstance(position, np.autograd_types) or isinstance(
+            velocity, np.autograd_types
+        )
+        if not traced:
+            key = (
+                np.asarray(position, dtype=float).tobytes(),
+                np.asarray(velocity, dtype=float).tobytes(),
+            )
+            memo_key, memo = cls._rtn_memo
+            if memo_key == key:
+                if not derivatives:
+                    return memo[0], None, None
+                if memo[1] is not None:
+                    return memo
+
         r_norm = np.sqrt(np.dot(position, position))
         h = cls.cross(position, velocity)
         h_norm = np.sqrt(np.dot(h, h))
@@ -616,6 +644,9 @@ class DynamicalUtils:
         dcm = np.stack([r_hat, t_hat, n_hat], axis=1)
 
         if not derivatives:
+            if not traced:
+                dcm.flags.writeable = False
+                cls._rtn_memo = (key, (dcm, None, None))
             return dcm, None, None
 
         # Derivatives are for the analytic partials: plain values only.
@@ -633,6 +664,102 @@ class DynamicalUtils:
         dN_dv = P_h @ cls.skew(r)
         dT_dv = -R_skew @ dN_dv
         D_v = np.stack([np.zeros((3, 3)), dT_dv, dN_dv])
+
+        if not traced:
+            for array in (dcm, D_r, D_v):
+                array.flags.writeable = False
+            cls._rtn_memo = (key, (dcm, D_r, D_v))
+        return dcm, D_r, D_v
+
+    @classmethod
+    def cvn(cls, position, velocity, derivatives: bool = False) -> tuple:
+        """
+        Co-normal / velocity / normal (CVN) to inertial rotation of an orbit
+        and, optionally, its derivatives.
+
+        The triad is the velocity-aligned one thrust directions are commonly
+        given in: Y along the velocity, Z along the orbit normal and X
+        completing the right-handed set. With the angular momentum
+        :math:`\\mathbf{h} = \\mathbf{r}\\times\\mathbf{v}`,
+
+        .. math::
+
+            \\hat{\\mathbf{V}} = \\frac{\\mathbf{v}}{\\lVert\\mathbf{v}\\rVert},\\quad
+            \\hat{\\mathbf{N}} = \\frac{\\mathbf{h}}{\\lVert\\mathbf{h}\\rVert},\\quad
+            \\hat{\\mathbf{C}} = \\hat{\\mathbf{V}}\\times\\hat{\\mathbf{N}},\\quad
+            C = \\left[\\hat{\\mathbf{C}}\\;\\hat{\\mathbf{V}}\\;\\hat{\\mathbf{N}}\\right]
+
+        The derivatives are returned per axis, as for :meth:`rtn`:
+
+        .. math::
+
+            \\frac{\\partial\\hat{\\mathbf{V}}}{\\partial\\mathbf{v}}
+                = \\frac{I - \\hat{\\mathbf{V}}\\hat{\\mathbf{V}}^T}
+                        {\\lVert\\mathbf{v}\\rVert},\\quad
+            \\frac{\\partial\\hat{\\mathbf{N}}}{\\partial\\mathbf{r}}
+                = -P_h[\\mathbf{v}]_\\times,\\quad
+            \\frac{\\partial\\hat{\\mathbf{N}}}{\\partial\\mathbf{v}}
+                = P_h[\\mathbf{r}]_\\times,\\quad
+            P_h = \\frac{I - \\hat{\\mathbf{N}}\\hat{\\mathbf{N}}^T}{\\lVert\\mathbf{h}\\rVert}
+
+        and :math:`d\\hat{\\mathbf{C}} = -[\\hat{\\mathbf{N}}]_\\times d\\hat{\\mathbf{V}}
+        + [\\hat{\\mathbf{V}}]_\\times d\\hat{\\mathbf{N}}`. The velocity axis does
+        not depend on the position, so ``D_r[1]`` is zero.
+
+        Parameters
+        ----------
+        position : numpy.ndarray or ArrayBox
+            ``(3,)`` position about the body the orbit is described about, km.
+        velocity : numpy.ndarray or ArrayBox
+            ``(3,)`` velocity about the same body, km/s.
+        derivatives : bool, optional
+            Also return the derivatives. Defaults to ``False``.
+
+        Returns
+        -------
+        tuple
+            ``(C, D_r, D_v)``: ``C`` is the ``(3, 3)`` CVN to inertial DCM,
+            traced when the inputs are; ``D_r`` and ``D_v`` are plain
+            ``(3, 3, 3)`` arrays, or ``None`` when ``derivatives`` is false.
+
+        Raises
+        ------
+        DegenerateGeometryError
+            If the speed or the angular momentum vanishes.
+        """
+        v_norm = np.sqrt(np.dot(velocity, velocity))
+        h = cls.cross(position, velocity)
+        h_norm = np.sqrt(np.dot(h, h))
+        if v_norm == 0.0 or h_norm == 0.0:
+            raise cls.DegenerateGeometryError(
+                "the CVN triad is undefined for a state with zero speed or "
+                "zero angular momentum (a purely radial trajectory has no "
+                "orbit normal)."
+            )
+        v_hat = velocity / v_norm
+        n_hat = h / h_norm
+        c_hat = cls.cross(v_hat, n_hat)
+        # Stacked, not assigned into, so a traced state stays traced.
+        dcm = np.stack([c_hat, v_hat, n_hat], axis=1)
+
+        if not derivatives:
+            return dcm, None, None
+
+        # Derivatives are for the analytic partials: plain values only.
+        r, v = cls._raw(position), cls._raw(velocity)
+        V, N = cls._raw(v_hat), cls._raw(n_hat)
+        eye = np.eye(3)
+        P_h = (eye - np.outer(N, N)) / cls._raw(h_norm)
+        V_skew, N_skew = cls.skew(V), cls.skew(N)
+
+        dN_dr = -P_h @ cls.skew(v)
+        dC_dr = V_skew @ dN_dr
+        D_r = np.stack([dC_dr, np.zeros((3, 3)), dN_dr])
+
+        dV_dv = (eye - np.outer(V, V)) / cls._raw(v_norm)
+        dN_dv = P_h @ cls.skew(r)
+        dC_dv = -N_skew @ dV_dv + V_skew @ dN_dv
+        D_v = np.stack([dC_dv, dV_dv, dN_dv])
         return dcm, D_r, D_v
 
     @staticmethod
@@ -647,8 +774,8 @@ class DynamicalUtils:
             ``(3,)`` vector, or ``(..., 3)`` stack of vectors, in the
             spacecraft frame.
         D : numpy.ndarray
-            ``(3, 3, 3)`` axis derivatives from :meth:`nadirPointingSun` or
-            :meth:`rtn`.
+            ``(3, 3, 3)`` axis derivatives from :meth:`nadirPointingSun`,
+            :meth:`rtn` or :meth:`cvn`.
 
         Returns
         -------
@@ -656,6 +783,32 @@ class DynamicalUtils:
             ``(3, 3)`` Jacobian, or ``(..., 3, 3)`` for a stack.
         """
         return np.einsum("...j,jab->...ab", vectors_b, D)
+
+    @staticmethod
+    def inertial_vector_jacobian(vectors: np.ndarray, D: np.ndarray) -> np.ndarray:
+        """
+        Jacobian of inertial vectors resolved on the spacecraft axes,
+        :math:`\\partial(C^T\\mathbf{w})/\\partial\\mathbf{q}`.
+
+        Component :math:`j` of :math:`C^T\\mathbf{w}` is
+        :math:`\\mathbf{c}_j\\cdot\\mathbf{w}`, so row :math:`j` of the
+        Jacobian is :math:`\\mathbf{w}^T D[j]`, for a fixed :math:`\\mathbf{w}`.
+
+        Parameters
+        ----------
+        vectors : numpy.ndarray
+            ``(3,)`` vector, or ``(..., 3)`` stack of vectors, in the inertial
+            frame.
+        D : numpy.ndarray
+            ``(3, 3, 3)`` axis derivatives from :meth:`nadirPointingSun`,
+            :meth:`rtn` or :meth:`cvn`.
+
+        Returns
+        -------
+        numpy.ndarray
+            ``(3, 3)`` Jacobian, or ``(..., 3, 3)`` for a stack.
+        """
+        return np.einsum("...a,jab->...jb", vectors, D)
 
     # endregion Attitude Methods #
     # -------------------------#
@@ -813,9 +966,55 @@ class DynamicalUtils:
         return r - offset[:3], v - offset[3:6]
 
     @classmethod
+    def pin_stage_epoch(cls, model, epoch, offset) -> None:
+        """
+        Pin the exact time of the integration stage evaluated at ``epoch``,
+        for the body-fixed rotation of ``model``.
+
+        An integrator holds its stage times as ephemeris seconds, rounded at
+        about 1e-7 s at current epochs. The propagator integrates the time
+        since the start of the arc, exact to the size of the arc, and before
+        it evaluates the dynamics at ``epoch`` it passes how far the stage's
+        exact time lies from it; :meth:`body_fixed_rotation` is then taken at
+        ``epoch + offset``. A model without a ``_frame_memo`` is left alone.
+
+        Parameters
+        ----------
+        model : DynamicModel
+            Frame-expressed acceleration.
+        epoch : float or None
+            The epoch the dynamics are evaluated at next, in ephemeris seconds
+            (TDB). ``None`` clears the pin.
+        offset : float
+            The stage's exact time minus ``epoch``, in seconds.
+        """
+        memo = getattr(model, "_frame_memo", None)
+        if memo is None:
+            return
+        if epoch is None:
+            memo.pop("stage", None)
+        else:
+            memo["stage"] = (epoch, float(offset))
+
+    @classmethod
     def body_fixed_rotation(cls, model, epoch) -> np.ndarray:
         """
         Body-fixed to propagation-frame rotation :math:`R_{bf\\to rf}(t)`.
+
+        SPICE gives the rotation at the epoch it is handed, exactly, but an
+        integration stage's epoch is its exact time rounded at about 1e-7 s.
+        Across an attitude slew that moves the rotation by the slew rate
+        times the rounding, about 3e-9 rad at 90 deg per minute, differently
+        at every stage. The columns of the STM that the components feed
+        (``a_pfogm`` for one) read the rotation itself, so the integrator's
+        error control sees that noise and shortens its steps to milliseconds
+        for as long as the slew lasts. When the propagator has pinned the
+        stage's exact time for ``epoch`` (:meth:`pin_stage_epoch`), the
+        rotation is taken there instead: along the line from ``epoch`` to the
+        next epoch a float can hold on the side of the exact time, at both of
+        which SPICE is exact. Over that fraction of a microsecond the line
+        departs from the rotation by the square of the angle it turns through,
+        about 1e-17.
 
         Parameters
         ----------
@@ -842,17 +1041,22 @@ class DynamicalUtils:
             )
 
         memo = getattr(model, "_frame_memo", None)
+        stage = memo.get("stage") if memo is not None else None
+        # The stage's exact time minus epoch, when one is pinned for epoch
+        offset = stage[1] if stage is not None and stage[0] == epoch else 0.0
         hit = memo.get("rotation") if memo is not None else None
-        if hit is None or hit[0] != epoch:
-            hit = (
-                epoch,
-                SpiceManager.get_xfrm(
-                    model.body_fixed_frame, cls.frame_name(model.ref_frame), epoch
-                ),
-            )
+        if hit is None or hit[0] != epoch or hit[1] != offset:
+            frames = (model.body_fixed_frame, cls.frame_name(model.ref_frame))
+            rotation = SpiceManager.get_xfrm(*frames, epoch)
+            if offset != 0.0:
+                neighbour = np.nextafter(epoch, np.inf if offset > 0.0 else -np.inf)
+                rotation = rotation + (
+                    SpiceManager.get_xfrm(*frames, neighbour) - rotation
+                ) * (offset / (neighbour - epoch))
+            hit = (epoch, offset, rotation)
             if memo is not None:
                 memo["rotation"] = hit
-        return hit[1]
+        return hit[2]
 
     @classmethod
     def rtn_triad(

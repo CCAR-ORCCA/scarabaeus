@@ -11,6 +11,7 @@ from scarabaeus import (
     Propagator,
     SolutionOD,
 )
+from scarabaeus.utils.Verbosity import Verbosity
 from scarabaeus.utils.CustomCallable import CustomCallable
 from scarabaeus.utils.Utils import Utils
 
@@ -211,7 +212,7 @@ class CustomFilter(FilterOD):
         traj_name: Optional[str] = None,
         traj_dir: Optional[str] = None,
         overwrite_traj: bool = True,
-        verbose: bool = True,
+        verbose: int | bool | None = None,
     ):
         super().__init__(
             propagator,
@@ -247,13 +248,9 @@ class CustomFilter(FilterOD):
 
         self._recorded: dict = {}
 
-        print("")
-        print("=" * 80)
-        print("Initializing Custom Filter")
-        print(f"Estimator: {getattr(estimator, '__name__', type(estimator).__name__)}")
-        if self.process_noise is not None:
-            print(f"Process Noise Model: {self._process_noise_description()}")
-        print("=" * 80)
+        if Verbosity.resolve(verbose) >= Verbosity.SUMMARY:
+            estimator_name = getattr(estimator, "__name__", type(estimator).__name__)
+            print(self._setup_summary(f"estimator {estimator_name}"))
 
     # ----------------------#
     # region    Toolkit    #
@@ -466,7 +463,8 @@ class CustomFilter(FilterOD):
         propagator = self._propagator_for(initial_state, epochs)
         propagator.propagate(display_progress=False)
 
-        return np.asarray(propagator.ys, dtype=float)[:, : self.n]
+        # The states only: ys would add the STM history
+        return np.asarray(propagator.state.quantity.values, dtype=float)[:, : self.n]
 
     def predict_measurements(self, initial_state, epochs=None) -> dict:
         """
@@ -498,8 +496,9 @@ class CustomFilter(FilterOD):
 
         from scarabaeus import Trajectory
 
-        trajectory = Trajectory(state_array=propagator.propagated_state_array)
         target = self.propagator.primary_body
+        states = propagator.propagated_state_array
+        trajectory = Trajectory(state_array=states, body=Trajectory._propagated_body(states, target))
         span = epochs if epochs is not None else propagator.tspan
 
         computed = {}
@@ -565,12 +564,39 @@ class CustomFilter(FilterOD):
             state=StateDefinition.from_components(components),
         )
 
+        reference_propagator = self.propagator
+        tspan = epochs if epochs is not None else reference_propagator.tspan
+
+        # n_densifier only resamples the grid DOP853 picks for a (t0, tf) span.
+        # Elsewhere it does not apply, and naming it would make the Propagator
+        # raise, so it is carried over only where it takes effect.
+        densified = (
+            isinstance(tspan, tuple) and reference_propagator.integrator == "DOP853"
+        )
+
         return Propagator(
-            primary_body=self.propagator.primary_body,
+            primary_body=reference_propagator.primary_body,
             state_vector=state_vector,
-            tspan=epochs if epochs is not None else self.propagator.tspan,
-            force_models=self.propagator.force_models,
+            tspan=tspan,
+            force_models=reference_propagator.force_models,
+            # Integrated exactly as the reference is: same frame, tolerances,
+            # integrator, output grid, mass flow, direction and stop event. The
+            # original-frame conversion is left off, since predict() and
+            # predict_measurements() read only the base-frame solution.
+            base_frame=reference_propagator.base_frame,
+            atol=reference_propagator.atol,
+            rtol=reference_propagator.rtol,
+            max_step=reference_propagator.max_step,
+            integrator=reference_propagator.integrator,
+            n_densifier=reference_propagator.n_densifier if densified else None,
+            look_event=reference_propagator.look_event,
+            mass_is_variable=reference_propagator.mass_is_variable,
+            backward=reference_propagator.backward,
             propagate_STM=False,
+            # Integrated in the reference propagator's coordinates: dropping its
+            # centers would integrate a relative orbit about the origin instead,
+            # at the precision the centers exist to recover.
+            integration_centers=reference_propagator.integration_centers,
             # The force models are shared, not copied: an initialized model holds
             # a Rust ephemeris cache that cannot be deep-copied. They are re-bound
             # to this state, so the reference propagator must be re-initialised
@@ -752,10 +778,7 @@ class CustomFilter(FilterOD):
 
         if printOutput:
             trace = float(np.trace(self.covariance_history[-1]))
-            print(
-                f"Custom estimator finished over {len(self.timeline)} epochs "
-                f"| final tr(P) = {trace:.6e}"
-            )
+            print(f"  estimator done over {len(self.timeline)} epochs, final tr(P) = {trace:.4e}")
 
         return SolutionOD(self)
 
@@ -789,7 +812,8 @@ class CustomFilter(FilterOD):
         self._store_result(result)
 
         if printOutput:
-            print(f"Custom smoother finished over {len(self.timeline)} epochs")
+            Verbosity.heading("CustomFilter: backward smoothing")
+            print(f"  smoother done over {len(self.timeline)} epochs")
 
         return SolutionOD(self)
 

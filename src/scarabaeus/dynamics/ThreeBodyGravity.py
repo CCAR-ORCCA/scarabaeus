@@ -70,6 +70,28 @@ class ThreeBodyGravity(DynamicModel):
     scarabaeus.PointMassGravity : Single-body Newtonian gravity.
     scarabaeus.ForceModelTranslation : Aggregator that instantiates this model.
 
+    Notes
+    -----
+    The second term, the indirect term, is the point mass's pull on the
+    origin, which the propagation frame rides with. It is applied for the
+    bodies read from the ephemeris only. A propagated body is moved by its own
+    force models, which hold no pull of the body on itself and so leave the
+    origin's reaction to it out of its motion; subtracting that reaction from
+    the other bodies alone would give their motion relative to it a spurious
+    :math:`-\\mu_i \\mathbf{r}_{\\mathrm{origin} \\to i} / \\|\\mathbf{r}_{\\mathrm{origin} \\to i}\\|^3`.
+    A propagated body therefore contributes the direct term alone.
+
+    When the origin is a system barycentre (see
+    :attr:`~scarabaeus.CelestialBody.is_barycenter`), the bodies of that
+    system contribute the direct term alone as well. The forces inside a
+    system cancel in the motion of its centre of mass, so these bodies do not
+    accelerate the origin. Subtracting their pull at the barycentre point is
+    wrong by :math:`\\mu_i / d_i^2`, with :math:`d_i` the distance of body
+    :math:`i` from the barycentre: 16.7 m/s^2 for the Earth about the
+    Earth-Moon barycentre. Every other body still has its pull on the origin
+    taken at the barycentre point. Membership is decided by
+    :meth:`~scarabaeus.CelestialBody.system_holds`.
+
     References
     ----------
     .. [1] Vallado, D. A. *Fundamentals of Astrodynamics and Applications*, 4th Ed.,
@@ -126,6 +148,24 @@ class ThreeBodyGravity(DynamicModel):
             for pm in self._spice_bodies
             if pm.spice_id != origin.spice_id
         ]
+        # Cached bodies of the system whose barycentre is the origin, by index:
+        # they do not accelerate the origin, so they have no indirect term (see
+        # the class notes). Such a body can sit at the barycentre itself
+        # (Mercury about its barycentre in DE440), so the term is not formed
+        # for it at all. The others are selected by a slice when there are
+        # none, the usual case, which takes a view instead of a copy.
+        self._cached_held = frozenset(
+            index
+            for index, (_, sid, _) in enumerate(self._cached_bodies)
+            if isinstance(origin, CelestialBody) and origin.system_holds(sid)
+        )
+        self._cached_indirect_idx = (
+            np.array([
+                index for index in range(len(self._cached_bodies))
+                if index not in self._cached_held
+            ], dtype=int)
+            if self._cached_held else slice(None)
+        )
         if self._cached_bodies:
             self._ephemeris = self._cache_ephemerides()
         else:
@@ -330,7 +370,7 @@ class ThreeBodyGravity(DynamicModel):
             ``("gm", spice_id)`` state entries.
         """
         # contributions from propagated bodies
-        a = self._propagated_bodies_acceleration(position, current_state)
+        a = self._propagated_bodies_acceleration(position, current_state, body)
 
         # contributions from spice bodies
         if self._ephemeris is not None:
@@ -343,11 +383,15 @@ class ThreeBodyGravity(DynamicModel):
         self,
         position     : np.ndarray,
         current_state: dict,
+        body         : CelestialBody = None,
     ) -> np.ndarray:
         """ Third-body acceleration from the bodies propagated in the state.
 
             Pure Python, so autograd can trace it with respect to ``position``
-            and the GMs.
+            and the GMs. The body-to-third-body vector carries the position
+            residuals of ``body`` and of the third body when they are
+            integrated relative to another body (see
+            :meth:`~scarabaeus.DynamicModel._relative_position`).
         """
         a = np.zeros(3, dtype = float)
 
@@ -356,10 +400,10 @@ class ThreeBodyGravity(DynamicModel):
 
             gm = self._scalar_from_state(current_state.get(gm_key, gm_def))
 
-            origin2pm      = np.array(current_state[pos_key])
-            origin2pm_norm = np.linalg.norm(origin2pm)
-
-            body2pm      = -position + origin2pm
+            origin2pm    = np.array(current_state[pos_key])
+            body2pm      = -self._relative_position(
+                position, body, origin2pm, pm_id, current_state
+            )
             body2pm_norm = np.linalg.norm(body2pm)
 
             # A propagated body does not exert third-body gravity on itself:
@@ -368,7 +412,8 @@ class ThreeBodyGravity(DynamicModel):
             if body2pm_norm == 0.0:
                 continue
 
-            a = a + gm * (-(origin2pm / origin2pm_norm**3) + (body2pm / body2pm_norm**3))
+            # No indirect term: see the class notes
+            a = a + gm * body2pm / body2pm_norm**3
 
         return a
 
@@ -387,10 +432,17 @@ class ThreeBodyGravity(DynamicModel):
         body2pm   = origin2pm - position
         gms       = self._cached_bodies_gms(current_state)
 
-        origin2pm_norm3 = np.sum(origin2pm**2, axis=1, keepdims=True)**1.5
-        body2pm_norm3   = np.sum(body2pm**2,   axis=1, keepdims=True)**1.5
+        body2pm_norm3 = np.sum(body2pm**2, axis=1, keepdims=True)**1.5
 
-        return gms @ (body2pm / body2pm_norm3 - origin2pm / origin2pm_norm3)
+        # Indirect term, for the bodies outside the origin barycentre's
+        # system: every body when the origin is not a barycentre
+        outside = self._cached_indirect_idx
+        origin2out = origin2pm[outside]
+        origin2out_norm3 = np.sum(origin2out**2, axis=1, keepdims=True)**1.5
+        return (
+            gms @ (body2pm / body2pm_norm3)
+            - gms[outside] @ (origin2out / origin2out_norm3)
+        )
 
     def _compute_partial_by_position(
         self,
@@ -404,18 +456,64 @@ class ThreeBodyGravity(DynamicModel):
             Uses propagated third-body positions when available; otherwise the
             ephemeris cache.
         """
+        return self._compute_partial_by_translation(
+            position, current_state, epoch, body, ()
+        )
+
+    def _compute_partial_by_translation(
+        self,
+        position     : np.ndarray,
+        current_state: dict,
+        epoch        : float,
+        body         : CelestialBody,
+        translated,
+    ) -> np.ndarray:
+        """ Compute the change of a_3b when a set of propagated bodies moves as one.
+
+            Parameters
+            ----------
+            position : np.ndarray
+                3-element position vector [km] of the accelerated body wrt origin.
+            current_state : dict
+                Current full-state representation from the integrator.
+            epoch : float
+                Current epoch [TDB seconds].
+            body : CelestialBody
+                The accelerated body.
+            translated : collection of int
+                SPICE IDs of the propagated bodies translated together, the
+                accelerated body among them.
+
+            Returns
+            -------
+            np.ndarray
+                (3, 3) sum of the partials with respect to the positions of the
+                bodies in ``translated`` [1/s^2].
+
+            Notes
+            -----
+            A propagated point mass pulls through the body-to-point-mass vector
+            alone, so one that moves along contributes exactly zero, where the
+            difference of the two position partials would reach zero only to
+            rounding. Every other point mass contributes its gravity gradient.
+            With ``translated`` empty this is :meth:`_compute_partial_by_position`.
+        """
         from scarabaeus import Utils
         partial_a_by_pos = np.zeros((3, 3), dtype=float)
         I = np.eye(3)
 
         ## propagated bodies
         for _, pm_id, gm_def in self._prop_bodies:
+            if pm_id in translated:
+                continue
             gm_key = ('gm', pm_id)
             gm     = current_state.get(gm_key, gm_def)
             gm     = float(gm.values if hasattr(gm, 'values') else gm)
 
             origin2pm = np.array(current_state[('position', pm_id)])
-            body2pm   = -position + origin2pm
+            body2pm   = -self._relative_position(
+                position, body, origin2pm, pm_id, current_state
+            )
             r_norm    = Utils.norm3D(body2pm)
 
             if r_norm == 0.0:
@@ -465,17 +563,16 @@ class ThreeBodyGravity(DynamicModel):
         gm     = float(gm.values if hasattr(gm, 'values') else gm)
 
         origin2pm = np.array(current_state[('position', pm_id)])
-        r0        = origin2pm
-        r         = origin2pm - position  # body2pm
+        r         = -self._relative_position(
+            position, body, origin2pm, pm_id, current_state
+        )  # body2pm
 
-        r0n = Utils.norm3D(r0)
-        rn  = Utils.norm3D(r)
-        if r0n == 0.0 or rn == 0.0:
+        rn = Utils.norm3D(r)
+        if rn == 0.0:
             return np.zeros((3, 3), dtype=float)
-        
-        J = lambda u, un: np.eye(3) / un**3 - 3.0 * np.outer(u, u) / un**5
 
-        return gm * (-J(r0, r0n) + J(r, rn))
+        # no indirect term for a propagated body (see the class notes)
+        return gm * (np.eye(3) / rn**3 - 3.0 * np.outer(r, r) / rn**5)
 
     def _compute_partial_by_gm(
         self,
@@ -490,7 +587,8 @@ class ThreeBodyGravity(DynamicModel):
             The origin-to-body position comes from the state for a propagated
             body, otherwise from the ephemeris cache. The acceleration is linear
             in each GM, so the partial does not depend on a GM value. Zero for a
-            body that is not a point mass of this model.
+            body that does not attract under this model, and for a propagated
+            body's own GM on itself (the self term is skipped).
 
             Parameters
             ----------
@@ -517,14 +615,28 @@ class ThreeBodyGravity(DynamicModel):
         cached_idx = next((i for i, (n, _, _) in enumerate(self._cached_bodies) if n == name_uc), None)
         if prop_id is not None:
             origin2pm = np.array(current_state[('position', prop_id)])
+            body2pm   = -self._relative_position(
+                position, body, origin2pm, prop_id, current_state
+            )
+            body2pm_norm = Utils.norm3D(body2pm)
+            # The self term, which compute_acceleration skips
+            if body2pm_norm == 0.0:
+                return np.zeros((3, 1), dtype=float)
+            # no indirect term for a propagated body (see the class notes)
+            partial = body2pm / body2pm_norm**3
         elif cached_idx is not None:
             origin2pm = self._cached_bodies_positions(epoch)[cached_idx]
+            body2pm   = -position + origin2pm
+            partial   = body2pm / Utils.norm3D(body2pm)**3
+            # indirect term, unless the body is of the origin barycentre's system
+            if cached_idx not in self._cached_held:
+                partial = partial - origin2pm / Utils.norm3D(origin2pm)**3
         else:
             return np.zeros((3, 1), dtype=float)
 
-        origin2pm_norm = Utils.norm3D(origin2pm)
-        body2pm        = -position + origin2pm
-        body2pm_norm   = Utils.norm3D(body2pm)
-
-        partial = -(origin2pm / origin2pm_norm**3) + (body2pm / body2pm_norm**3)
         return partial.reshape(3, 1)
+
+# Warnings are looked up by name on their module when they are passed between
+# processes (pytest-xdist does this), so the nested warning classes are exposed
+# here too.
+NoChebyCoeffsWarning = ThreeBodyGravity.NoChebyCoeffsWarning

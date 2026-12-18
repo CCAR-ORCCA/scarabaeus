@@ -12,7 +12,6 @@ from scarabaeus import (
     Spacecraft,
     Instrument,
     GroundStation,
-    Noise,
     StateDefinition,
 )
 
@@ -72,6 +71,9 @@ class DiffOneWayRangeIdeal(Measurement):
     --------
     scarabaeus.Measurement : Abstract base class for all measurement models.
     """
+
+    # Units of the computed DOR and of the files the model writes
+    _MEAS_UNITS = sec
 
     # -------------#
     # Constructor #
@@ -240,8 +242,8 @@ class DiffOneWayRangeIdeal(Measurement):
 
             # Add noise to ideal DOR
             if noisy:
-                DOR_meas += Noise().generate_AWGN_with_units(
-                    mu=0.0, sigma=self.sigma.values, units=self.sigma.units
+                DOR_meas += ArrayWUnits(
+                    self._measurement_noise(DOR_meas.units), DOR_meas.units
                 )
             meas_list.append(DOR_meas)  # list of AWU measurements
 
@@ -586,12 +588,13 @@ class DiffOneWayRangeIdeal(Measurement):
 
                 elif state_allowed["dor_bias"][2].match(component):
                     # The bias is a range on the first leg, so each slot
-                    # carries -1/c rather than 1.
+                    # carries -1/c per km rather than 1, times the km in one
+                    # unit the bias is given in.
                     per_km = float(np.ravel(self._compute_h_tilde_dor_bias())[0])
                     h_tilde.extend(
                         per_km * np.asarray(
                             self._bias_partials(
-                                component, component_def[1], comp_body, epoch
+                                component, component_def[1], comp_body, epoch, km
                             )
                         )
                     )
@@ -607,10 +610,10 @@ class DiffOneWayRangeIdeal(Measurement):
                         relative_state_1, relative_state_2)
                     h_tilde.extend(
                         self._compute_h_tilde_station(
-                            component_def, epoch.times.values, frame,
+                            component_def, epoch.et, frame,
                             leg_1, station=self.instrument)[0]
                         + self._compute_h_tilde_station(
-                            component_def, epoch.times.values, frame,
+                            component_def, epoch.et, frame,
                             leg_2, station=self.station)[0])
 
                 else:  # If the component is not above, we add zeros by default.

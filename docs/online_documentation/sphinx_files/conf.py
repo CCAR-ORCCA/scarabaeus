@@ -85,6 +85,8 @@ nbsphinx_thumbnails = {
         '_images/_collections_tutorials_advanced_IdealMSR_BatchOD_34_1.png',
     '_collections/tutorials/advanced_IdealMSR_SequentialOD':
         '_images/_collections_tutorials_advanced_IdealMSR_SequentialOD_10_0.png',
+    '_collections/tutorials/advanced_IdealMSR_MultiArcOD':
+        '_images/_collections_tutorials_advanced_IdealMSR_MultiArcOD_22_0.png',
     '_collections/tutorials/advanced_RealMSR_MediaCorrections':
         '_images/_collections_tutorials_advanced_RealMSR_MediaCorrections_9_0.png',
     '_collections/tutorials/advanced_RealMSR_OSIRIS_REx_OD':

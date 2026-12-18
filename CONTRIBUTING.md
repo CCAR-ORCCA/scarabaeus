@@ -9,12 +9,13 @@ report issues, and get support.
 
 Open a GitHub Issue and include:
 
-- A short, descriptive title
-- Steps to reproduce the problem (minimal working example preferred)
-- Expected vs. actual behaviour
-- Scarabaeus version, Python version, and OS
+- A short, descriptive title.
+- Steps to reproduce the problem (minimal working example preferred).
+- Expected vs. actual behaviour.
+- Scarabaeus version, Python version, and OS.
 
-For security vulnerabilities, please contact the maintainers directly rather than filing a public issue.
+For security vulnerabilities, please contact the maintainers directly rather than filing a
+public issue.
 
 ## Requesting Features
 
@@ -22,26 +23,47 @@ Feature requests are also tracked via GitHub Issues. Describe the use case and w
 existing functionality does not cover it.
 
 ## Contributing Code
-### Branch naming
+
+### 1. Set up a development environment
+
+Follow the [Developer Installation](docs/online_documentation/sphinx_files/user_guide/install.rst)
+instructions (clone → venv → IPOPT library → `pip install -e ".[ipopt]" --group dev` → `maturin develop` → `pre-commit install`).
+
+For a complete guide see [DEVELOPMENT.md](DEVELOPMENT.md).
+
+### 2. Branch naming
 
 Branch from `main` and use descriptive names, e.g. `feature/add-xyz`, `fix/filter-bug`.
 
-### Code style
+### 3. Code style
 
 - Follow the [style guide](docs/online_documentation/sphinx_files/development/contributing/style_guide.rst).
 - Document all public classes and methods using **NumPy-style docstrings**.
-- Ensure pre-commit hooks are applied.
+- Do not commit Jupyter notebook outputs (`nbstripout` pre-commit hook enforces this).
 
-### Tests
+### 4. Tests
 
-Add or update tests in `tests/` for any new or changed behaviour. See [Writing SCB Tests](https://ccar-orcca.github.io/scarabaeus-docs/development/contributing/testing_in_scb.html#adding-to-the-testing-suite) for more. All tests must pass before a pull request will be merged.
+Add or update tests in `tests/` for any changed behaviour:
 
-### Submit a pull request
+```bash
+pytest tests/python_tests/unit_testing/       # fast, isolated
+pytest tests/python_tests/integration_testing/ # end-to-end scenarios
+```
+
+All tests must pass before a pull request will be merged.
+
+### 5. Submit a pull request
 
 - Open a PR from your fork against the `main` branch.
 - Write a clear description of what changed and why.
 - Reference any related Issues (e.g. `Closes #42`).
 - A maintainer will review and may request changes before merging.
+
+## Seeking Support
+
+- **Documentation**: [online docs](https://ccar-orcca.github.io/scarabaeus-docs/)
+- **Tutorials**: the `tutorials/` directory in this repository
+- **Questions**: open a GitHub Issue with the `question` label
 
 ## Code of Conduct
 

@@ -8,6 +8,7 @@ import emcee
 from scarabaeus import FilterOD, SolutionOD, MonteCarloSamples
 import scarabaeus.utils.NumpyWrapper as np
 from scarabaeus.utils.Utils import Utils
+from scarabaeus.utils.Verbosity import Verbosity
 
 
 # --------------------#
@@ -105,8 +106,10 @@ class MCMC(FilterOD):
     filter_obj : FilterOD or SolutionOD
         A filter fitted to convergence with :meth:`FilterOD.fit`, or the
         solution it returned. It is copied, not modified.
-    verbose : bool, optional
-        Print the initialization banner. Defaults to ``True``.
+    verbose : int, bool or None, optional
+        Verbosity of the construction, as in :class:`~scarabaeus.Verbosity`:
+        0 prints nothing, 1 and 2 one line. Defaults to ``None``, the library
+        default.
     walkers_per_dimension : int, optional
         Walkers per estimated state when :meth:`sample` is not given
         ``n_walkers``. The stretch move needs more than twice the dimension;
@@ -213,6 +216,9 @@ class MCMC(FilterOD):
         "_smoothed_state_deviation",
         "smoothed_covariance",
         "_smoothed_covariance",
+        "smoothed_covariance_consider",
+        "_smoothed_covariance_consider",
+        "_smoother_steps",
         "postfit_residuals_smooth",
         "postfit_epochs_smooth",
         "kalman_gains",
@@ -223,6 +229,12 @@ class MCMC(FilterOD):
         "_innovations",
         "particles",
         "weights",
+        # The source's stochastic batches: the MCMC histories hold the full state
+        "_stochastic",
+        "_smoother_initial",
+        "covariance_states",
+        "covariance_fill",
+        "smoothed_covariance_fill",
     )
 
     # ---------------#
@@ -245,9 +257,6 @@ class MCMC(FilterOD):
 
     class ConsiderPartitionError(ValueError):
         """A state is estimated on one leg and considered on the next."""
-
-    class AprioriSigmaSizeError(ValueError):
-        """A block added at a node has fewer a-priori sigmas than scalars."""
 
     class NoEstimatedStatesError(ValueError):
         """Every state is considered, so there is nothing to sample."""
@@ -312,7 +321,7 @@ class MCMC(FilterOD):
     def __init__(
         self,
         filter_obj: FilterOD | SolutionOD,
-        verbose: bool = True,
+        verbose: int | bool | None = None,
         *,
         walkers_per_dimension: int = 4,
         min_walkers: int = 32,
@@ -332,8 +341,9 @@ class MCMC(FilterOD):
         ----------
         filter_obj : FilterOD or SolutionOD
             Filter fitted to convergence, or its solution.
-        verbose : bool, optional
-            Print the initialization banner. Defaults to ``True``.
+        verbose : int, bool or None, optional
+            Verbosity of the construction: 0 prints nothing, 1 and 2 one
+            line. Defaults to ``None``, the library default.
         walkers_per_dimension : int, optional
             Walkers per estimated state when ``n_walkers`` is not given.
             Defaults to 4.
@@ -433,11 +443,8 @@ class MCMC(FilterOD):
         self.posterior_covariance = None
         self._labels = None
 
-        if verbose:
-            print("")
-            print("=" * 80)
-            print(f"Initializing MCMC sampler on the converged {self.source_filter}...")
-            print("=" * 80)
+        if Verbosity.resolve(verbose) >= Verbosity.SUMMARY:
+            print(f"MCMC: set up on the converged {self.source_filter}")
 
     # endregion Constructor #
     # -----------------------#
@@ -480,7 +487,7 @@ class MCMC(FilterOD):
         seed: Optional[int] = None,
         meas_corr: Optional[list] = None,
         progress: bool = False,
-        verbose: bool = True,
+        verbose: int | bool | None = None,
     ) -> SolutionOD:
         """
         Sample the linearized posterior and pack it as a solution.
@@ -516,8 +523,11 @@ class MCMC(FilterOD):
             Defaults to ``None``.
         progress : bool, optional
             Show the ``emcee`` progress bar. Defaults to ``False``.
-        verbose : bool, optional
-            Print the chain diagnostics. Defaults to ``True``.
+        verbose : int, bool or None, optional
+            Verbosity, as in :class:`~scarabaeus.Verbosity`: 0 prints nothing,
+            1 the chain's size, burn-in and thinning, 2 its acceptance,
+            autocorrelation and effective sample size too. Defaults to
+            ``None``, the library default.
 
         Returns
         -------
@@ -543,7 +553,8 @@ class MCMC(FilterOD):
         ConsiderPartitionError
             If a state changes between estimated and considered at a node.
         AprioriSigmaSizeError
-            If a block added at a node has too few a-priori sigmas.
+            If a block added at a node has more than one but fewer a-priori
+            sigmas than scalars.
 
         Warns
         -----
@@ -664,8 +675,7 @@ class MCMC(FilterOD):
         self._store_diagnostics(sampler, n_steps, n_walkers, burn, thin, X.shape[0])
         self._map_solution(records, T, z_mean, P_post, Z)
 
-        if verbose:
-            self._print_diagnostics()
+        self._print_diagnostics(Verbosity.resolve(verbose))
         return SolutionOD(self)
 
     def _epoch_records(self, meas_corr: Optional[list]) -> list:
@@ -745,7 +755,7 @@ class MCMC(FilterOD):
         ConsiderPartitionError
             If a state carried across a node changes partition.
         AprioriSigmaSizeError
-            If a new block has fewer sigmas than scalars.
+            If a new block has more than one but fewer sigmas than scalars.
         """
         P0 = np.asarray(self.initial_covariance.matrix_without_units(), dtype=float)
         n0 = P0.shape[0]
@@ -754,7 +764,7 @@ class MCMC(FilterOD):
         T = [np.eye(n0)]
         z_bar = [self._apriori_deviation(0).ravel()]
         con = [con_legs[0]]
-        sigmas = []
+        blocks = []
         n_z = n0
 
         n_legs = len(self.legs_n) if self.flag_sequence else 1
@@ -764,9 +774,7 @@ class MCMC(FilterOD):
                 old_model.state_definition, new_model.state_definition
             )
             prev_n = self.legs_n[k - 1]
-            phi_end = np.asarray(self.trajectory._STMs[k - 1][-1]).reshape(
-                prev_n, prev_n
-            )
+            phi_end = self.trajectory.get_stored_STM(-1, idx_leg=k - 1)
             con_legs.append(self._consider_mask(k))
             rows, cols = np.nonzero(Q)
             if np.any(con_legs[k][rows] != con_legs[k - 1][cols]):
@@ -790,35 +798,33 @@ class MCMC(FilterOD):
             n_new = sum(size for _name, _start, size in new_blocks)
             T_k = np.zeros((new_n, n_z + n_new))
             T_k[:, :n_z] = Q @ phi_end @ T[k - 1]
-            block_units = self._state_block_units(new_model)
             x_bar_k = self._apriori_deviation(k).ravel()
             leg_labels = self._leg_labels(k)
-            for name, start, size in new_blocks:
-                sigma = np.asarray(
-                    self._apriori_sigma_values(name, size, block_units.get(start)),
-                    dtype=float,
-                ).ravel()
-                if sigma.size != size:
-                    raise MCMC.AprioriSigmaSizeError(
-                        f"State '{name}' added at leg {k} has {size} entries but "
-                        f"{sigma.size} a-priori sigma(s)."
-                    )
-                T_k[start : start + size, n_z : n_z + size] = np.eye(size)
-                sigmas.append(sigma)
-                z_bar.append(x_bar_k[start : start + size])
-                con.append(con_legs[k][start : start + size])
-                labels.extend(leg_labels[start : start + size])
-                n_z += size
+            idx, sigmas_k, P_k = self._apriori_new_states(k, new_model, new_blocks)
+            T_k[idx, n_z + np.arange(idx.size)] = 1.0
+            blocks.append(np.diag(sigmas_k**2) if P_k is None else P_k)
+            z_bar.append(x_bar_k[idx])
+            con.append(con_legs[k][idx])
+            labels.extend(leg_labels[i] for i in idx if i < len(leg_labels))
+            n_z += idx.size
             T.append(T_k)
 
         T = [np.hstack([T_j, np.zeros((T_j.shape[0], n_z - T_j.shape[1]))]) for T_j in T]
-        new_var = np.concatenate(sigmas) ** 2 if sigmas else np.zeros(0)
         P_z = np.zeros((n_z, n_z))
         I_z = np.zeros((n_z, n_z))
         P_z[:n0, :n0] = P0
         I_z[:n0, :n0] = self._safe_inv(P0)
-        P_z[n0:, n0:] = np.diag(new_var)
-        I_z[n0:, n0:] = np.diag(1.0 / new_var)
+        # Each leg's added states, uncorrelated with the others
+        start = n0
+        for block in blocks:
+            span = slice(start, start + block.shape[0])
+            P_z[span, span] = block
+            diagonal = np.diag(np.diag(block))
+            I_z[span, span] = (
+                np.diag(1.0 / np.diag(block)) if np.array_equal(block, diagonal)
+                else self._safe_inv(block)
+            )
+            start = span.stop
         if len(labels) != n_z:
             labels = [f"z[{i}]" for i in range(n_z)]
         return T, np.concatenate(z_bar), P_z, I_z, np.concatenate(con), labels
@@ -1118,9 +1124,7 @@ class MCMC(FilterOD):
         self._node_covariances = []
         for k in range(1, len(T)):
             prev_n = self.legs_n[k - 1]
-            phi_end = np.asarray(self.trajectory._STMs[k - 1][-1]).reshape(
-                prev_n, prev_n
-            )
+            phi_end = self.trajectory.get_stored_STM(-1, idx_leg=k - 1)
             M = phi_end @ T[k - 1]
             self._node_deviations.append((M @ z_mean).reshape(-1, 1))
             self._node_covariances.append(M @ P_post @ M.T)
@@ -1133,21 +1137,39 @@ class MCMC(FilterOD):
             postfits, self.measurement_data.dataset_names, epoch_attr="postfit_epochs"
         )
 
-    def _print_diagnostics(self) -> None:
-        """Print the chain diagnostics."""
+    def _print_diagnostics(self, level: int) -> None:
+        """
+        Print the chain diagnostics.
+
+        Parameters
+        ----------
+        level : int
+            Verbosity: nothing at 0, the chain's size at 1, its statistics too
+            at 2.
+        """
+        if level < Verbosity.SUMMARY:
+            return
         diag = self.diagnostics
-        print("")
         print(
             f"MCMC: {diag['n_walkers']} walkers x {diag['n_steps']} steps, "
             f"burn-in {diag['burn_in']}, thin {diag['thin']}, "
             f"{diag['n_samples']} samples kept"
         )
+        if level < Verbosity.FULL:
+            return
         print(
-            f"  mean acceptance fraction = {diag['mean_acceptance_fraction']:.3f}, "
-            f"autocorrelation time = {diag['autocorrelation_time'].min():.1f}"
+            f"  mean acceptance fraction {diag['mean_acceptance_fraction']:.3f}, "
+            f"autocorrelation time {diag['autocorrelation_time'].min():.1f}"
             f"-{diag['autocorrelation_time'].max():.1f} steps, "
-            f"min ESS = {diag['effective_sample_size'].min():.0f}"
+            f"min ESS {diag['effective_sample_size'].min():.0f}"
         )
 
     # endregion Methods #
     # -------------------#
+
+# Warnings are looked up by name on their module when they are passed between
+# processes (pytest-xdist does this), so the nested warning classes are exposed
+# here too.
+ShortChainWarning = MCMC.ShortChainWarning
+AcceptanceFractionWarning = MCMC.AcceptanceFractionWarning
+ConsiderDroppedWarning = MCMC.ConsiderDroppedWarning

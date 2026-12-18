@@ -1,0 +1,13 @@
+{
+    "name": "synthetic_real_doppler",
+    "2W_doppler": {
+        "year"                   : [2000, 2000],
+        "doy"                    : [1   , 1   ],
+        "sec"                    : [0.0 , 10.0],
+        "outlier_flag"           : [0   , 1   ],
+        "scft_transpd_delay"     : [0.0 , 0.5 ],
+        "array_delay"            : [0.0 , 0.5 ],
+        "rcv_time_tag_delay"     : [0.0 , 0.5 ],
+        "transmit_time_tag_delay": [0.0 , 0.5 ]
+    }
+}

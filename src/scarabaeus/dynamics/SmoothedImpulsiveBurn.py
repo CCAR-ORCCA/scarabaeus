@@ -222,21 +222,15 @@ class SmoothedImpulsiveBurn(DynamicModel):
         acceleration of order :math:`a\\,\\|\\Delta v\\|/2`.
 
         Accuracy against the true impulse improves as :math:`O(1/a^2)` (the
-        pulse is symmetric, so its leading error term is quadratic), but only
-        while the integrator still resolves it. Past that point the adaptive
-        step controller steps clean over the pulse, its error estimate never
-        spikes, so it never refines, and the maneuver is silently under- or
-        un-applied. That failure is not gradual: in the LEO case in
-        ``tests/python_tests/unit_testing/dynamics_tests/test_SmoothedImpulsiveBurn.py``, the final
-        position error falls from 1.1e-2 km to 7.2e-4 km to 2.9e-5 km for
-        :math:`a = 0.05, 0.2, 1.0\\,s^{-1}`, then jumps to 1.7e+1 km at
-        :math:`a = 5\\,s^{-1}`.
-
-        Scarabaeus exposes no maximum-step control, so :math:`a` is the only
-        lever: tightening ``atol``/``rtol`` does not rescue an unresolved
-        pulse. Choose the smallest :math:`a` that meets the accuracy target,
-        and validate it once against the equivalent two-leg impulsive
-        propagation before trusting a new configuration.
+        pulse is symmetric, so its leading error term is quadratic). A large
+        :math:`a` makes the pulse far narrower than the integration steps
+        around it, which a step could straddle unseen; the propagator ends one
+        arc and starts the next on each pulse's peak (:meth:`maneuver_epochs`),
+        so the error control always sees the pulse and shortens its steps
+        there. In the LEO case in
+        ``tests/suite/unit_testing/dynamics_tests/test_SmoothedImpulsiveBurn.py``,
+        the final position error falls from 1.1e-2 km to 7.2e-4, 2.9e-5,
+        1.1e-6 and 2.5e-9 km for :math:`a = 0.05, 0.2, 1, 5, 100\\,s^{-1}`.
 
         .. important::
 
@@ -322,7 +316,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
                 if key in current_state:
                     val = current_state[key]
                     val = val.values if hasattr(val, "values") else val
-                    return np.asarray(val, dtype=float).reshape(3)
+                    return np.atleast_1d(val).astype(float).reshape(3)
 
             if index in self._dv_map:
                 return self._dv_map[index]
@@ -355,7 +349,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
                 if key in current_state:
                     val = current_state[key]
                     val = val.values if hasattr(val, "values") else val
-                    return float(np.atleast_1d(val)[0])
+                    return np.atleast_1d(val).astype(float)[0]
 
             if index in self._dt_map:
                 return self._dt_map[index]
@@ -386,6 +380,32 @@ class SmoothedImpulsiveBurn(DynamicModel):
             return (f"{base}{index}", base)
         return (f"{base}{index}",)
 
+    def maneuver_epochs(self, current_state: dict) -> list[float]:
+        """
+        Effective epochs of the maneuvers, ``t_burn + dt_dv``: the centers of
+        the pulses.
+
+        The propagator ends one arc and starts the next on each of them, so
+        that no integration step can straddle a pulse unseen (see
+        :attr:`smoothing_factor`).
+
+        Parameters
+        ----------
+        current_state : dict
+            The propagated state, from which each ``dt_dv`` is read as
+            :meth:`compute_acceleration` reads it.
+
+        Returns
+        -------
+        list of float
+            One epoch per maneuver, TDB seconds past J2000.
+        """
+        return [
+            self._t_burn_nominal[index - 1]
+            + self._get_dt(current_state, self._spacecraft, index)
+            for index in range(1, len(self._maneuvers) + 1)
+        ]
+
     def _pulse(self, epoch: float, t_dv: float) -> float:
         """
         The normalized pulse :math:`s_{\\Delta v}/N` at ``epoch``.
@@ -405,13 +425,35 @@ class SmoothedImpulsiveBurn(DynamicModel):
 
         Notes
         -----
-        ``sech^2`` is evaluated as ``1 - tanh^2`` rather than ``1/cosh^2``: for
-        arguments far from the pulse, ``cosh`` overflows to infinity, while
-        ``tanh`` saturates cleanly at +/-1 and yields an exact zero.
+        ``sech^2`` is evaluated by :meth:`_sech2`, which keeps full relative
+        precision in the tails of the pulse.
         """
-        th = np.tanh(self._a * (epoch - t_dv))
-        sech2 = 1.0 - th * th
-        return sech2 / self._normalization(t_dv)
+        return self._sech2(self._a * (epoch - t_dv)) / self._normalization(t_dv)
+
+    @staticmethod
+    def _sech2(x: float) -> float:
+        """
+        :math:`\\operatorname{sech}^2 x`, accurate to full relative precision.
+
+        Parameters
+        ----------
+        x : float
+            Argument.
+
+        Returns
+        -------
+        float
+            :math:`4 e^{-2|x|} / (1 + e^{-2|x|})^2`.
+
+        Notes
+        -----
+        ``1/cosh^2`` overflows far from the pulse, and ``1 - tanh^2`` loses
+        every digit there: once ``tanh^2`` rounds to within a few ulps of one,
+        the difference is a multiple of the machine epsilon. The exponential
+        form is the same function, with an argument that only underflows.
+        """
+        e = np.exp(-2.0 * np.abs(x))
+        return 4.0 * e / (1.0 + e) ** 2
 
     def _normalization(self, t_dv: float) -> float:
         """
@@ -449,8 +491,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
         """
         if self._t0 is None:
             return 0.0
-        th = np.tanh(self._a * (t_dv - self._t0))
-        return 1.0 - th * th
+        return self._sech2(self._a * (t_dv - self._t0))
 
     def compute_acceleration(
         self,
@@ -611,7 +652,7 @@ class SmoothedImpulsiveBurn(DynamicModel):
         )
 
         th = np.tanh(self._a * (epoch - t_dv))
-        sech2 = 1.0 - th * th
+        sech2 = self._sech2(self._a * (epoch - t_dv))
 
         norm = self._normalization(t_dv)
         d_pulse = (2.0 * self._a * sech2 * th) / norm - (

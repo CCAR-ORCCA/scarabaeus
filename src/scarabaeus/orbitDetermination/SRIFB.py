@@ -8,6 +8,7 @@ from scarabaeus import (
     MissionSequence,
     MeasurementSpec,
 )
+from scarabaeus.utils.Verbosity import Verbosity
 from typing import List, Dict, Optional, Tuple
 import numpy as np
 from scipy import linalg as spln
@@ -101,11 +102,27 @@ class SRIFB(FilterOD):
     sequentially epoch by epoch.
 
     A batch analogue can still be constructed through so-called
-    *"stochastics"* or *pseudo-epoch states*, where empirical accelerations
-    are represented as estimated solve-for parameters within the batch state
-    vector. In this approach, first-order Gauss–Markov or piecewise-constant
-    stochastic accelerations are parameterized over predefined intervals and
-    estimated simultaneously with the orbital state.
+    *"stochastics"*, where empirical accelerations are represented as
+    estimated solve-for parameters: first-order Gauss–Markov or
+    piecewise-constant accelerations parameterized over predefined
+    intervals (``a_pfogm``, ``a_ppoly``) and estimated simultaneously with
+    the orbital state.
+
+    With :attr:`FilterSettings.stochastic_batches` (the default) the array
+    does not hold every batch for the whole arc. Once a batch's window has
+    closed its columns are :math:`\\Phi_{PP} G` at every later epoch, with
+    :math:`P` the states that are not batches and
+    :math:`G = \\Phi_{PP}^{-1} \\Phi_{Pg}` fixed at the window's end, so the
+    epoch state :math:`\\tilde x = x_0 + \\sum G p` carries its effect on the
+    later data (Bierman 1977, appendix VII.B): the array is moved onto it,
+    :math:`R_{\\cdot g} \\leftarrow R_{\\cdot g} - R_{\\cdot P} G`, and the batch
+    is taken out by a QR with its columns first, its starred rows kept
+    (eq. VII.3.6). The array holds the epoch state, the batches active at
+    the current epoch and the permanent states, and the whole state's array
+    is put back together from the starred rows where the filter solves, at a
+    node and at the end: the solution is the one with every batch in the
+    state. The per-epoch covariances hold the states active at their epoch
+    (:meth:`SolutionOD.covariance_at` lays them over the full state).
 
     Parameters
     ----------
@@ -122,9 +139,11 @@ class SRIFB(FilterOD):
         Directory for the trajectory BSP file.
     overwrite_traj : bool, optional
         If ``True``, overwrite any existing trajectory file.
-    verbose : bool, optional
-        If ``False``, silence the printout of the propagation run at
-        construction. Defaults to ``True``.
+    verbose : int, bool or None, optional
+        Verbosity of the construction, as in :class:`~scarabaeus.Verbosity`:
+        0 prints nothing, 1 one line, 2 the banners and progress bars of the
+        propagation and of every dataset. Defaults to ``None``, the library
+        default.
 
     Raises
     ------
@@ -183,7 +202,7 @@ class SRIFB(FilterOD):
         traj_name: Optional[str] = None,
         traj_dir: Optional[str] = None,
         overwrite_traj: bool = True,
-        verbose: bool = True,
+        verbose: int | bool | None = None,
     ):
         # parent class initialization
         super().__init__(
@@ -206,10 +225,8 @@ class SRIFB(FilterOD):
             )
 
         ## Print
-        print("")
-        print("=" * 80)
-        print("Initializing Sequence Square Root Information Filter Batch (SRIFB)")
-        print("=" * 80)
+        if Verbosity.resolve(verbose) >= Verbosity.SUMMARY:
+            print(self._setup_summary())
 
     def _compute(
         self,
@@ -282,11 +299,8 @@ class SRIFB(FilterOD):
         if self.has_consider:
             # Keep Pcc prior
             Pcc_bar_0 = P0[np.ix_(self.idx_con, self.idx_con)]
-            # Build full prior square-root information and extract blocks
-            R0 = self._sqrt_info_matrix((P0))
-            # Estimated/considered blocks in the same ordering as your idx_est/idx_con
-            Rxx_hat_k = R0[np.ix_(self.idx_est, self.idx_est)]  # (nx,nx)
-            Rxc_hat_k = R0[np.ix_(self.idx_est, self.idx_con)]  # (nx,nc)
+            # Prior square-root information, estimated states first
+            Rxx_hat_k, Rxc_hat_k = self._sqrt_info_partition(P0, self.idx_est, self.idx_con)
         else:
             Rxx_hat_k = self._sqrt_info_matrix((P0))
             Rxc_hat_k = None
@@ -297,9 +311,32 @@ class SRIFB(FilterOD):
         # Extract spacecraft times
         measurement_times, event_times, timeline_times = self._build_timeline()
 
+        # Stochastic batches (FilterSettings.stochastic_batches): the array
+        # holds only the epoch state, the batches active at the current epoch
+        # and the permanent states (see FilterOD, "Stochastic batches in a
+        # batch filter"), none of the batches yet
+        # [Rxc | zx] as one block of further columns, the info vector last
+        def pack(Rxc, zx):
+            zx = np.asarray(zx, dtype=float).reshape(-1, 1)
+            return np.hstack((Rxc, zx)) if self.has_consider else zx
+
+        def unpack(columns):
+            if self.has_consider:
+                return columns[:, :-1], columns[:, -1:]
+            return None, columns
+
+        self._stochastic_init(P0, dx_bar_0[self.idx_est] if self.has_consider else dx_bar_0)
+        stoch = self._stochastic is not None
+        if stoch:
+            # Take out the batches not entered yet (none closed at the start)
+            Rxx_hat_k, columns = self._epoch_state_leg(
+                "sqrt", Rxx_hat_k, pack(Rxc_hat_k, zx_hat_k)
+            )
+            Rxc_hat_k, zx_hat_k = unpack(columns)
+
         # Iterate through measurements
-        print("")
-        print("SRIF-Batch: measurements iteration initizialized...")
+        if printOutput:
+            Verbosity.heading("SRIFB: processing the measurements")
         for k in range(len(timeline_times)):
             current_time = timeline_times[k]
             idx_match = np.where(measurement_times == current_time)[0]
@@ -316,10 +353,35 @@ class SRIFB(FilterOD):
                     self.update_flag = (
                         False  # No update at the node epoch, only mapping
                     )
-                    print(
-                        f"Event detected at the epoch {current_time} [TDB]: re-initializing the filter at this epoch."
-                    )
+                    if printOutput:
+                        self._print_event(current_time)
                     self.n = self.legs_n[counter_events]
+
+            # STM at this epoch, fetched once when the data or a leaving
+            # batch need it
+            stm_at_epoch = {}
+
+            def epoch_stm():
+                if "STM" not in stm_at_epoch:
+                    stm_at_epoch["STM"] = (
+                        self.trajectory.get_STM_sequence(
+                            epoch=float(current_time), idx_leg=counter_events
+                        )
+                        if self.flag_sequence
+                        else self.trajectory.get_STM(epoch=current_time, idx=k)
+                    )
+                return stm_at_epoch["STM"]
+
+            # Batches entering/leaving at this epoch, before its data
+            if stoch and not self.flag_node:
+                Rxx_hat_k, columns = self._epoch_state_step(
+                    k,
+                    current_time,
+                    Rxx_hat_k,
+                    pack(Rxc_hat_k, zx_hat_k),
+                    lambda: self._split_stm_phi_psi(epoch_stm())[0],
+                )
+                Rxc_hat_k, zx_hat_k = unpack(columns)
 
             #### Extract Measurement Data for Epoch t2 ####
             block = None
@@ -336,20 +398,7 @@ class SRIFB(FilterOD):
             # If update flag
             if self.update_flag:
                 # Extract STM
-                if self.flag_sequence is True:
-                    k_offset = (
-                        sum(len(stm) for stm in self.trajectory._STMs[:counter_events])
-                        - counter_events
-                    )
-                    idx_leg = counter_events
-                    idx_in_leg = k - k_offset  # within-leg sample index
-
-                    STM_k = self.trajectory.get_STM_sequence(
-                        epoch=float(current_time),
-                        idx_leg=idx_leg,  # crucial for sequence
-                    )
-                else:
-                    STM_k = self.trajectory.get_STM(epoch=current_time, idx=k)
+                STM_k = epoch_stm()
 
                 # Split STM / H in estimated and considered
                 Phi_k, Psi_k, Phi_c_k = self._split_stm_phi_psi(STM_k)
@@ -361,9 +410,10 @@ class SRIFB(FilterOD):
                 )
                 measurement_SRI = self._sqrt_info_matrix((measurement_covariance))
 
-                # Whiten
+                # Whiten, and map back to the epoch (with stochastic batches,
+                # on the states the array holds)
                 Hx_w = measurement_SRI @ Hx
-                Ax_w_k = Hx_w @ Phi_k
+                Ax_w_k = self._epoch_state_columns(Hx_w, Phi_k) if stoch else Hx_w @ Phi_k
 
                 if not self.covariance_analysis:
                     r_w = measurement_SRI @ residuals
@@ -390,7 +440,8 @@ class SRIFB(FilterOD):
 
                     _, R_k = np.linalg.qr(J_k)
 
-                    nx, nc = self.n_est, self.n_con
+                    # The states the array holds (fewer with stochastic batches)
+                    nx, nc = Rxx_hat_k.shape[0], self.n_con
                     Rxx_hat_k = R_k[:nx, :nx]
                     Rxc_hat_k = R_k[:nx, nx : nx + nc]
 
@@ -410,7 +461,7 @@ class SRIFB(FilterOD):
 
                     _, R_k = np.linalg.qr(J_k)
 
-                    n = self.n
+                    n = Rxx_hat_k.shape[0]
                     Rxx_hat_k = R_k[:n, :n]
 
                     if not self.covariance_analysis:
@@ -425,10 +476,25 @@ class SRIFB(FilterOD):
                     * 100
                 )
                 norm_z = np.linalg.norm(zx_hat_k)
-                print(f"[{epoch: .2f} TDB | {progress:5.1f}%] " f"‖z‖ = {norm_z:.4e}")
+                self._print_epoch(epoch, progress, {"‖z‖": norm_z})
 
             # If node augment deviaton, covariance and information
             if self.flag_node:
+                if stoch:
+                    # The batches leaving at the node, at the end of the leg,
+                    # then the array of the leg's whole state
+                    Rxx_hat_k, columns = self._epoch_state_step(
+                        k,
+                        current_time,
+                        Rxx_hat_k,
+                        pack(Rxc_hat_k, zx_hat_k),
+                        lambda: self._split_stm_phi_psi(
+                            self.trajectory.get_stored_STM(-1, idx_leg=counter_events - 1)
+                        )[0],
+                    )
+                    Rxx_hat_k, columns = self._epoch_state_full(Rxx_hat_k, columns)
+                    Rxc_hat_k, zx_hat_k = unpack(columns)
+
                 # Compute deviation and covariance at t0
                 prev_n = self.legs_n[counter_events - 1]
 
@@ -447,12 +513,17 @@ class SRIFB(FilterOD):
                     Sxc = -self._safe_inv(Rxx_hat_k) @ Rxc_hat_k
                     Pc = Pxx_hat_leg + Sxc @ Pcc_bar_0 @ Sxc.T
                     Pxc = Sxc @ Pcc_bar_0
-                    P_full_0 = np.block([[Pxx_hat_leg, Pxc], [Pxc.T, Pcc_bar_0]])
+                    # no-consider: Pxx and Pcc, uncorrelated
+                    P_full_0 = self._no_consider_covariance(
+                        self.idx_est, self.idx_con, Pxx_hat_leg, Pcc_bar_0
+                    )
 
                     dx_full_0 = np.zeros((prev_n, 1))
                     dx_full_0[self.idx_est, :] = dx_hat_leg
 
-                    P_cons_full_0 = np.block([[Pc, Pxc], [Pxc.T, Pcc_bar_0]])
+                    P_cons_full_0 = self._joint_covariance(
+                        self.idx_est, self.idx_con, Pc, Pxc, Pcc_bar_0
+                    )
                 else:
                     P_full_0 = Pxx_hat_leg
                     dx_full_0 = dx_hat_leg
@@ -465,16 +536,13 @@ class SRIFB(FilterOD):
                 )
 
                 # propagate to node epoch with last STM of previous leg
-                curr_STM_prev_leg = self.trajectory._STMs[counter_events - 1][
-                    -1
-                ].reshape(prev_n, prev_n)
+                curr_STM_prev_leg = self.trajectory.get_stored_STM(-1, idx_leg=counter_events - 1)
                 last_STM_legs.append(curr_STM_prev_leg)
 
                 dx_node = curr_STM_prev_leg @ dx_full_0
                 # Covariance of the errors at the node: with consider states the
                 # joint one, whose estimated block is the consider-inflated Pc.
-                # P_full_0 pairs the conditional Pxx with Pxc and Pcc and need
-                # not be positive definite.
+                # P_full_0 drops the leg's correlation with them.
                 P_node = (
                     curr_STM_prev_leg
                     @ (P_cons_full_0 if self.has_consider else P_full_0)
@@ -513,15 +581,30 @@ class SRIFB(FilterOD):
                     # update Pcc prior across legs (mapped)
                     Pcc_bar_0 = P_node[np.ix_(self.idx_con, self.idx_con)]
 
-                    # build full information and extract Rxx_hat_k/Rxc_hat_k in new definition
-                    R_node = self._sqrt_info_matrix((P_node))
-                    Rxx_hat_k = R_node[np.ix_(self.idx_est, self.idx_est)]
-                    Rxc_hat_k = R_node[np.ix_(self.idx_est, self.idx_con)]
+                    # full information in the new definition, estimated states first
+                    Rxx_hat_k, Rxc_hat_k = self._sqrt_info_partition(
+                        P_node, self.idx_est, self.idx_con
+                    )
 
                     # restart zx_hat_k from mapped deviation
                     zx_hat_k = Rxx_hat_k @ dx_node[self.idx_est]
 
                 zx_hat_k = np.atleast_2d(zx_hat_k).reshape(-1, 1)
+
+                if stoch:
+                    # Back to the states the new leg's array holds, with the
+                    # shadow of the others from the node solution
+                    columns = pack(Rxc_hat_k, zx_hat_k)
+                    shadow_dx, shadow_var = self._epoch_state_shadow("sqrt", Rxx_hat_k, columns)
+                    # New leg's layout, then the batches due at the node epoch
+                    self._stochastic_leg(counter_events, shadow_dx, shadow_var)
+                    enter, drop = self._stochastic_step(current_time)
+                    self._stochastic_commit(
+                        k, enter, drop, shadow_dx[drop], shadow_var[drop]
+                    )
+                    # Restart the epoch state from the new leg's whole array
+                    Rxx_hat_k, columns = self._epoch_state_leg("sqrt", Rxx_hat_k, columns)
+                    Rxc_hat_k, zx_hat_k = unpack(columns)
 
                 self.flag_node = False
                 self.update_flag = True
@@ -530,6 +613,12 @@ class SRIFB(FilterOD):
         # definition: SolutionOD maps final estimates back through it
         self._node_deviations = deviation_node_legs
         self._node_covariances = covariance_node_legs
+        self._node_informations = information_node_legs
+
+        # The array of the last leg's whole state
+        if stoch:
+            Rxx_hat_k, columns = self._epoch_state_full(Rxx_hat_k, pack(Rxc_hat_k, zx_hat_k))
+            Rxc_hat_k, zx_hat_k = unpack(columns)
 
         # Deviation and covariance last leg, after processing k measurements
         nx = self.n_est if self.has_consider else self.n
@@ -550,8 +639,11 @@ class SRIFB(FilterOD):
             full_dev = np.zeros((self.n, 1))
             full_dev[self.idx_est, :] = dx_hat
 
-            P_full = np.block([[Pxx_hat, Pxc], [Pxc.T, Pcc]])
-            P_cons_full = np.block([[Pc, Pxc], [Pxc.T, Pcc]])
+            # no-consider: Pxx and Pcc, uncorrelated
+            P_full = self._no_consider_covariance(
+                self.idx_est, self.idx_con, Pxx_hat, Pcc
+            )
+            P_cons_full = self._joint_covariance(self.idx_est, self.idx_con, Pc, Pxc, Pcc)
 
             deviation_0_legs.append(full_dev)
             covariance_0_legs.append(P_full)
@@ -609,12 +701,22 @@ class SRIFB(FilterOD):
                 last_leg_deviation = prev_leg_deviation_t0
                 last_leg_covariance = prev_leg_covariance_t0
 
+        # Per leg, the full covariance its history rows are mapped from, which
+        # the rows do not hold with stochastic batches (SolutionOD)
+        mapped = self.flag_sequence and map_back_sequence
+        self.covariance_epoch = list(covariance_0_legs_mapped if mapped else covariance_0_legs)
+        self.covariance_consider_epoch = list(
+            covariance_consider_0_legs_mapped if mapped else covariance_consider_0_legs
+        )
+
         # Map the state deviation and covariance at epoch to all times k
         counter_events = 0
         if self.flag_sequence:
             self.n = self.legs_n[0]
-        print("")
-        print("SRIF-Batch: state and covariance mapping initialized...")
+        if printOutput:
+            Verbosity.heading("SRIFB: mapping the state and covariance")
+        # Per-leg batch windows for _epoch_state_held
+        held_cache = {}
         for k in range(len(timeline_times)):
             current_time = timeline_times[k]
             idx_match = np.where(measurement_times == current_time)[0]
@@ -628,9 +730,8 @@ class SRIFB(FilterOD):
                 if current_time == self.events_epochs[counter_events]:
                     counter_events += 1
                     self.flag_node = True
-                    print(
-                        f"Event detected at the epoch {current_time} [TDB]: re-initializing the filter at this epoch."
-                    )
+                    if printOutput:
+                        self._print_event(current_time)
                     self.n = self.legs_n[counter_events]
 
             #### Extract Measurement Data for Epoch t2 ####
@@ -647,16 +748,9 @@ class SRIFB(FilterOD):
 
             # Extract STM
             if self.flag_sequence is True:
-                k_offset = (
-                    sum(len(stm) for stm in self.trajectory._STMs[:counter_events])
-                    - counter_events
-                )
-                idx_leg = counter_events
-                idx_in_leg = k - k_offset  # within-leg sample index
-
                 STM_k = self.trajectory.get_STM_sequence(
                     epoch=float(current_time),
-                    idx_leg=idx_leg,  # crucial for sequence
+                    idx_leg=counter_events,
                 )
             else:
                 STM_k = self.trajectory.get_STM(epoch=current_time, idx=k)
@@ -682,6 +776,19 @@ class SRIFB(FilterOD):
                 P, P_cons = self._split_consider_covariance(
                     counter_events, STM_k @ P_cons @ STM_k.T
                 )
+
+            if stoch:
+                # Keep the states the array held at this epoch, the others at
+                # their variance (covariance_at lays them out)
+                states = self._epoch_state_held(counter_events, float(current_time), held_cache)
+                # Full mapped covariance here: variances of the others as fill
+                fill = np.diag(P).copy()
+                fill[states] = np.nan
+                P = P[np.ix_(states, states)]
+                if P_cons is not None:
+                    P_cons = P_cons[np.ix_(states, states)]
+                self.covariance_states.append(states)
+                self.covariance_fill.append(fill)
 
             # Store results
             self.state_deviation_history.append(dx)
@@ -728,17 +835,14 @@ class SRIFB(FilterOD):
                     norm_postfit = np.linalg.norm(postfit)
                     mean_sigma = float(np.mean(sigmas))
 
-                    print(
-                        f"[{epoch:.2f} TDB | {progress:5.1f}%] "
-                        f"‖prefit‖={norm_prefit:.4e}   "
-                        f"‖postfit‖={norm_postfit:.4e}   "
-                        f"tr(P)={trace_P:.4e}   "
-                        f"⟨σ⟩={mean_sigma:.2e}"
-                    )
+                    self._print_epoch(epoch, progress, {
+                        "‖prefit‖": norm_prefit,
+                        "‖postfit‖": norm_postfit,
+                        "tr(P)": trace_P,
+                        "⟨σ⟩": mean_sigma,
+                    })
                 else:
-                    print(
-                        f"[{epoch:.2f} TDB | {progress:5.1f}%] " f"tr(P)={trace_P:.4e}"
-                    )
+                    self._print_epoch(epoch, progress, {"tr(P)": trace_P})
 
         # Post-process residuals
         if not self.covariance_analysis:

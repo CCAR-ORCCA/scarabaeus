@@ -44,11 +44,7 @@ See :ref:`the API Reference <api>` for details on specific objects and their fun
     estimation_framework
     solution_mapping_and_analysis
     orientation_and_station_estimation
+    trajectory_optimization
 
-.. .. toctree::
-..     :caption: Additional Setup & Resources
 
-..     db_setup
-..     external_libraries
-..     setup_and_use
-..     readme_link
+.. external_libraries, setup_and_use and readme_link stay out of the table of contents (orphan pages).

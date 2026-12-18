@@ -12,7 +12,7 @@ import operator
 import warnings
 
 # define units
-unitless, rad = Units.get_units(['unitless', 'rad'])
+from scarabaeus.units import unitless, rad
 
 # class definition
 class ArrayWUnits:
@@ -463,8 +463,10 @@ class ArrayWUnits:
 
         # For all other cases, units are updated and type-casting is performed again
         else:
-            # Update numerical array
-            self.values = np.set(self.values,key,awu_in.values)
+            # Update numerical array. Use self._values (not the self.values
+            # getter, which unwraps a size-1 array to a bare scalar) so a
+            # size-1 target keeps its assignable shape.
+            self.values = np.set(self._values,key,awu_in.values)
 
             # Update units array
             if isinstance(self.units, Units):
@@ -476,8 +478,12 @@ class ArrayWUnits:
                 self.units = new_units
 
             else:
-                # array of units -> assign to given index
+                # array of units -> assign to given index...
                 self.units[key] = awu_in.units
+
+                # ...and run the setter again, which collapses the array back to a
+                # single unit if every slot now holds the same one
+                self.units = self._units
 
     def __add__(self, other):
         ## input validation
@@ -491,27 +497,45 @@ class ArrayWUnits:
         # (_are_shapes_compatible raises its own exception on mismatch)
         self._are_shapes_compatible(other)
 
-        # can only add AWU's with the same dimensions
-        if self._units.size == 1:
-            if not self.units == other.units:
+        # can only add AWU's with the same dimensions; other is converted to the
+        # units of self, element by element (left operand's units, as astropy and pint do)
+        if self._units.ndim == 0 and other._units.ndim == 0:
+            # homogeneous on both sides -> one factor
+            factors = ArrayWUnits._conversion_factor(other._units.item(), self._units.item())
+            if factors is None:
                 bad_dim_err = ('Addition operator is only defined for ArrayWUnits objects '
                                'containing like units. Received: '
                                f'{self.units} + {other.units}.')
                 raise ValueError(bad_dim_err)
         else:
-            for i, unit in enumerate(self._units):
-                if unit.dimensions != other._units[i].dimensions:
-                    bad_dim_err = ('Addition operator is only defined for ArrayWUnits objects '
-                                    'containing like units. Received: '
-                                    f'{unit} + {other._units[i]}.')
-                    raise ValueError(bad_dim_err)
-        
-        # valid operation -> return addition
-        # can't add units -> keep the same
-        new_units = self.units
+            factors = numpy.asarray(
+                ArrayWUnits._conversion_factor_elements(other._units, self._units), dtype=object)
+            if any(factor is None for factor in factors.flat):
+                self_units, other_units = numpy.broadcast_arrays(self._units, other._units)
+                for unit, other_unit, factor in zip(self_units.flat, other_units.flat, factors.flat):
+                    if factor is None:
+                        bad_dim_err = ('Addition operator is only defined for ArrayWUnits objects '
+                                        'containing like units. Received: '
+                                        f'{unit} + {other_unit}.')
+                        raise ValueError(bad_dim_err)
+            factors = factors.astype(float)
 
-        # add values
-        new_vals  = self.values + other.values
+        # valid operation -> return addition
+        # add values, other converted to the units of self (untouched when already in them)
+        if numpy.all(factors == 1.0):
+            new_vals  = self.values + other.values
+        else:
+            new_vals  = self.values + other.values * factors
+
+        # can't add units -> keep the same
+        if self.homogeneous_units:
+            new_units = self.units
+        elif self._units.shape == numpy.shape(new_vals):
+            # a copy: the sum must not share its unit array with self
+            new_units = self._units.copy()
+        else:
+            # self is the smaller operand -> its units repeat over the result like its values
+            new_units = numpy.broadcast_to(self._units, numpy.shape(new_vals)).copy()
 
         # return self with updated values
         return ArrayWUnits(new_vals, new_units)
@@ -543,7 +567,11 @@ class ArrayWUnits:
     def __mul__(self, other):
         # Check instance
         if isinstance(other, self.__class__):
-            return ArrayWUnits(self._values * other._values, self._units * other._units)
+            units, factors = ArrayWUnits._unit_products(self._units, other._units)
+            values = self._values * other._values
+            if factors is not None:
+                values = values * factors
+            return ArrayWUnits(values, units)
         
         elif isinstance(other, int) or isinstance(other, float):
             # Case ArrayWUnits * int or ArrayWUnits * float
@@ -602,6 +630,44 @@ class ArrayWUnits:
     def __rmul__(self, other):
         return self.__mul__(other)
 
+    _combine_elements = numpy.frompyfunc(lambda a, b: a._combine(b, 1), 2, 2)
+
+    @staticmethod
+    def _unit_products(self_units: numpy.ndarray, other_units: numpy.ndarray):
+        """Element-wise product of two unit arrays (0-d when homogeneous).
+
+        Returns the units of the product and the factors the product of the values
+        must be multiplied by: a dimension that cancels leaves its scale behind
+        (kHz*sec is unitless times 1000), see ``Units._combine``. The factors are
+        None when they are all 1, so the values are left untouched.
+        """
+        if self_units.ndim == 0 and other_units.ndim == 0:
+            units, factor = self_units.item()._combine(other_units.item(), 1)
+            return units, (None if factor == 1.0 else factor)
+
+        units, factors = ArrayWUnits._combine_elements(self_units, other_units)
+        factors = numpy.asarray(factors, dtype=float)
+        return units, (None if numpy.all(factors == 1.0) else factors)
+
+    @staticmethod
+    def _conversion_factor(have: Units, want: Units) -> float | None:
+        """Factor that converts a value in ``have`` to ``want``: ``x have == x * factor want``.
+
+        Returns None when the two units have different dimensions. The factor
+        is the one ``have / want`` leaves behind once every dimension cancels
+        (see ``Units._combine``), so it is exact wherever the ratio of the two
+        unit sizes is exact (``kHz`` to ``1/hr`` is 3600000.0, not
+        3600000.0000000005).
+        """
+        if have is want or have == want:
+            return 1.0
+        if have.dimensions != want.dimensions:
+            return None
+        return have._combine(want, -1)[1]
+
+    _conversion_factor_elements = numpy.frompyfunc(
+        lambda have, want: ArrayWUnits._conversion_factor(have, want), 2, 1)
+
     def __sub__(self, other):
         return self + (-other)
 
@@ -621,44 +687,29 @@ class ArrayWUnits:
         """
         ## input validation
         # equating to None -> not equal
-        if other == None:
+        if other is None:
             return False
         
         # ensure that both objects being compared are of type ArrayWUnits
         if not isinstance(other, self.__class__):
             raise TypeError("Equality operation requires both instances to be of type ArrayWUnits.")
 
-        # apply equality check depending on matrix dimension
-        if self._values.size == 1:
-            # 1x1 -> check units and values directly
-            return ( (self.values == other.values) and (self.units == other.units) )
-        
-        else:
-            ## NxM -> check by element
-            # prepare units for comparison by element
-            if self.homogeneous_units:
-                # create a list of the same units with length equal to the values
-                self_units_check = self.units * np.ones(len(self.values))
-            else:
-                # flatten list of units
-                self_units_check = self.units.flatten()
+        # convert other to the units of self, element by element, as addition does
+        # (a factor of None marks elements of different dimensions, which are never equal)
+        factors = numpy.asarray(
+            ArrayWUnits._conversion_factor_elements(other._units, self._units), dtype=object)
+        self_vals, other_vals, factors = numpy.broadcast_arrays(self._values, other._values, factors)
 
-            if other.homogeneous_units:
-                # create a list of the same units with length equal to the values
-                other_units_check = other.units * np.ones(len(other.values))
-            else:
-                # flatten list of units
-                other_units_check = other.units.flatten()
-            
-            # compare each element
-            equal = []
-            for self_val, other_val, self_unit, other_unit in zip(self.values, other.values, self_units_check, other_units_check):
-                if (np.array_equal(self_val, other_val)) and (self_unit.dimensions == other_unit.dimensions):
-                    equal.append(True)
-                else:
-                    equal.append(False)
-            
-            return equal
+        # compare each element
+        equal = [factor is not None and self_val == other_val * factor
+                 for self_val, other_val, factor in zip(self_vals.flat, other_vals.flat, factors.flat)]
+
+        if len(equal) == 1:
+            # 1x1 -> a single answer
+            return equal[0]
+
+        # NxM -> one answer per element, in the shape of the values
+        return numpy.array(equal).reshape(self_vals.shape).tolist()
 
     def __ne__(self, other):
         # re-use equality logic
@@ -667,37 +718,29 @@ class ArrayWUnits:
         # invert
         return np.invert(equality_result)
 
-    def __gt__(self, other : Self):
-        ## input validation
-        # Check that the operands have the same unit dimensions
-        if numpy.any(self.units.dimensions.powers != other.units.dimensions.powers):
-            raise Exception('Inequality operation requires the ArrayWUnits operands to have the same unit dimensions.')
+    def _difference_values(self, other : Self):
+        """ Values of ``self - other`` in the units of self, for the ordering comparisons. """
+        try:
+            return (self - other).values
+        except ValueError:
+            raise ValueError('Inequality operation requires the ArrayWUnits operands to have '
+                             'the same unit dimensions.') from None
 
-        # return operation
-        return (self - other).values > 0.0
+    def __gt__(self, other : Self):
+        # the subtraction converts units and checks dimensions element by element
+        return self._difference_values(other) > 0.0
 
     def __ge__(self, other : Self):
-        # Check that the operands have the same unit dimensions
-        if numpy.any(self.units.dimensions.powers != other.units.dimensions.powers):
-            raise Exception(
-                "Inequality operation requires the ArrayWUnits operands to have the same unit dimensions."
-            )
-
-        return (self - other).values >= 0.0
+        # the subtraction converts units and checks dimensions element by element
+        return self._difference_values(other) >= 0.0
 
     def __lt__(self, other : Self):
-        # Check that the operands have the same unit dimensions
-        if numpy.any(self.units.dimensions.powers != other.units.dimensions.powers):
-            raise Exception('Inequality operation requires the ArrayWUnits operands to have the same unit dimensions.')
-
-        return (self - other).values < 0.0
+        # the subtraction converts units and checks dimensions element by element
+        return self._difference_values(other) < 0.0
 
     def __le__(self, other : Self):
-        # Check that the operands have the same unit dimensions
-        if numpy.any(self.units.dimensions.powers != other.units.dimensions.powers):
-            raise Exception('Inequality operation requires the ArrayWUnits operands to have the same unit dimensions.')
-
-        return (self - other).values <= 0.0
+        # the subtraction converts units and checks dimensions element by element
+        return self._difference_values(other) <= 0.0
 
     def cross(self, other : Self) -> Self:
         """ Cross product operation between two ArrayWUnits objects. """
@@ -716,15 +759,42 @@ class ArrayWUnits:
         
         # perform cross product
         # multiply units
-        units_out  = self.units * other.units
+        units_out, factor = self.units._combine(other.units, 1)
 
         # utilize numpy for cross product itself
         values_out = np.cross(self.values, other.values)
+        if factor != 1.0:
+            values_out = values_out * factor
 
         # construct and return
         cross_product = ArrayWUnits(values_out, units_out)
         
         return cross_product
+
+    def rotate_dcm(self, dcm : Self) -> Self:
+        """ Rotates this vector (or set of vectors) by a direction cosine matrix (DCM).
+
+            The DCM is expected to represent ``v_to = R @ v_from`` (see
+            ``SpiceManager.get_xfrm`` / ``Frame.get_DCM``). The DCM itself is
+            unitless, so the rotated result keeps this object's own units.
+        """
+        ## input validation
+        # DCM must itself be an ArrayWUnits wrapping a square rotation matrix
+        if not isinstance(dcm, self.__class__):
+            rotate_dcm_type_err = ('rotate_dcm operation requires the DCM to be an '
+                                    'ArrayWUnits object')
+            raise TypeError(rotate_dcm_type_err)
+
+        R = np.asarray(dcm.values)
+
+        if R.ndim != 2 or R.shape[0] != R.shape[1]:
+            bad_dcm_err = f'DCM must be a square matrix. Received shape: {R.shape}.'
+            raise ValueError(bad_dcm_err)
+
+        # apply rotation; units are preserved since the DCM is unitless
+        rotated_values = R @ np.asarray(self.values)
+
+        return ArrayWUnits(rotated_values, self.units)
 
     def summation(self) -> Self:
         """ Sum all elements in the ArrayWUnits object, if units allow. """
@@ -833,8 +903,8 @@ class ArrayWUnits:
         inv_dims  = Dimensions(-self.units.dimensions.powers)       # inverted powers
         inv_units = Units(inv_dims, self.units.scales)              # same scaling
 
-        # now values
-        inv_vals  = np.linalg.inv(self.values)
+        # now values (the raw array: the values getter unwraps a 1x1 matrix to a scalar)
+        inv_vals  = np.linalg.inv(self._values)
 
         # return
         return ArrayWUnits(inv_vals, inv_units)
@@ -1140,6 +1210,43 @@ class ArrayWUnits:
     #     """
     #     pass
 
+    @staticmethod
+    def _shape_2d(awu_in : Self) -> tuple:
+        """ Shape of an ArrayWUnits object recast with :meth:`atleast_2d`,
+            without building the recast object.
+
+            Called on both operands of every addition, where building two
+            recast objects cost more than the addition.
+
+            Parameters
+            ----------
+            awu_in : ArrayWUnits
+                The AWU whose recast shape is wanted.
+
+            Returns
+            -------
+            shape : tuple
+                ``atleast_2d(awu_in).shape``: ``(1, 1)`` for a single value,
+                ``(1, n)`` for a 1-D array, the array's own shape otherwise.
+
+            Raises
+            ------
+            TypeError
+                If ``awu_in`` is not an ArrayWUnits object, as
+                :meth:`atleast_2d` does.
+        """
+        if not isinstance(awu_in, ArrayWUnits):
+            not_awu_err = ('Cannot cast a non-ArrayWUnits object as '
+                           'an ArrayWUnits object of two dimensions.')
+            raise TypeError(not_awu_err)
+        values = awu_in._values
+        if values.size == 1:
+            # a single value is read back as a scalar
+            return (1, 1)
+        if values.ndim == 1:
+            return (1,) + values.shape
+        return values.shape
+
     def _are_shapes_compatible(self, other) -> bool:
         """ Check if the shapes of self and other are compatible to perform operations
             between them.
@@ -1159,8 +1266,8 @@ class ArrayWUnits:
                 ``True`` if shapes are compatible, ``False`` if not.
         """
         # cast shapes as 2D for simplicity
-        self_shape  = self.atleast_2d(self).shape
-        other_shape = self.atleast_2d(other).shape
+        self_shape  = self._shape_2d(self)
+        other_shape = self._shape_2d(other)
 
         # Check if the two arrays have the same shape
         if self_shape == other_shape:
@@ -1168,16 +1275,16 @@ class ArrayWUnits:
             isSelfSubarray = False
             isOtherSubarray = False
 
-        # Check if self is a 1D array whose size is equal to the size of the last dimension of
-        # other
-        elif (self.values.ndim == 1) and (self.size == other_shape[-1] or self.size == 1):
+        # Check if self is a scalar, or a 1D array whose size is equal to the size of the
+        # last dimension of other
+        elif (self.values.ndim <= 1) and (self.size == other_shape[-1] or self.size == 1):
             shapesMatch = False
             isSelfSubarray = True
             isOtherSubarray = False
 
-        # Check if other is a 1D array whose size is equal to the size of the last dimension of
-        # self
-        elif (other.values.ndim == 1) and (other.size == self_shape[-1] or other.size == 1):
+        # Check if other is a scalar, or a 1D array whose size is equal to the size of the
+        # last dimension of self
+        elif (other.values.ndim <= 1) and (other.size == self_shape[-1] or other.size == 1):
             shapesMatch = False
             isSelfSubarray = False
             isOtherSubarray = True
@@ -1338,8 +1445,15 @@ class ArrayWUnits:
         if not isinstance(to_convert_to, (list, np.ndarray)):
             validate_convert_to = [to_convert_to]
         else:
-            validate_convert_to = to_convert_to
+            # flattened, so a 2-D array of targets is checked unit by unit, not row by row
+            validate_convert_to = list(numpy.asarray(to_convert_to, dtype=object).flat)
         
+        # one target per element of a non-homogeneous array (a single unit applies to all)
+        if isinstance(to_convert_to, Units):
+            element_targets = [to_convert_to] * self._units.size
+        else:
+            element_targets = list(numpy.asarray(to_convert_to, dtype=object).flat)
+
         # validate each requested conversion
         for to_validate in validate_convert_to:
             if (not isinstance(to_validate, Units)):
@@ -1358,7 +1472,7 @@ class ArrayWUnits:
                     raise ValueError(bad_dim_err)
             else:
                 # need to make sure all units are the same dimensions
-                for unit, conv_unit in zip(self.units, validate_convert_to):
+                for unit, conv_unit in zip(self._units.flat, element_targets):
                     if unit.dimensions != conv_unit.dimensions:
                         bad_dim_err = ('Cannot convert Units object with dimensions '
                                         f'{unit.dimensions} to Units object with '
@@ -1368,74 +1482,25 @@ class ArrayWUnits:
         # convert to requested unit and return
         if self.homogeneous_units:
             # same units everywhere
-            self_scl = self._units.flat[0].scales
-            conv_scl = to_convert_to.scales
-            self_dims = self._units.flat[0].dimensions.powers
-
-            # perform sum of logarithms to avoid machine error losses
-            ratio = self._difference_by_sum_of_logs(self_dims,self_scl, conv_scl)
+            # exact ratio of the unit sizes (replaces the sum of logarithms, which was off
+            # by an ulp for non-power-of-ten scales)
+            ratio = self._conversion_factor(self._units.flat[0], to_convert_to)
 
             new_vals = ratio * self.values
 
         else:
             # look at each unit
             new_vals = []
-            for self_unit, conv_unit, val in zip(self.units, to_convert_to, self.values):
+            for self_unit, conv_unit, val in zip(self._units.flat, element_targets, self._values.flat):
                 # find ratio
-                ratio = self._difference_by_sum_of_logs(self_unit.dimensions.powers,self_unit.scales, conv_unit.scales)
+                ratio = self._conversion_factor(self_unit, conv_unit)
                 new_vals.append(ratio * val)
+
+            # back to the shape of the values
+            new_vals = numpy.array(new_vals, dtype=float).reshape(self._values.shape)
 
         # return as new unit object
         return ArrayWUnits(new_vals, to_convert_to)
-    
-    def _difference_by_sum_of_logs(self,self_dims, self_scl, conv_scl) -> float:
-        """ Internal method to reduce code repetition in ArrayWUnits.convert_to().
-
-            Converts the given self and conversion scales to integer represenations 
-            of their exponents, finds the difference between current and desired exponents, 
-            then sums this difference before returning back as an exponential.
-            
-            Equivalent to taking the product of the scales, but for large numbers this can 
-            lead to inaccuracies due to floating point errors. By peforming the multiplications 
-            as additions, these inaccuracies are avoided.
-        """
-        # get exponents of each unit
-        self_exps = np.log10(self_scl.copy(), out = self_scl.copy().astype(float), where = self_scl != 0)
-        conv_exps = np.log10(conv_scl.copy(), out = self_scl.copy().astype(float), where = conv_scl != 0)
-
-        # find difference between current exponents and requested exponents
-        exp_diff = self_exps - conv_exps
-
-        # preallocate
-        non_base_10s = []
-        sum = 0.0
-        # self_dims = self._units.flat[0].dimensions.powers
-
-        # find ratio or exponential ratio for each dimension
-        for i, (exp, sign) in enumerate(zip(exp_diff, self_dims)):
-            if sign > 0:
-                if float(exp).is_integer():
-                    # base 10 -> save for sum of logs
-                    sum += exp
-                else:
-                    # not base 10 -> get direct ratio
-                    non_base_10s.append(self_scl[i] / conv_scl[i])
-            elif sign < 0:
-                if float(exp).is_integer():
-                    # base 10 -> save for sum of logs
-                    sum -= exp
-                else:
-                    # not base 10 -> get direct ratio
-                    non_base_10s.append(1.0 / (self_scl[i] / conv_scl[i]))
-        
-        # take the product of all direct ratios
-        non_base_10_ratio = np.prod(non_base_10s)
-
-        # restore to exponential
-        base_10_ratio = 10.0**sum
-
-        # combine and return full ratios
-        return base_10_ratio * non_base_10_ratio
     
     @staticmethod
     def get_value_in_target_units(quantity, target_units:Units) -> np.ndarray:

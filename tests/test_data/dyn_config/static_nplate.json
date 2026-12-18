@@ -1,0 +1,11 @@
+{
+    "names"          : ["plusX"  , "minusX"  ],
+    "areas"          : [1        , 1         ],
+    "ref coeffs"     : [1.5      , 1.5       ],
+    "abs coeffs"     : [0.33     , 0.33      ],
+    "dref coeffs"    : [0.33     , 0.33      ],
+    "sref coeffs"    : [0.34     , 0.34      ],
+    "normal vectors" : [[1, 0, 0], [-1, 0, 0]],
+    "types"          : ["Fixed"  , "Fixed"   ],
+    "ids"            : [null     , null      ]
+}

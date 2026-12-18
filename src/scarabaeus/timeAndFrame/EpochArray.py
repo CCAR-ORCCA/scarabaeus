@@ -16,7 +16,7 @@ if sys.version_info >= (3, 11):
 import re
 
 # define units
-sec, hr, day, unitless = Units.get_units(["sec", "hr", "day", "unitless"])
+from scarabaeus.units import sec, unitless
 
 # class definition
 class EpochArray:
@@ -32,7 +32,9 @@ class EpochArray:
         * :obj:`str` - single epoch input. Numerical strings are cast as floats
           and assumed to be in seconds past J2000 (TDB). Non-numerical strings
           are parsed according to their format/representation (ISO, calendar,
-          DOY, JD).
+          DOY, JD). A trailing time-system label (``TDB``, ``TDT``, ``UTC``,
+          ``UTC+hh:mm`` or a US time zone such as ``PST``) must name the same
+          system as ``sys``.
         * ``float``- single epoch input. Assumed to be in seconds past J2000 (TDB).
         * :obj:`list` or :class:`~numpy.ndarray` - Multi-epoch input. Element
           types follow the same conventions as their single epoch counterparts, see
@@ -92,6 +94,11 @@ class EpochArray:
 
     Raises
     ------
+    ValueError
+        Raised if a time string ends in a time-system label that names a
+        different system than ``sys``, e.g. ``'2026 JUN 01 12:00 UTC'`` with
+        ``sys='TDB'``.
+
     MissingLSKError
         Raised if a time or times are defined in a non-TDB system and
         there is no recognized leapsecond kernel (LSK) furnished in
@@ -310,6 +317,73 @@ class EpochArray:
                 # otherwise convert to julian date UTC and return
                 return self._times_in_rep("J")  # 'J' for et2utc = JDUTC
 
+    @staticmethod
+    def _tdb_string_to_et(time: str) -> float:
+        """
+        Seconds past J2000 TDB of a calendar string read as TDB.
+
+        The string is handed to ``str2et`` with ``TDB`` appended, so that
+        SPICE does not read it as UTC. SPICE takes no time system after an
+        ISO timestamp (``2018-06-01T00:00:00``, ``2018-152T00:00:00``), so
+        those fall back to ``tparse``: it reads the calendar with no time
+        system and no leap seconds, which for a TDB string is the ET itself.
+
+        Parameters
+        ----------
+        time : str
+            Calendar string, in any format SPICE parses.
+
+        Returns
+        -------
+        float
+            TDB seconds past J2000.
+        """
+        try:
+            return spice.str2et(f"{time} TDB")
+        except spice.utils.exceptions.SpiceyError as str2et_error:
+            et, error = spice.tparse(time, 1840)
+            if error:
+                raise str2et_error
+            return et
+
+    # time-system labels SPICE reads at the end of a time string, and the
+    # system each one names: TDB, TDT, UTC with an optional offset, and the
+    # US time zones (which are UTC offsets)
+    _SYSTEM_LABEL = re.compile(
+        r"\s+(TDB|TDT|UTC(?:[+-]\d{1,2}(?::\d{1,2})?)?|[ECMP][SD]T)\s*$",
+        re.IGNORECASE,
+    )
+    _SYNONYM = {"ET": "TDB", "TDT": "TT"}
+
+    def _strip_system_label(self, time: str) -> str:
+        """
+        ``time`` with a trailing time-system label removed, after checking
+        that the label agrees with :attr:`system`.
+
+        A label (``TDB``, ``TDT``, ``UTC``, ``UTC+hh:mm`` or a US time zone
+        such as ``PST``) is kept for UTC, where SPICE reads offsets and zones
+        from it, and removed otherwise, since the system argument already
+        says how the string is read.
+
+        Raises
+        ------
+        ValueError
+            If the label names a different time system than :attr:`system`.
+        """
+        match = self._SYSTEM_LABEL.search(time)
+        if match is None:
+            return time
+        label = match.group(1).upper()
+        named = {"TDB": "TDB", "TDT": "TT"}.get(label, "UTC")
+        system = self._SYNONYM.get(self._system, self._system)
+        if named != system:
+            raise ValueError(
+                f"Time string '{time}' is labelled {label} ({named}) but the "
+                f"EpochArray's system is {self._system}: drop the label or "
+                f"pass sys='{named}'."
+            )
+        return time if system == "UTC" else time[: match.start()]
+
     def _validate_and_set_to_et(self, times):
         scalar = isinstance(times, (str, float, int))
         items = [times] if scalar else numpy.asarray(times).flatten().tolist()
@@ -318,10 +392,10 @@ class EpochArray:
         for t in items:
             match t:
                 case str():
+                    t = self._strip_system_label(t)
                     match self._system:
                         case "TDB" | "ET":
-                            # append TDB so spice knows its TDB
-                            et_vals.append(spice.str2et(f"{t} TDB"))
+                            et_vals.append(self._tdb_string_to_et(t))
                         case "UTC":
                             # str2et already assumes UTC
                             et_vals.append(spice.str2et(t))
@@ -661,6 +735,49 @@ class EpochArray:
     def __len__(self) -> int:
         return len(self._times)
 
+    def __iter__(self):
+        """
+        Iterate over the first axis, one EpochArray per entry.
+
+        A 0-d EpochArray (a single epoch, e.g. ``epochs[0]``) is not iterable,
+        as for NumPy: without this, iteration would fall back on
+        ``__getitem__``, whose ``IndexError`` ends it at once, and a loop over
+        a single epoch would silently run zero times.
+
+        Raises
+        ------
+        TypeError
+            If the EpochArray is 0-d.
+        """
+        if self._ndim == 0:
+            raise TypeError(
+                "iteration over a 0-d EpochArray: use epochs[i:i + 1], or "
+                "epochs.atleast_1d(), for a single epoch to loop over."
+            )
+        for i in range(self._shape[0]):
+            yield self[i]
+
+    def atleast_1d(self) -> Self:
+        """
+        This EpochArray, with a 0-d (single-epoch) one as one of length 1.
+
+        Returns
+        -------
+        EpochArray
+            ``self`` when it has at least one dimension, otherwise a copy of
+            shape ``(1,)``.
+        """
+        if self._ndim > 0:
+            return self
+        return EpochArray._from_et(
+            numpy.atleast_1d(self._times),
+            self._system,
+            self._representation,
+            self._prec,
+            self._disp_len,
+            self._sc_id,
+        )
+
     def __getitem__(self, key) -> Self:
         """
         Get a sub-array in the EpochArray object.
@@ -899,9 +1016,137 @@ class EpochArray:
         # opposite of equality
         return not self.__eq__(other)
 
+    def _ordering_operands(self, other, op: str):
+        """
+        The internal ephemeris times of ``self`` and ``other``, checked for an
+        ordering comparison (``<``, ``<=``, ``>``, ``>=``, :meth:`compare`).
+
+        Ordering uses the stored TDB seconds past J2000, so two epochs compare
+        by the instant they name whatever their time systems.
+
+        Raises
+        ------
+        TypeError
+            If ``other`` is not an EpochArray.
+        ValueError
+            If neither operand is a single epoch and their shapes differ.
+        """
+        if not isinstance(other, EpochArray):
+            raise TypeError(
+                f"'{op}' is not supported between an EpochArray and "
+                f"{type(other).__name__}: compare with another EpochArray."
+            )
+        a, b = self._times, other._times
+        if a.size != 1 and b.size != 1 and a.shape != b.shape:
+            raise ValueError(
+                f"Cannot compare EpochArrays of shapes {a.shape} and "
+                f"{b.shape}: they must have the same shape, or one of them "
+                "must hold a single epoch."
+            )
+        return a, b
+
+    @staticmethod
+    def _bool_result(result: numpy.ndarray) -> bool | numpy.ndarray:
+        """A Python bool for a 0-d result, otherwise the boolean array."""
+        return bool(result) if numpy.ndim(result) == 0 else result
+
+    def __lt__(self, other: Self) -> bool | numpy.ndarray:
+        """
+        Whether each epoch is strictly before ``other``.
+
+        Follows NumPy: a single bool when both sides hold one epoch,
+        otherwise a boolean array (usable as a mask), element by element for
+        two arrays of the same shape. Epochs in different time systems compare
+        by the instant they name. See :meth:`compare` for a tolerance.
+
+        Raises
+        ------
+        TypeError
+            If ``other`` is not an EpochArray.
+        ValueError
+            If neither side holds a single epoch and their shapes differ.
+        """
+        a, b = self._ordering_operands(other, "<")
+        return self._bool_result(a < b)
+
+    def __le__(self, other: Self) -> bool | numpy.ndarray:
+        """Whether each epoch is before or at ``other``; see :meth:`__lt__`."""
+        a, b = self._ordering_operands(other, "<=")
+        return self._bool_result(a <= b)
+
+    def __gt__(self, other: Self) -> bool | numpy.ndarray:
+        """Whether each epoch is strictly after ``other``; see :meth:`__lt__`."""
+        a, b = self._ordering_operands(other, ">")
+        return self._bool_result(a > b)
+
+    def __ge__(self, other: Self) -> bool | numpy.ndarray:
+        """Whether each epoch is at or after ``other``; see :meth:`__lt__`."""
+        a, b = self._ordering_operands(other, ">=")
+        return self._bool_result(a >= b)
+
     # endregion Operators
 
     # region Methods
+    def compare(
+        self, other: Self, tol: float | ArrayWUnits = None
+    ) -> str | numpy.ndarray:
+        """Whether each epoch is before, after or the same as ``other``.
+
+        Epochs in different time systems compare by the instant they name,
+        so ``EpochArray(t, 'UTC').compare(EpochArray(t, 'UTC').to('TDB'))``
+        is ``'same'``. Shapes follow the ordering operators: one epoch
+        against an array, or two arrays of the same shape element by element.
+
+        Parameters
+        ----------
+        other : EpochArray
+            The epoch or epochs to compare against.
+        tol : float or ArrayWUnits, optional
+            Epochs closer than or equal to this are ``'same'``. A float is in
+            seconds; an ArrayWUnits must have time units. Defaults to exact
+            comparison.
+
+        Returns
+        -------
+        str or numpy.ndarray
+            ``'before'``, ``'after'`` or ``'same'``: a str when both sides
+            hold one epoch, otherwise an array of them.
+
+        Raises
+        ------
+        TypeError
+            If ``other`` is not an EpochArray.
+        ValueError
+            If neither side holds a single epoch and their shapes differ, if
+            ``tol`` is negative, or if ``tol`` has units that are not time.
+
+        Notes
+        -----
+        ``==`` is a different test: it returns one bool for the whole array
+        and requires the same time system, so an epoch and its conversion to
+        another system are ``'same'`` here but not ``==``.
+        """
+        a, b = self._ordering_operands(other, "compare")
+        if tol is None:
+            tol = 0.0
+        elif isinstance(tol, ArrayWUnits):
+            if tol.units.dimensions.name != "Time":
+                raise ValueError(
+                    "tol must have units of time, got "
+                    f"{tol.units.dimensions.name}"
+                )
+            tol = tol.convert_to(sec).values
+        tol = numpy.asarray(tol, dtype=float)
+        if numpy.any(tol < 0):
+            raise ValueError(f"tol must be non-negative, got {tol}")
+
+        diff = a - b
+        result = numpy.where(
+            diff < -tol, "before", numpy.where(diff > tol, "after", "same")
+        )
+        return str(result) if result.ndim == 0 else result
+
+
     def to(self, sys: TimeSystem = None, rep: TimeRepresentation = None) -> Self:
         """Convert to the given time system and/or representation.
 

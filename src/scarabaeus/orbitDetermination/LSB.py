@@ -8,6 +8,7 @@ from scarabaeus import (
     MissionSequence,
     MeasurementSpec,
 )
+from scarabaeus.utils.Verbosity import Verbosity
 from typing import List, Dict, Optional, Tuple
 import scarabaeus.utils.NumpyWrapper as np
 
@@ -73,25 +74,27 @@ class LSB(FilterOD):
     sequentially epoch by epoch.
 
     A batch analogue can still be constructed through so-called
-    *"stochastics"* or *pseudo-epoch states*, where empirical accelerations
-    are represented as estimated solve-for parameters within the batch state
-    vector. In this approach, first-order Gauss–Markov or piecewise-constant
-    stochastic accelerations are parameterized over predefined intervals and
-    estimated simultaneously with the orbital state.
+    *"stochastics"*, where empirical accelerations are represented as
+    estimated solve-for parameters: first-order Gauss–Markov or
+    piecewise-constant accelerations parameterized over predefined
+    intervals (``a_pfogm``, ``a_ppoly``) and estimated simultaneously with
+    the orbital state. Each batch contributes columns to the design matrix
+    :math:`A_k = H_k \\Phi_{k,0}`.
 
-    Each stochastic parameter contributes additional columns to the design
-    matrix
-
-    .. math::
-
-        A_k = H_k \\Phi_{k,0},
-
-    allowing the batch filter to recover time-varying empirical
-    accelerations without performing intermediate sequential covariance
-    updates. This formulation is commonly referred to as a
-    *pseudo-epoch-state filter* and is preferred when the stochastic signal
-    can be adequately represented by deterministic parameters over the data
-    arc.
+    With :attr:`FilterSettings.stochastic_batches` (the default) the normal
+    equations do not hold every batch for the whole arc. Once a batch's
+    window has closed its columns are :math:`\\Phi_{PP} G` at every later
+    epoch, with :math:`P` the states that are not batches and
+    :math:`G = \\Phi_{PP}^{-1} \\Phi_{Pg}` fixed at the window's end, so the
+    pseudo-epoch state :math:`\\tilde x = x_0 + \\sum G p` carries its effect
+    on the later data (Bierman 1977, appendix VII.B): the normal equations
+    are moved onto it and the batch is taken out, its rows kept. They hold
+    the pseudo-epoch state, the batches active at the current epoch and the
+    permanent states, and the whole state's normal equations are put back
+    together from the kept rows where the filter solves, at a node and at
+    the end: the solution is the one with every batch in the state. The
+    per-epoch covariances hold the states active at their epoch
+    (:meth:`SolutionOD.covariance_at` lays them over the full state).
 
     Parameters
     ----------
@@ -107,9 +110,11 @@ class LSB(FilterOD):
         Directory for the trajectory BSP file.
     overwrite_traj : bool, optional
         If ``True``, overwrite any existing trajectory file.
-    verbose : bool, optional
-        If ``False``, silence the printout of the propagation run at
-        construction. Defaults to ``True``.
+    verbose : int, bool or None, optional
+        Verbosity of the construction, as in :class:`~scarabaeus.Verbosity`:
+        0 prints nothing, 1 one line, 2 the banners and progress bars of the
+        propagation and of every dataset. Defaults to ``None``, the library
+        default.
 
     Raises
     ------
@@ -159,7 +164,7 @@ class LSB(FilterOD):
         traj_name: Optional[str] = None,
         traj_dir: Optional[str] = None,
         overwrite_traj: bool = True,
-        verbose: bool = True,
+        verbose: int | bool | None = None,
     ):
         super().__init__(
             propagator,
@@ -171,10 +176,8 @@ class LSB(FilterOD):
             verbose=verbose,
         )
 
-        print("")
-        print("=" * 80)
-        print("Initializing Least Squares Batch (LSB) filter...")
-        print("=" * 80)
+        if Verbosity.resolve(verbose) >= Verbosity.SUMMARY:
+            print(self._setup_summary())
 
     def _compute(
         self,
@@ -265,9 +268,30 @@ class LSB(FilterOD):
         # Extract spacecraft times
         measurement_times, event_times, timeline_times = self._build_timeline()
 
+        # Stochastic batches (FilterSettings.stochastic_batches): the normal
+        # equations hold only the epoch state, the batches active at the
+        # current epoch and the permanent states (see FilterOD, "Stochastic
+        # batches in a batch filter"), none of the batches yet
+        # [Mxc | bx] as one block of further columns, the info vector last
+        def pack(Mxc, bx):
+            bx = np.asarray(bx, dtype=float).reshape(-1, 1)
+            return np.hstack((Mxc, bx)) if self.has_consider else bx
+
+        def unpack(columns):
+            if self.has_consider:
+                return columns[:, :-1], columns[:, -1:]
+            return None, columns
+
+        self._stochastic_init(P0, dx_bar_0[self.idx_est] if self.has_consider else dx_bar_0)
+        stoch = self._stochastic is not None
+        if stoch:
+            # Take out the batches not entered yet (none closed at the start)
+            Mxx, columns = self._epoch_state_leg("normal", Mxx, pack(Mxc if self.has_consider else None, bx))
+            Mxc, bx = unpack(columns)
+
         # Iterate through measurements
-        print("")
-        print("LS-Batch: measurements iteration initialization...")
+        if printOutput:
+            Verbosity.heading("LSB: processing the measurements")
         for k in range(len(timeline_times)):
             current_time = timeline_times[k]
             idx_match = np.where(measurement_times == current_time)[0]
@@ -282,11 +306,36 @@ class LSB(FilterOD):
                     counter_events += 1
                     self.flag_node = True
                     self.update_flag = False
-                    print(
-                        f"Event detected at the epoch {current_time} [TDB]: re-initializing the filter at this epoch."
-                    )
+                    if printOutput:
+                        self._print_event(current_time)
                     # Update size of the state vector (n)
                     self.n = self.legs_n[counter_events]
+
+            # STM at this epoch, fetched once when the data or a leaving
+            # batch need it
+            stm_at_epoch = {}
+
+            def epoch_stm():
+                if "STM" not in stm_at_epoch:
+                    stm_at_epoch["STM"] = (
+                        self.trajectory.get_STM_sequence(
+                            epoch=float(current_time), idx_leg=counter_events
+                        )
+                        if self.flag_sequence
+                        else self.trajectory.get_STM(epoch=current_time, idx=k)
+                    )
+                return stm_at_epoch["STM"]
+
+            # Batches entering/leaving at this epoch, before its data
+            if stoch and not self.flag_node:
+                Mxx, columns = self._epoch_state_step(
+                    k,
+                    current_time,
+                    Mxx,
+                    pack(Mxc, bx),
+                    lambda: self._split_stm_phi_psi(epoch_stm())[0],
+                )
+                Mxc, bx = unpack(columns)
 
             #### Extract Measurement Data for Epoch t2 ####
             block = None
@@ -303,20 +352,7 @@ class LSB(FilterOD):
             # If update flag
             if self.update_flag:
                 # Extract STM
-                if self.flag_sequence is True:
-                    k_offset = (
-                        sum(len(stm) for stm in self.trajectory._STMs[:counter_events])
-                        - counter_events
-                    )
-                    idx_leg = counter_events
-                    idx_in_leg = k - k_offset  # within-leg sample index
-
-                    STM_k = self.trajectory.get_STM_sequence(
-                        epoch=float(current_time),
-                        idx_leg=idx_leg,  # crucial for sequence
-                    )
-                else:
-                    STM_k = self.trajectory.get_STM(epoch=current_time, idx=k)
+                STM_k = epoch_stm()
 
                 # Split STM / H in estimated and considered
                 Phi_k, Psi_k, Phi_c_k = self._split_stm_phi_psi(STM_k)
@@ -330,8 +366,9 @@ class LSB(FilterOD):
                 # Inverse of measurement covariance (W matrix)
                 W = self._safe_inv(measurement_covariance)
 
-                # Map partials back to the epoch
-                Ax = Hx @ Phi_k
+                # Map partials back to the epoch (with stochastic batches, on
+                # the states the normal equations hold)
+                Ax = self._epoch_state_columns(Hx, Phi_k) if stoch else Hx @ Phi_k
                 if self.has_consider:
                     Ac = Hx @ Psi_k + Hc @ Phi_c_k
 
@@ -354,13 +391,25 @@ class LSB(FilterOD):
                         * 100
                     )
                     norm_nv = np.linalg.norm(bx)
-                    print(
-                        f"[{epoch: .2f} TDB | {progress:5.1f}%] "
-                        f"‖normal_vector‖ = {norm_nv:.4e}"
-                    )
+                    self._print_epoch(epoch, progress, {"‖normal vector‖": norm_nv})
 
             # If node augment deviation and covariance information
             if getattr(self, "flag_node", False):
+                if stoch:
+                    # The batches leaving at the node, at the end of the leg,
+                    # then the normal equations of the leg's whole state
+                    Mxx, columns = self._epoch_state_step(
+                        k,
+                        current_time,
+                        Mxx,
+                        pack(Mxc, bx),
+                        lambda: self._split_stm_phi_psi(
+                            self.trajectory.get_stored_STM(-1, idx_leg=counter_events - 1)
+                        )[0],
+                    )
+                    Mxx, columns = self._epoch_state_full(Mxx, columns)
+                    Mxc, bx = unpack(columns)
+
                 # solve current leg at t0 (estimated-only, and keep Schur blocks if consider)
                 prev_n = self.legs_n[counter_events - 1]
 
@@ -380,12 +429,15 @@ class LSB(FilterOD):
                     Pc_leg = Pxx_leg + Sxc @ Pcc_bar_0 @ Sxc.T
 
                     # Store covariances:
-                    # - "no-consider" full block (x,c) but with x part = Pxx_leg (not inflated)
-                    P_leg_full = np.block([[Pxx_leg, Pxc_leg], [Pxc_leg.T, Pcc_leg]])
+                    # - "no-consider" full block (x,c): x part = Pxx_leg (not
+                    #   inflated) and Pcc, uncorrelated
+                    P_leg_full = self._no_consider_covariance(
+                        self.idx_est, self.idx_con, Pxx_leg, Pcc_leg
+                    )
 
                     # - "consider-inflated" covariance block (x inflated)
-                    P_cons_leg_full = np.block(
-                        [[Pc_leg, Pxc_leg], [Pxc_leg.T, Pcc_leg]]
+                    P_cons_leg_full = self._joint_covariance(
+                        self.idx_est, self.idx_con, Pc_leg, Pxc_leg, Pcc_leg
                     )
 
                     # Full-sized deviation, considered states at zero, so that it
@@ -410,16 +462,13 @@ class LSB(FilterOD):
                 )
 
                 # propagate to node with the last STM of prev leg
-                STM_k_prev_leg = self.trajectory._STMs[counter_events - 1][-1].reshape(
-                    prev_n, prev_n
-                )
+                STM_k_prev_leg = self.trajectory.get_stored_STM(-1, idx_leg=counter_events - 1)
                 last_STM_legs.append(STM_k_prev_leg)
 
                 dx_node_pre = STM_k_prev_leg @ deviation_0_legs[-1]
                 # Covariance of the errors at the node: with consider states the
                 # joint one, whose estimated block is the consider-inflated Pc.
-                # P_leg_full pairs the conditional Pxx with Pxc and Pcc and need
-                # not be positive definite.
+                # P_leg_full drops the leg's correlation with them.
                 P_node_pre = (
                     STM_k_prev_leg
                     @ (P_cons_leg_full if self.has_consider else covariance_0_legs[-1])
@@ -456,6 +505,21 @@ class LSB(FilterOD):
 
                 bx = np.atleast_2d(bx).reshape(-1, 1)
 
+                if stoch:
+                    # Back to the states the new leg's normal equations hold,
+                    # with the shadow of the others from the node solution
+                    columns = pack(Mxc, bx)
+                    shadow_dx, shadow_var = self._epoch_state_shadow("normal", Mxx, columns)
+                    # New leg's layout, then the batches due at the node epoch
+                    self._stochastic_leg(counter_events, shadow_dx, shadow_var)
+                    enter, drop = self._stochastic_step(current_time)
+                    self._stochastic_commit(
+                        k, enter, drop, shadow_dx[drop], shadow_var[drop]
+                    )
+                    # Restart the epoch state from the new leg's whole array
+                    Mxx, columns = self._epoch_state_leg("normal", Mxx, columns)
+                    Mxc, bx = unpack(columns)
+
                 # Reset flags after node
                 self.flag_node = False
                 self.update_flag = True
@@ -464,6 +528,11 @@ class LSB(FilterOD):
         # definition: SolutionOD maps final estimates back through it
         self._node_deviations = deviation_node_legs
         self._node_covariances = covariance_node_legs
+
+        # The normal equations of the last leg's whole state
+        if stoch:
+            Mxx, columns = self._epoch_state_full(Mxx, pack(Mxc, bx))
+            Mxc, bx = unpack(columns)
 
         # Solve for final state deviation and covariance
         if self.covariance_analysis:
@@ -483,8 +552,11 @@ class LSB(FilterOD):
             full_dev = np.zeros((self.n, 1))
             full_dev[self.idx_est, :] = dx_hat
 
-            P_full = np.block([[Pxx_hat, Pxc], [Pxc.T, Pcc]])
-            P_cons_full = np.block([[Pc, Pxc], [Pxc.T, Pcc]])
+            # no-consider: Pxx and Pcc, uncorrelated
+            P_full = self._no_consider_covariance(
+                self.idx_est, self.idx_con, Pxx_hat, Pcc
+            )
+            P_cons_full = self._joint_covariance(self.idx_est, self.idx_con, Pc, Pxc, Pcc)
 
             deviation_0_legs.append(full_dev)
             covariance_0_legs.append(P_full)
@@ -542,12 +614,22 @@ class LSB(FilterOD):
                 last_leg_deviation = prev_leg_deviation_t0
                 last_leg_covariance = prev_leg_covariance_t0
 
+        # Per leg, the full covariance its history rows are mapped from, which
+        # the rows do not hold with stochastic batches (SolutionOD)
+        mapped = self.flag_sequence and map_back_sequence
+        self.covariance_epoch = list(covariance_0_legs_mapped if mapped else covariance_0_legs)
+        self.covariance_consider_epoch = list(
+            covariance_consider_0_legs_mapped if mapped else covariance_consider_0_legs
+        )
+
         # Map the final leg state deviation and covariance to all times
         counter_events = 0
         if self.flag_sequence:
             self.n = self.legs_n[0]
-        print("")
-        print("LS-Batch: state and covariance mapping initialization...")
+        if printOutput:
+            Verbosity.heading("LSB: mapping the state and covariance")
+        # Per-leg batch windows for _epoch_state_held
+        held_cache = {}
         for k in range(len(timeline_times)):
             current_time = timeline_times[k]
             idx_match = np.where(measurement_times == current_time)[0]
@@ -561,9 +643,8 @@ class LSB(FilterOD):
                 if current_time == self.events_epochs[counter_events]:
                     counter_events += 1
                     self.flag_node = True
-                    print(
-                        f"Event detected at the epoch {current_time} [TDB]: re-initializing the filter at this epoch."
-                    )
+                    if printOutput:
+                        self._print_event(current_time)
                     self.n = self.legs_n[counter_events]
 
             #### Extract Measurement Data for Epoch t2 ####
@@ -580,23 +661,12 @@ class LSB(FilterOD):
 
             # Extract STM
             if self.flag_sequence is True:
-                k_offset = (
-                    sum(len(stm) for stm in self.trajectory._STMs[:counter_events])
-                    - counter_events
-                )
-                idx_leg = counter_events
-                idx_in_leg = k - k_offset  # within-leg sample index
-
                 STM_k = self.trajectory.get_STM_sequence(
                     epoch=float(current_time),
-                    idx_leg=idx_leg,  # crucial for sequence
+                    idx_leg=counter_events,
                 )
             else:
                 STM_k = self.trajectory.get_STM(epoch=current_time, idx=k)
-
-            # Split STM / H in estimated and considered
-            # Phi_k, Psi_k = self._split_stm_phi_psi(STM_k)
-            # Hx, Hc = self._split_partials_hx_hc(partials)
 
             # Map state deviation and covariance
             if self.flag_sequence and map_back_sequence:
@@ -619,6 +689,19 @@ class LSB(FilterOD):
                 P, P_cons = self._split_consider_covariance(
                     counter_events, STM_k @ P_cons @ STM_k.T
                 )
+
+            if stoch:
+                # Keep the states the normal equations held at this epoch,
+                # the others at their variance (covariance_at lays them out)
+                states = self._epoch_state_held(counter_events, float(current_time), held_cache)
+                # Full mapped covariance here: variances of the others as fill
+                fill = np.diag(P).copy()
+                fill[states] = np.nan
+                P = P[np.ix_(states, states)]
+                if P_cons is not None:
+                    P_cons = P_cons[np.ix_(states, states)]
+                self.covariance_states.append(states)
+                self.covariance_fill.append(fill)
 
             # Store results
             self.state_deviation_history.append(dx)
@@ -664,17 +747,14 @@ class LSB(FilterOD):
                     norm_postfit = np.linalg.norm(postfit)
                     mean_sigma = float(np.mean(sigmas))
 
-                    print(
-                        f"[{epoch:.2f} TDB | {progress:5.1f}%] "
-                        f"‖prefit‖={norm_prefit:.4e}   "
-                        f"‖postfit‖={norm_postfit:.4e}   "
-                        f"tr(P)={trace_P:.4e}   "
-                        f"⟨σ⟩={mean_sigma:.2e}"
-                    )
+                    self._print_epoch(epoch, progress, {
+                        "‖prefit‖": norm_prefit,
+                        "‖postfit‖": norm_postfit,
+                        "tr(P)": trace_P,
+                        "⟨σ⟩": mean_sigma,
+                    })
                 else:
-                    print(
-                        f"[{epoch:.2f} TDB | {progress:5.1f}%] " f"tr(P)={trace_P:.4e}"
-                    )
+                    self._print_epoch(epoch, progress, {"tr(P)": trace_P})
 
         # Post-process residuals
         if not self.covariance_analysis:

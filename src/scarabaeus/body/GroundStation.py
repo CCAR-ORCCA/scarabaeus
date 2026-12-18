@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Orbital Research Cluster for Celestial Applications (ORCCA) Lab, University of Colorado at Boulder
 # SPDX-License-Identifier: ISC
 from scarabaeus import (Body, Spacecraft, EpochArray, SpiceManager, ArrayWUnits, ArrayWFrame,
-                        Dimensions, Frame, Units)
+                        Frame, Units)
 from scarabaeus.utils.Utils import Utils
 import scarabaeus.utils.NumpyWrapper as np
 import spiceypy as spice
@@ -54,6 +54,13 @@ class GroundStation(Body):
         Small orientation correction to the loaded body-fixed frame, from
         :meth:`~scarabaeus.BodyOrientation.earth_correction`. Absolute EOPs
         are loaded as a PCK instead. See :attr:`body_orientation`.
+    mount_type : str, optional
+        Antenna mount, one of :attr:`MOUNT_TYPES`; fixes the primary axis of
+        the axis-offset correction. Defaults to ``None``. See
+        :attr:`mount_type`.
+    axis_offset : ArrayWUnits or float, optional
+        Distance between the primary and secondary antenna axes. Bare values
+        are km. Defaults to ``None``, no offset. See :attr:`axis_offset`.
 
     See Also
     --------
@@ -70,19 +77,22 @@ class GroundStation(Body):
     ROTATION_PARTIAL_UNITS = (km / rad,) * 3 + (km / sec / rad,) * 3
     """Row units of a state Jacobian per radian of rotation or pole angle."""
 
-    POLE_PM_PARTIAL_UNITS = (km / (deg / day),) * 3 + (
-        Units(Dimensions([0, 1, 0, -1]), [0., km.scales[1] * day.scales[2], 0., deg.scales[3]]),) * 3
+    POLE_PM_PARTIAL_UNITS = (km / (deg / day),) * 3 + (km / sec / (deg / day),) * 3
     """Row units of the ``pole_pm`` column of :meth:`iau_pole_partials`, per
-    deg/day. The velocity rows are (km/s)/(deg/day): time cancels there, and
-    :class:`~scarabaeus.Units` keeps no scale for a cancelled dimension, so
-    the day-to-second factor is carried by the length scale."""
+    deg/day. Time cancels in the velocity rows, (km/s)/(deg/day); the
+    day-to-second factor it leaves goes on the length scale."""
+
+    MOUNT_TYPES = ("AZ-EL", "HA-DEC", "X-Y-N", "X-Y-E")
+    """Antenna mounts of :attr:`mount_type`, named by their fixed primary axis:
+    the local geodetic vertical, the body spin axis, local north and local east
+    (Moyer 2000, Ch. 10)."""
 
     # region Constructor
     def __init__(self, name: str, spice_id: int | str = None, *,
                  central_body="EARTH", body_fixed_frame="ITRF93", body_fixed_position=None,
                  body_fixed_velocity=None, position_epoch=None,
                  surface_displacement=None, barycentric_transformation=False,
-                 body_orientation=None):
+                 body_orientation=None, mount_type=None, axis_offset=None):
         # Parent class initializations
         super().__init__(name, spice_id)
 
@@ -95,6 +105,8 @@ class GroundStation(Body):
         self.position_epoch = position_epoch
         self.surface_displacement = surface_displacement
         self.barycentric_transformation = barycentric_transformation
+        self.mount_type = mount_type
+        self.axis_offset = axis_offset
 
     class MissingPositionEpochError(Exception):
         """A station was given a :attr:`body_fixed_velocity` but no
@@ -134,7 +146,8 @@ class GroundStation(Body):
         **kwargs
             Passed to the constructor, e.g. ``body_fixed_velocity``,
             ``position_epoch``, ``surface_displacement``,
-            ``barycentric_transformation`` or ``body_orientation``.
+            ``barycentric_transformation``, ``body_orientation``,
+            ``mount_type`` or ``axis_offset``.
 
         Returns
         -------
@@ -423,6 +436,65 @@ class GroundStation(Body):
     def body_fixed_frame(self, value):
         self._body_fixed_frame = str(getattr(value, "name", value))
 
+    @property
+    def mount_type(self):
+        """Antenna mount of this station, one of :attr:`MOUNT_TYPES`, or None.
+
+        Fixes the direction of the antenna primary axis, see
+        :meth:`antenna_axis`, which the axis-offset correction needs. Assign a
+        mount name, case-insensitive, or None for a station whose light time
+        carries no axis-offset correction.
+        """
+        return self._mount_type
+
+    @mount_type.setter
+    def mount_type(self, value):
+        if value is None:
+            self._mount_type = None
+            return
+        # Mount names are matched case-insensitively and stored upper case
+        value = str(value).upper()
+        if value not in self.MOUNT_TYPES:
+            raise ValueError(f"mount_type must be one of {self.MOUNT_TYPES}, not {value!r}")
+        self._mount_type = value
+
+    @property
+    def axis_offset(self):
+        r"""Distance between the primary and secondary antenna axes in km, or None.
+
+        The fixed reference point of the station lies on the primary axis; the
+        signal path ends on the secondary axis, a distance :math:`b` from it
+        and perpendicular to the primary axis :math:`\hat a`, see
+        :meth:`antenna_axis`. The light time at the transmit and receive
+        epochs changes by
+
+        .. math::
+
+            \Delta_A = -\frac{b}{c}\sqrt{1-(\hat a\cdot\hat s)^2},
+
+        with :math:`\hat s` the pointing direction (Moyer 2000, Ch. 10). The
+        correction needs :attr:`mount_type`. This is the nominal value; an
+        estimated ``gs_axis_offset_[tag]`` replaces it. Returns a copy. Assign
+        a nonnegative finite length (ArrayWUnits or km value), or None.
+        """
+        if self._axis_offset is None:
+            return None
+        return ArrayWUnits(self._axis_offset, km)
+
+    @axis_offset.setter
+    def axis_offset(self, value):
+        if value is None:
+            self._axis_offset = None
+            return
+        # Strip units: stored as a float in km
+        if hasattr(value, "convert_to"):
+            value = value.convert_to(km).values
+        value = np.asarray(value, dtype=float)
+        # One finite distance between the axes; a negative one has no meaning
+        if value.size != 1 or not np.all(np.isfinite(value)) or value.reshape(-1)[0] < 0:
+            raise ValueError("axis_offset must be a nonnegative finite length")
+        self._axis_offset = float(value.reshape(-1)[0])
+
     def _undisplaced_state(self, epoch: float) -> np.ndarray:
         """Body-fixed state of this station before any surface displacement.
 
@@ -622,6 +694,71 @@ class GroundStation(Body):
                                                 [cosine, -sine, 0.], [0., 0., 0.]])
         return basis, derivative
 
+    def antenna_axis(self, epoch, frame=None) -> np.ndarray:
+        r"""Return the unit vector along the fixed primary axis of the antenna.
+
+        Parameters
+        ----------
+        epoch : EpochArray or float
+            Single epoch; a float is TDB seconds past J2000.
+        frame : Frame or str, optional
+            Output SPICE frame. Defaults to :attr:`body_fixed_frame`.
+
+        Returns
+        -------
+        numpy.ndarray
+            Unitless (3,) direction. In body-fixed axes, with :math:`\phi` and
+            :math:`\lambda` the geodetic latitude and longitude of the
+            station on the reference ellipsoid of :attr:`central_body` (PCK
+            ``RADII``),
+
+            * AZ-EL, vertical: :math:`(\cos\phi\cos\lambda, \cos\phi\sin\lambda, \sin\phi)`,
+            * HA-DEC, spin axis: :math:`(0, 0, 1)`,
+            * X-Y-N, north: :math:`(-\sin\phi\cos\lambda, -\sin\phi\sin\lambda, \cos\phi)`,
+            * X-Y-E, east: :math:`(-\sin\lambda, \cos\lambda, 0)`.
+
+            Its sign does not enter the axis-offset correction.
+
+        Raises
+        ------
+        ValueError
+            If :attr:`mount_type` is None.
+
+        Notes
+        -----
+        The axis is fixed to the ground, so it follows the nominal position,
+        :meth:`nominal_state`. An estimated location correction
+        :math:`\Delta r` would tilt it by :math:`|\Delta r|/R`, changing the
+        path by at most :math:`b\,|\Delta r|/R`, about 1e-6 m for a 1 m
+        correction and :math:`b` = 7 m; that dependence is neglected.
+        """
+        if self._mount_type is None:
+            raise ValueError(f"{self.name} has no mount_type to fix its antenna axis")
+        # TDB seconds; output axes default to the body-fixed frame
+        epoch = float(getattr(epoch, "et", epoch))
+        frame = getattr(frame, "name", frame) or self.body_fixed_frame
+        if self._mount_type == "HA-DEC":
+            # Polar mount: the primary axis is parallel to the spin axis
+            axis = np.array([0., 0., 1.])
+        else:
+            # The other mounts are local directions on the reference ellipsoid
+            center = getattr(self.central_body, "spice_id", self.central_body)
+            radii = np.asarray(spice.bodvrd(str(center), "RADII", 3)[1], dtype=float)
+            flattening = (radii[0] - radii[2]) / radii[0]
+            # Geodetic longitude and latitude of the nominal station position
+            longitude, latitude, _ = spice.recgeo(self._nominal_state(epoch)[:3],
+                                                  radii[0], flattening)
+            cos_lon, sin_lon = np.cos(longitude), np.sin(longitude)
+            cos_lat, sin_lat = np.cos(latitude), np.sin(latitude)
+            # Up (ellipsoid normal), north and east of the local geodetic frame
+            axis = {"AZ-EL": np.array([cos_lat*cos_lon, cos_lat*sin_lon, sin_lat]),
+                    "X-Y-N": np.array([-sin_lat*cos_lon, -sin_lat*sin_lon, cos_lat]),
+                    "X-Y-E": np.array([-sin_lon, cos_lon, 0.])}[self._mount_type]
+        if frame == self.body_fixed_frame:
+            return axis
+        # Fixed to the ground, so it turns with the body into any other frame
+        return spice.pxform(self.body_fixed_frame, frame, epoch) @ axis
+
     def state_correction(self, epoch, frame="J2000", *,
                          location=None, location_frame=None,
                          cylindrical: bool = False, rotation_vector=None) -> ArrayWFrame:
@@ -723,6 +860,60 @@ class GroundStation(Body):
             return np.zeros(3)
         return np.asarray(spice.spkezr(str(centre), float(epoch), frame, "NONE",
                                        str(getattr(origin, "name", origin)))[0])[:3]
+
+    def _station_positions(self, epochs, frame, origin) -> np.ndarray:
+        """Nominal positions of this station relative to ``origin`` at many epochs.
+
+        The batched form of ``_nominal_state(t, frame)[:3] + _centre_offset(t,
+        frame, origin)`` for every ``t``: the same SPICE calls, made once for
+        all epochs instead of once per epoch, and the same arithmetic, so the
+        numbers are the same. A station with a surface displacement or the
+        barycentric transformation, whose models take one epoch at a time, is
+        evaluated epoch by epoch.
+
+        Parameters
+        ----------
+        epochs : array_like
+            TDB seconds past J2000, shape (N,).
+        frame : str or Frame
+            Axes of the result; ``None`` means :attr:`body_fixed_frame`.
+        origin : str or int or Body
+            Observing body, as a SPICE name or ID or an object with a ``name``.
+
+        Returns
+        -------
+        numpy.ndarray
+            Positions in km, shape (N, 3).
+        """
+        # Epochs as a flat float array
+        ets = np.atleast_1d(np.asarray(epochs, dtype=float)).ravel()
+        # Displacement models take one epoch at a time: no batching
+        if self._surface_displacements or self._barycentric_transformation:
+            return np.array([self._nominal_state(t, frame)[:3] + self._centre_offset(t, frame, origin)
+                             for t in ets]).reshape(-1, 3)
+        # Frame name; None means the body-fixed frame
+        frame = getattr(frame, "name", frame) or self.body_fixed_frame
+        if self._body_fixed_position is not None or self._body_fixed_velocity is not None:
+            # Table coordinates: arithmetic only (and the same errors as one epoch)
+            states = np.array([self._undisplaced_state(t) for t in ets]).reshape(-1, 6)
+        else:
+            # Kernel station: one SPICE call for all epochs, body-fixed
+            center = getattr(self.central_body, "spice_id", self.central_body)
+            states = np.asarray(spice.spkezr(str(self.spice_id), ets, self.body_fixed_frame,
+                                             "NONE", str(center))[0], dtype=float).reshape(-1, 6)
+        # Rotate body-fixed states into the requested frame
+        if frame != self.body_fixed_frame:
+            rotations = np.asarray(spice.sxform(self.body_fixed_frame, frame, ets)).reshape(-1, 6, 6)
+            states = np.array([rotation @ state for rotation, state in zip(rotations, states)]).reshape(-1, 6)
+        # Positions only, relative to the central body
+        positions = states[:, :3]
+        centre = getattr(self.central_body, "spice_id", self.central_body)
+        origin = str(getattr(origin, "name", origin))
+        # Shift to the requested origin when it is not the central body
+        if spice.bods2c(str(centre)) != spice.bods2c(origin):
+            positions = positions + np.asarray(
+                spice.spkezr(str(centre), ets, frame, "NONE", origin)[0], dtype=float).reshape(-1, 6)[:, :3]
+        return positions
 
     def _rotation_vector(self, extra=None) -> np.ndarray:
         """Total body-fixed correction rotation applied to this station.
@@ -1391,6 +1582,8 @@ class GroundStation(Body):
         return_angles: bool = False,
         frame: str = "J2000",
         origin: str = "EARTH",
+        *,
+        target_position=None,
     ):
         """
         Determines if a spacecraft is visible to the ground station given an elevation
@@ -1437,6 +1630,13 @@ class GroundStation(Body):
         origin : str, optional
             Observer body for SPICE state queries.  Defaults to ``'EARTH'``.
 
+        target_position : array_like, shape (N, 3), optional
+            Position of ``target`` relative to ``origin`` in ``frame``, km, one
+            row per epoch, as ``spkezr`` gives it. Pass it to skip the SPICE
+            query when several stations look at the same target over the same
+            epochs (:meth:`~scarabaeus.Plotting.plot_tracking_timeline`).
+            Defaults to ``None``: queried here.
+
         Returns
         -------
         visible : bool or np.ndarray of bool
@@ -1453,33 +1653,37 @@ class GroundStation(Body):
             returned if ``return_angles = True``.
         """
 
+        # Epochs as TDB seconds; remember a scalar input
         epoch_vals = np.atleast_1d(epoch.times.values)
         scalar_input = epoch_vals.size == 1
         et_arr = epoch_vals.astype(float)
 
-        # Vectorised SPICE queries — one list-comprehension per body avoids
-        # Python-loop overhead from SpiceManager wrappers. The station goes
-        # through nominal_state so a table-defined station, which has no SPK of
-        # its own, is visible on the same footing as a kernel one.
-        obs_pos = np.array(
-            [self._nominal_state(t, frame)[:3] + self._centre_offset(t, frame, origin)
-             for t in et_arr]
-        )
-        tgt_pos = np.array(
-            [
-                spice.spkezr(str(target.spice_id), t, frame, "None", origin)[0][:3]
-                for t in et_arr
-            ]
-        )
+        # One SPICE call per body for all epochs. The station goes through its
+        # nominal state so a table-defined station, which has no SPK of its
+        # own, is visible on the same footing as a kernel one.
+        obs_pos = self._station_positions(et_arr, frame, origin)
+        # Target position: queried here, or given by the caller
+        if target_position is None:
+            tgt_pos = np.asarray(
+                spice.spkezr(str(target.spice_id), et_arr, frame, "None", origin)[0], dtype=float
+            ).reshape(-1, 6)[:, :3]
+        else:
+            tgt_pos = np.asarray(target_position, dtype=float).reshape(-1, 3)
+            if tgt_pos.shape[0] != et_arr.size:
+                raise ValueError(
+                    f"target_position has {tgt_pos.shape[0]} rows for {et_arr.size} epochs")
 
+        # Line of sight from the station to the target
         delta = tgt_pos - obs_pos  # (N, 3)
         obs_norm = np.linalg.norm(obs_pos, axis=1)  # (N,)
         delta_norm = np.linalg.norm(delta, axis=1)  # (N,)
 
+        # Elevation: 90 deg minus the angle from the local vertical
         cos_theta = np.sum(delta * obs_pos, axis=1) / (obs_norm * delta_norm)
         cos_theta = np.clip(cos_theta, -1.0, 1.0)
         elevation = np.degrees(np.pi / 2.0 - np.arccos(cos_theta))  # (N,)
 
+        # Visible above the elevation mask
         visible_out = elevation >= elevation_mask  # bool array (N,)
 
         if scalar_input:
@@ -1495,6 +1699,7 @@ class GroundStation(Body):
             delta_unit - np.sum(delta_unit * obs_unit, axis=1)[:, None] * obs_unit
         )
 
+        # Local north: the frame's z axis projected onto the horizon
         z_axis = np.array([0.0, 0.0, 1.0])
         north = z_axis - np.sum(z_axis * obs_unit, axis=1)[:, None] * obs_unit
         north_norm = np.linalg.norm(north, axis=1)
@@ -1502,6 +1707,7 @@ class GroundStation(Body):
         north[~degenerate] /= north_norm[~degenerate, None]
         north[degenerate] = np.array([1.0, 0.0, 0.0])
 
+        # Azimuth clockwise from north, in [0, 360)
         east = np.cross(obs_unit, north)  # (N, 3)
         azimuth = (
             np.degrees(

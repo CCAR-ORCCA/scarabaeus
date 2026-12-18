@@ -5,6 +5,7 @@ import os
 from typing import Literal
 from scarabaeus import MeasurementEditing
 from scarabaeus.utils.Serialization import dump, load, format_suffix
+from scarabaeus.utils.Verbosity import Verbosity
 
 
 class _LoadedFilterDataSet:
@@ -140,6 +141,9 @@ class FilterDataManager:
         self._datasets = datasets
         self._indices_by_t2 = None
         self._datasets_names = []
+        # Each dataset's fields as arrays, one row per measurement (see
+        # _dataset_columns)
+        self._columns = {}
 
         if self._datasets:
             self._indices_by_t2 = self._combine_indices_by_t2(self._datasets)
@@ -206,6 +210,7 @@ class FilterDataManager:
     def datasets(self, value) -> None:
         """Set the list of datasets and rebuild indices."""
         self._datasets = value
+        self._columns = {}
         if self._datasets:
             self._indices_by_t2 = self._combine_indices_by_t2(self._datasets)
         else:
@@ -344,8 +349,64 @@ class FilterDataManager:
             )
         return rows.reshape(-1)
 
-    @staticmethod
-    def _create_combined_from_indices(indices_by_t2):
+    # The per-measurement fields a combined block reads, in its order
+    _SCALAR_FIELDS = ("t1", "t2", "t3", "observed", "computed", "residuals", "sigma", "outlier_flag")
+
+    def _dataset_columns(self, dset) -> dict:
+        """
+        The fields of ``dset`` a combined block reads, as arrays with one row
+        per measurement: each scalar field flat (see :meth:`_scalar_column`)
+        and the partials as one 2-D array.
+
+        Built once per dataset and kept: a block is a row selection of them,
+        so assembling one costs what it selects, not the whole dataset. A
+        field the dataset replaces (an edited ``outlier_flag``, new sigmas)
+        is read again.
+
+        Returns
+        -------
+        dict
+            Field name to array.
+        """
+        fields = self._SCALAR_FIELDS + ("partials",)
+        sources = tuple(dset.data[key] for key in fields)
+        # Reuse while every field is the same object it was built from
+        cached = self._columns.get(id(dset))
+        if cached is not None and all(a is b for a, b in zip(cached[1], sources)):
+            return cached[2]
+
+        columns = {
+            key: FilterDataManager._scalar_column(dset, key, slice(None))
+            for key in self._SCALAR_FIELDS
+        }
+        # Partials always 2-D: one row per measurement
+        partials = dset.data["partials"]
+        if isinstance(partials, np.ndarray) and partials.dtype != object:
+            part_block = np.atleast_2d(partials)
+        else:
+            # Ragged list of rows
+            rows = [np.asarray(p).ravel() for p in partials]
+            widths = np.array([r.size for r in rows], dtype=int)
+
+            w_min = int(widths.min())
+            w_max = int(widths.max())
+
+            if w_min == w_max:
+                part_block = np.vstack(rows)
+            else:
+                # Treat shorter rows as missing trailing columns -> fill with zeros
+                # This is safe ONLY if the column ordering is consistent and the missing params are at the end.
+                part_block = np.zeros((len(rows), w_max), dtype=float)
+                for i, r in enumerate(rows):
+                    if r.size == 0:
+                        continue
+                    part_block[i, : r.size] = r  # place left-aligned
+        columns["partials"] = part_block
+        # The dataset itself is kept too, so its id is not reused meanwhile
+        self._columns[id(dset)] = (dset, sources, columns)
+        return columns
+
+    def _create_combined_from_indices(self, indices_by_t2):
         """
         Construct the combined measurement structure (numeric arrays, stacked partials, list fields)
         from indices grouped by t2.
@@ -364,21 +425,10 @@ class FilterDataManager:
         # Process each t2 group
         for t2_val in t2_keys:
             blocks = indices_by_t2[t2_val]
-            combined_block = {
-                "t1": [],
-                "t2": [],
-                "t3": [],
-                "observed": [],
-                "computed": [],
-                "residuals": [],
-                "sigma": [],
-                "outlier_flag": [],
-                "partials": [],
-                "instruments": [],
-                "measurement_types": [],
-                "dataset_names": [],
-                "dataset_refs": [],
-            }
+            combined_block = {key: [] for key in self._SCALAR_FIELDS}
+            combined_block.update(
+                partials=[], instruments=[], measurement_types=[], dataset_names=[], dataset_refs=[]
+            )
 
             for block in blocks:
                 dset = block["dataset"]
@@ -386,57 +436,13 @@ class FilterDataManager:
                 if isinstance(idxs, (np.integer, int)):
                     idxs = [int(idxs)]
 
-                # Numeric arrays. Each of these is one scalar per measurement, so
-                # flatten to 1-D: some datasets store a field as a column vector
-                # (N, 1) while others store it flat (N,), which would otherwise make
-                # np.concatenate below fail with mismatched dimensions.
-                # _scalar_column also guards against multi-component fields (N, c>1)
-                # sneaking in unsplit, which would silently misalign with the
-                # one-per-measurement outlier_flag and blow up at the keep step.
-                combined_block["t1"].append(FilterDataManager._scalar_column(dset, "t1", idxs))
-                combined_block["t2"].append(FilterDataManager._scalar_column(dset, "t2", idxs))
-                combined_block["t3"].append(FilterDataManager._scalar_column(dset, "t3", idxs))
-                combined_block["observed"].append(
-                    FilterDataManager._scalar_column(dset, "observed", idxs)
-                )
-                combined_block["computed"].append(
-                    FilterDataManager._scalar_column(dset, "computed", idxs)
-                )
-
-                # Ensure residuals are 2D column vectors
-                combined_block["residuals"].append(
-                    FilterDataManager._scalar_column(dset, "residuals", idxs).reshape(-1, 1)
-                )
-
-                combined_block["sigma"].append(
-                    FilterDataManager._scalar_column(dset, "sigma", idxs)
-                )
-                combined_block["outlier_flag"].append(
-                    FilterDataManager._scalar_column(dset, "outlier_flag", idxs)
-                )
-
-                # Partials always 2D
-                partials = dset.data["partials"]
-                if isinstance(partials, np.ndarray) and partials.dtype != object:
-                    part_block = np.atleast_2d(partials)
-                else:
-                    rows = [np.asarray(p).ravel() for p in partials]
-                    widths = np.array([r.size for r in rows], dtype=int)
-
-                    w_min = int(widths.min())
-                    w_max = int(widths.max())
-
-                    if w_min == w_max:
-                        part_block = np.vstack(rows)
-                    else:
-                        # treat shorter rows as missing trailing columns -> fill with zeros
-                        # This is safe ONLY if the column ordering is consistent and the missing params are at the end.
-                        part_block = np.zeros((len(rows), w_max), dtype=float)
-                        for i, r in enumerate(rows):
-                            if r.size == 0:
-                                continue
-                            part_block[i, : r.size] = r  # place left-aligned
-                combined_block["partials"].append(part_block[idxs, :])
+                # One scalar per measurement, flat, and the partials 2-D (see
+                # _dataset_columns); residuals as a column vector
+                columns = self._dataset_columns(dset)
+                for key in self._SCALAR_FIELDS:
+                    combined_block[key].append(columns[key][idxs])
+                combined_block["residuals"][-1] = combined_block["residuals"][-1].reshape(-1, 1)
+                combined_block["partials"].append(columns["partials"][idxs, :])
 
                 # List fields
                 combined_block["instruments"].extend([dset.instrument] * len(idxs))
@@ -447,16 +453,7 @@ class FilterDataManager:
                 combined_block["dataset_refs"].extend([dset] * len(idxs))
 
             # Concatenate numeric arrays along rows
-            for key in [
-                "t1",
-                "t2",
-                "t3",
-                "observed",
-                "computed",
-                "residuals",
-                "sigma",
-                "outlier_flag",
-            ]:
+            for key in self._SCALAR_FIELDS:
                 combined_block[key] = np.concatenate(combined_block[key], axis=0)
 
             # Stack partials vertically
@@ -488,6 +485,8 @@ class FilterDataManager:
         """
         if not self._datasets:
             raise ValueError("No datasets provided.")
+        # Datasets may have changed: rebuild their columns on demand
+        self._columns = {}
         self._indices_by_t2 = self._combine_indices_by_t2(self._datasets)
         return self._indices_by_t2
 
@@ -666,12 +665,13 @@ class FilterDataManager:
             }
             dump(payload, file_name, fmt=fmt)
 
-            n_rejected = int(np.array(d["outlier_flag"]).sum())
-            n_total = len(np.array(d["outlier_flag"]))
-            print(
-                f"[FilterDataManager] Saved '{dset.set_name}' → {file_name}  "
-                f"({n_rejected}/{n_total} rejected)"
-            )
+            if Verbosity.resolve() >= Verbosity.FULL:
+                n_rejected = int(np.array(d["outlier_flag"]).sum())
+                n_total = len(np.array(d["outlier_flag"]))
+                print(
+                    f"FilterDataManager: dataset '{dset.set_name}' saved to {file_name}, "
+                    f"{n_rejected}/{n_total} rejected"
+                )
 
     @classmethod
     def load_dataset(cls, file_path):

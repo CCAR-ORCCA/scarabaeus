@@ -11,16 +11,11 @@
 .. role:: gold
 
 ============================
-:gold:`Scarabaeus Examples`
+:gold:`Scarabaeus Tutorials`
 ============================
 
-.. note::
-    Tutorials are currently undergoing a major overhaul and therefore the following are not guaranteed to function properly. 
-
-    This overhaul will be published soon.
-
-Jupyter notebooks that walk through Scarabaeus from first principles to
-full orbit-determination campaigns. Notebooks are organized in three tiers — **Basics**,
+Hands-on Jupyter notebooks that walk through Scarabaeus from first principles to
+full orbit-determination campaigns.  Notebooks are organized in three tiers — **Basics**,
 **Intermediate**, and **Advanced** — and can be run in order or consulted independently.
 
 Before starting, see the :ref:`tutorials primer <tuts-setup>` for setup instructions and
@@ -84,7 +79,8 @@ Advanced — Synthetic Measurements
 -----------------------------------
 Full orbit-determination pipelines driven by ideal (noise-only, no systematic errors)
 simulated range and range-rate data.  Covers batch and sequential filters, process noise,
-RTS smoothing, multi-leg arcs with impulsive maneuvers, and consider parameters.
+RTS smoothing, multi-leg arcs with impulsive maneuvers, consider parameters, and multi-arc
+estimation of parameters shared by several arcs.
 
 .. toctree::
     :hidden:
@@ -92,11 +88,13 @@ RTS smoothing, multi-leg arcs with impulsive maneuvers, and consider parameters.
 
     /_collections/tutorials/advanced_IdealMSR_BatchOD
     /_collections/tutorials/advanced_IdealMSR_SequentialOD
+    /_collections/tutorials/advanced_IdealMSR_MultiArcOD
 
 .. nbgallery::
 
     /_collections/tutorials/advanced_IdealMSR_BatchOD
     /_collections/tutorials/advanced_IdealMSR_SequentialOD
+    /_collections/tutorials/advanced_IdealMSR_MultiArcOD
 
 ----
 

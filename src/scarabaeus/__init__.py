@@ -20,7 +20,6 @@ _SUBMODULES = (
     "timeAndFrame",
     "body",
     "spacecraft",
-    "finiteBurn",
     "dynamics",
     "environment",
     "measurements",
@@ -36,6 +35,11 @@ _ALIASES = {
     # Names that live in a module named for something else, so the
     # module-name lookup in __getattr__ cannot find them on its own.
     "MeasurementType": ("scarabaeus.measurements.MeasurementRegistry", "MeasurementType"),
+    "DopplerAux": ("scarabaeus.measurements.TrackingAux", "DopplerAux"),
+    "SequentialRangingAux": ("scarabaeus.measurements.TrackingAux", "SequentialRangingAux"),
+    # The library-wide verbosity, as functions of the package
+    "set_verbosity": ("scarabaeus.utils.Verbosity", "Verbosity.set"),
+    "get_verbosity": ("scarabaeus.utils.Verbosity", "Verbosity.get"),
 }
 
 
@@ -50,7 +54,9 @@ def __getattr__(name):
             raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
         module_path, attr = _submodule_cache[name], name
 
-    value = getattr(importlib.import_module(module_path), attr)
+    value = importlib.import_module(module_path)
+    for part in attr.split("."):
+        value = getattr(value, part)
     globals()[name] = value
     return value
 
@@ -92,7 +98,7 @@ if TYPE_CHECKING:
     from scarabaeus.spacecraft.nPlateModel import nPlateModel
     from scarabaeus.spacecraft.Spacecraft import Spacecraft
     from scarabaeus.spacecraft.Actuator import Actuator
-    from scarabaeus.finiteBurn.Maneuver import Maneuver
+    from scarabaeus.guidance.Maneuver import Maneuver
     from scarabaeus.spacecraft.Instrument import Instrument
     from scarabaeus.body.GroundStation import GroundStation
     from scarabaeus.body.SolidTide import SolidTide
@@ -113,6 +119,7 @@ if TYPE_CHECKING:
     from scarabaeus.dynamics.FiniteBurn import FiniteBurn
     from scarabaeus.dynamics.SmoothedImpulsiveBurn import SmoothedImpulsiveBurn
     from scarabaeus.dynamics.YarkovskyEffect import YarkovskyEffect
+    from scarabaeus.dynamics.RelativisticAcceleration import RelativisticAcceleration
     from scarabaeus.dynamics.DynamicalUtils import DynamicalUtils
     from scarabaeus.dynamics.ThermalRadiation import ThermalRadiation
     from scarabaeus.dynamics.AntennaRadiationPressure import AntennaRadiationPressure
@@ -130,17 +137,26 @@ if TYPE_CHECKING:
     from scarabaeus.dynamics.ForceModelRotation import ForceModelRotation
     from scarabaeus.environment.Propagator import Propagator
     from scarabaeus.environment.MissionSequence import MissionSequence
+    from scarabaeus.environment.ParameterHistory import ParameterHistory
     from scarabaeus.environment.Trajectory import Trajectory
     from scarabaeus.environment.ScenarioSetup import ScenarioSetup
     from scarabaeus.utils.Noise import Noise
     from scarabaeus.measurements.RampTableManager import RampTableManager
+    from scarabaeus.measurements.TrackingAux import (
+        TrackingAux,
+        DopplerAux,
+        SequentialRangingAux,
+    )
     from scarabaeus.measurements.ObsData import ObsData
     from scarabaeus.measurements.MeasurementDataSet import MeasurementDataSet
     from scarabaeus.measurements.Measurement import Measurement
+    from scarabaeus.measurements.OpticalMeasurement import OpticalMeasurement
     from scarabaeus.measurements.RangeIdeal import RangeIdeal
     from scarabaeus.measurements.MediaCorrections import MediaCorrections
     from scarabaeus.measurements.SequentialRangingReal import SequentialRangingReal
     from scarabaeus.measurements.RangeRateIdeal import RangeRateIdeal
+    from scarabaeus.measurements.LandmarkCatalogue import LandmarkCatalogue
+    from scarabaeus.measurements.CelestialCatalogue import CelestialCatalogue
     from scarabaeus.measurements.CentroidingIdeal import CentroidingIdeal
     from scarabaeus.measurements.OpNavManager import OpNavManager
     from scarabaeus.measurements.DopplerIdeal import DopplerIdeal
@@ -159,6 +175,7 @@ if TYPE_CHECKING:
     )
     from scarabaeus.measurements.MeasurementStream import MeasurementStream
     from scarabaeus.measurements.MeasurementScheduler import MeasurementScheduler
+    from scarabaeus.measurements.MeasurementOutliers import MeasurementOutliers
     from scarabaeus.uncertaintyQuantification.UncertaintyQuantification import (
         UncertaintyQuantification,
     )
@@ -175,6 +192,7 @@ if TYPE_CHECKING:
     from scarabaeus.orbitDetermination.OutputSettings import OutputSettings
     from scarabaeus.orbitDetermination.FilterSettings import FilterSettings
     from scarabaeus.orbitDetermination.FilterOD import FilterOD
+    from scarabaeus.orbitDetermination.EstimateHistory import EstimateHistory
     from scarabaeus.orbitDetermination.SolutionOD import SolutionOD
     from scarabaeus.orbitDetermination.SRIF import SRIF
     from scarabaeus.orbitDetermination.SRIFB import SRIFB
@@ -188,5 +206,9 @@ if TYPE_CHECKING:
     from scarabaeus.utils.OrbitalElements import OrbitalElements
     from scarabaeus.utils.Plotting import Plotting
     from scarabaeus.utils.SCBPolynomial import SCBPolynomial
+    from scarabaeus.utils.Verbosity import Verbosity
     from scarabaeus.orbitDetermination.UtilsOD import UtilsOD
-    from scarabaeus.finiteBurn.ManeuverParser import ManeuverParser
+    from scarabaeus.guidance.ManeuverParser import ManeuverParser
+
+    set_verbosity = Verbosity.set
+    get_verbosity = Verbosity.get

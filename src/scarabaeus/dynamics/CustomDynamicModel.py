@@ -1003,7 +1003,7 @@ class CustomDynamicModel(DynamicModel):
 
         Parameters
         ----------
-        position : ArrayWUnits
+        position : numpy.ndarray
             Position of the body, in kilometers.
         current_state : dict
             Dictionary containing the current state parameters.
@@ -1014,9 +1014,7 @@ class CustomDynamicModel(DynamicModel):
         write_line : callable
             Diagnostic writer ``(model, dependent, independent, analytical, algo)``.
         """
-        position_values = np.asarray(
-            getattr(position, "values", position), dtype=float
-        ).ravel()
+        position_values = np.asarray(position, dtype=float).ravel()
 
         context = self._build_context(position_values, current_state, epoch, body)
         axes = ("x", "y", "z")

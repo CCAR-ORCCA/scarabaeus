@@ -585,8 +585,15 @@ class SolutionCloseness:
                 f"the {which} solution has no '{covariance}' covariance stored. "
                 "Enable it through OutputSettings before running the filter."
             )
-        history = np.asarray(history, dtype=float)
-        matrix = history[index]
+        # Over the full state when the rows hold only some of it (stochastic
+        # batches); index like an array
+        index = range(len(history))[index]
+        matrix = np.asarray(
+            solution.covariance_at(
+                index, smoothed=covariance == "smooth", consider=covariance == "consider"
+            ),
+            dtype=float,
+        )
 
         states = getattr(solution, "state_est", None)
         if states is None or len(states) == 0:
