@@ -116,15 +116,22 @@ class TestTimeConversions:
         jd_str = scb.SpiceManager.et2jd(J2000_ET)
         assert isinstance(jd_str, str)
         jd_val = float(jd_str.split()[-1])
-        assert jd_val == pytest.approx(2451545.0, abs=1e-3)
+        assert jd_val == pytest.approx(2451544.9992571, abs=5e-8)
 
-    def test_jd2et_round_trip(self):
-        """JD → ET round-trip must be self-consistent via SPICE."""
+    @pytest.mark.parametrize(
+        "jd_tdb, expected_et",
+        [(2451544.5, -43200.0), (2451545.0, J2000_ET), (2451545.25, 21600.0)],
+    )
+    def test_jd2et_uses_tdb(self, jd_tdb, expected_et):
+        """A TDB Julian day spans 86400 ET seconds with no UTC offset."""
+        assert scb.SpiceManager.jd2et(jd_tdb) == pytest.approx(expected_et, abs=1e-9)
+
+    def test_et2jd_round_trip_via_utc(self):
+        """The JD string from et2jd is in UTC and keeps seven fractional digits."""
         et_ref = scb.SpiceManager.cal2et(REF_CAL)
         jd_str = scb.SpiceManager.et2jd(et_ref)
-        jd_val = float(jd_str.split()[-1])
-        et_recovered = scb.SpiceManager.jd2et(jd_val)
-        assert et_recovered == pytest.approx(et_ref, abs=1.0)  # 1-second tolerance for TDB/UTC drift
+        et_recovered = scb.SpiceManager.str2et(jd_str)
+        assert et_recovered == pytest.approx(et_ref, abs=0.005)
 
     def test_et2YDS_j2000(self):
         """J2000 epoch is year 2000, DOY 1 (Jan 1)."""
