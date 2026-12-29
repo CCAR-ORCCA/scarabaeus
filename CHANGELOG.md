@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `SpiceManager.jd2et` now converts TDB Julian dates without adding the ET–UTC offset. For a UTC Julian date from `et2jd`, pass the returned string to `SpiceManager.str2et` (#16).
+
 ## [2.0.0]
 
 ### Highlights

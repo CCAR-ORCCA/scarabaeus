@@ -2307,7 +2307,8 @@ class SpiceManager:
         Returns
         -------
         jd : str
-            Julian Date string.  The returned value is always JDUTC.
+            Julian Date string in UTC. Pass this string to :meth:`str2et`
+            to recover ephemeris time.
         """
         etArr = [et]
         ans = spice.et2utc(etArr, form, prec, utclen)
@@ -2393,12 +2394,11 @@ class SpiceManager:
 
         Notes
         -----
-        A leap-second correction (``spice.deltet``) is added to account for
-        the drift between JD and ET.
+        ET and JDTDB use the same time scale. JDTDB 2451545.0 is ET 0.
+        For a UTC Julian Date, pass a string such as ``"JD 2451545.0"``
+        to :meth:`str2et` instead.
         """
-        var1 = spice.unitim(jd, "JDTDB", "TDB")
-        var2 = spice.deltet(var1, "ET")
-        return var1 + var2
+        return spice.unitim(jd, "JDTDB", "TDB")
 
     @staticmethod
     def et2YDS(et_list):
